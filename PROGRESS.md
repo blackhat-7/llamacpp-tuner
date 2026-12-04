@@ -2,7 +2,7 @@
 
 Handoff note. Rewritten at the end of every session, never appended to. Cap 40 lines. Next task: `PLAN.md`. Rules: `AGENTS.md`.
 
-**Last session:** 2026-12-04 (**Qwen4-35B-A3B**, `docs/qwen4-research.md`: Strata PR #7774 on the XTX alone, code 134-149 / prose 87-102 t/s at temperature 1, 4 slots x 256K, 1M profile, images). Before: 2026-11-29 (quick evaluation, `docs/quick-eval-research.md`: a 15-minute judgment interview in Forseti, `npm run interview`). Before: 2026-11-26 (GPQA Diamond, `docs/gpqa-diamond-2026-11-26.md`: local Flash 86.9%, Inkling 83.0%). Before: 2026-11-25 (two Loom 503s fixed; `DECISIONS.md` has the why).
+**Last session:** 2026-12-04 (**Qwen4-35B-A3B**, `docs/qwen4-research.md`: Strata PR #7774 on the XTX alone, code 134-149 / prose 87-102 t/s at temperature 1, 4 slots x 256K, 1M profile, images; Forseti interview bare 74 = Opus, with tools 71 = Flash; a server fix runs Claude Code's `medium` thinking as `high`). Before: 2026-11-29 (quick evaluation, `docs/quick-eval-research.md`: a 15-minute judgment interview in Forseti, `npm run interview`). Before: 2026-11-26 (GPQA Diamond, `docs/gpqa-diamond-2026-11-26.md`: local Flash 86.9%, Inkling 83.0%). Before: 2026-11-25 (two Loom 503s fixed; `DECISIONS.md` has the why).
 
 ## State
 

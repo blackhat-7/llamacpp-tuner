@@ -94,6 +94,26 @@ tokens): 5.0 s for a new picture with a 30-token answer, 0.8-1.4 s once cached. 
 - Found by halving the 35 gfx11 default switches until one changed the draft acceptance
   (`tmp/scratch/qwen4-strata/trace/bisect.sh`). Not reported upstream.
 
+## Answer quality: Forseti's judgment interview
+
+`npm run interview` in `~/Documents/projects/forseti` (`docs/quick-eval-research.md`): 20 judgment probes in five
+parts, graded by Claude Sonnet against hidden checklists, one answer each (the 90% interval covers which probes were
+asked, not sampling noise). Bare = the model alone (Forseti's `high` reaches Qwen4 as `xhigh`); with tools = Claude
+Code through `claude-local --offline` with its notes (claude-local's own `--effort medium`, which runs as `high`).
+
+| Model | Bare | With tools |
+|---|---|---|
+| **Qwen4-35B-A3B** (`qwen4`) | **74** (63-83) | **71** (63-79), 61 if the lost probe counts as 0 |
+| Flash-Next (`local-flash`) | 55 | 71 (62-80) |
+| Opus 5.5 / Haiku / Sonnet | 74 / 68 / 66 | 75 / 63 / 67 (an older harness, before 2026-12-01's fixes) |
+
+Parts, foresight / priorities / creativity / craft / decisions: bare 71 / 75 / 39 / 92 / 90; with tools
+52 / 69 / 50 / 97 / 87 (Flash with tools 64 / 74 / 44 / 85 / 87). Records `interviews/20261204-113158-1ti0` (bare)
+and `20261204-114712-2ndn` (tools). With tools, Qwen4 planned worse: claude-local's notes require a second-look
+subagent before a plan, and it called one in 2 of 6 planning answers (Flash 17 of 18); the lowest two (14, 16) had
+none. One page task (`cabin-expenses`) used all 60 turns testing its finished page in the browser and gave no final
+answer; Forseti leaves it out. 103K output tokens in 21 min (Flash 56K in 14 min).
+
 ## Thinking levels: a fix of ours
 
 Qwen4's chat template writes `Reasoning effort is set to <level>.` into the system message and takes only `xhigh`,
@@ -119,4 +139,4 @@ high`.
 - A full 1M prompt (418K was the longest), and llama.cpp at 100K+.
 - The 4070 as Strata's expert helper: our helper patches exist for v0.2.9 only.
 - 8-bit K/V (lossy: needs the user's OK). It would halve the pinned RAM: more slots, or 1M with 2 slots.
-- The RDNA llama.cpp patch set (`PLAN.md`), and answer quality against other models.
+- The RDNA llama.cpp patch set (`PLAN.md`). The interview's sampling noise (one answer per probe).
