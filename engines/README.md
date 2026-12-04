@@ -7,8 +7,9 @@ Each folder rebuilds one engine with every change we adopted. The pattern and th
 | Folder | Builds | Used by profiles |
 |---|---|---|
 | `strata/` | Strata v0.2.9 + our patches: the HIP engine, the CUDA helper for a second GPU, run configs, model packs | `strata-swift-flash-next*` (stacks `local-flash*`) |
+| `strata/qwen4/` | Strata at upstream PR #7774 (Qwen4-35B-A3B, no patches of ours): the HIP engine, the image reader, model files, run configs | `qwen4`, `qwen4-1m` (stack `local-qwen4`) |
 | `loom/` | the Inkling-2-Mini Loom package with 8-bit KV, attention kernel v2 and a 4,096-token drafter window | `inkling` (stack `local-inkling`) |
-| `llama.cpp/` | named llama.cpp builds: a pinned Vulkan release, PR and HIP builds | `embed`, `ornith-vk`, `ornith`, `h2o-lightning` |
+| `llama.cpp/` | named llama.cpp builds: pinned Vulkan releases, PR and HIP builds | `embed`, `ornith-vk`, `ornith`, `h2o-lightning`, `qwen4-vk` |
 | `rocr/` | ROCm's runtime with our fix for a copy-engine over-read | optional, for Strata and HIP builds |
 
 `lct setup --backend strata` and `lct setup --backend loom` run the matching `build.sh`. The others run directly,

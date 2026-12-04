@@ -5,7 +5,8 @@
 
 ## What this is
 
-`lct` is a small Python tool that serves local models through several engines. It does six things:
+`lct` runs big local models fast on this PC for coding agents. The repo holds the engine work behind it (patches,
+our kernels, model packs, drafters, run configs) and the research behind each change. The Python CLI does six things:
 
 1. set up engines: llama.cpp, Strata, Loom, Jeeves, ComfyUI (`llamacpp_tuner/backends/`, one module each)
 2. download an exact GGUF quantization and optional projector, or import a fine-tuned LoRA (`lct import`)

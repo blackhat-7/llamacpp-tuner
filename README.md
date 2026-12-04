@@ -1,10 +1,40 @@
 # lct
 
-A small tool that downloads exact model files and serves them through local engines: llama.cpp, Strata, Loom,
-Jeeves and ComfyUI (video). It runs several servers at once from saved profiles and has a terminal UI.
+lct runs big open models fast on one PC (an RX 7900 XTX, an RTX 4070 and 94 GiB of RAM) for coding agents. This
+repo holds the engineering behind that speed: patched engines and our own GPU kernels, model packs and drafters,
+run configs, and the measurements behind each change. Every engine change we serve can be rebuilt from `engines/`.
+A speedup must keep the output: the same tokens, or differences only from rounding (Loom's 8-bit KV cache predates
+this rule; see `DECISIONS.md`). Speeds are quoted at temperature 1, the sampling clients use.
 
-The repo also rebuilds every engine change we serve: `engines/` holds the patches, kernels and build scripts, and
-`profiles.toml` the profiles. How the pieces fit and how to add an optimization: [`docs/architecture.md`](docs/architecture.md).
+What it does:
+
+- **Engine optimization.** Strata with 33 patches of ours: faster decode kernels for the XTX, a CUDA plugin that
+  lets the RTX 4070 run experts for the engine on the XTX, and a disk tier that brings a 200K-token chat back in
+  3.9 s instead of 70 s. A Qwen4 build of Strata from an upstream pull request, with two gfx1100 bugs found and
+  switched off. AMD's Loom engine with an 8-bit KV cache, a faster attention kernel and exact top-k sampling
+  (+29-48% decode at temperature 1). A fix for a ROCm runtime crash that hit about 1 in 90 Strata requests.
+- **Models and their parts.** Exact quantizations from Hugging Face (never a silent fallback), mixed-precision
+  expert packs, expert profiles from routing traces, an MTP drafter refit by self-distillation (published on
+  Hugging Face), and fine-tuned LoRA adapters turned into GGUF files.
+- **Serving several agents.** Profiles and stacks start several servers at once. lct adds Anthropic's Messages API
+  where an engine lacks it, for Claude Code. For Loom it parks each finished chat in RAM, so agents take turns on
+  one GPU: a 189K-token chat comes back in 3.7 s instead of a 96 s re-read.
+- **Research and evaluation.** A write-up with the measured numbers for each model and engine ([`docs/`](docs/)),
+  GPQA Diamond runs, agent replays and the research tools ([`experiments/`](experiments/README.md)).
+- **Video.** Clips with sound from MiniMax H3 on ComfyUI (`lct video`).
+- **A terminal UI** for all of it, with a live dashboard of the running servers.
+
+What this PC serves (speeds at temperature 1):
+
+| Model | Engine | One chat, code / prose | Context |
+|---|---|---|---|
+| Qwen4-35B-A3B, UD-Q6_K_XL | Strata at upstream PR #7774, on the XTX | 134-149 / 87-102 t/s; four chats at once 44-53 / 38-46 each | 4 x 256K, or 1M |
+| Inkling-2-Mini, UD-Q4_K_XL | Loom with our changes, on the XTX | 171 / 132 t/s | 204,800 |
+
+Qwen3.8-Flash-Next 125B-A6B (Strata with our patches, XTX + 4070, 262,144 context) is not in the table: its last
+speeds were measured before the quality rule and need a remeasure at temperature 1.
+
+How the pieces fit and how to add an optimization: [`docs/architecture.md`](docs/architecture.md).
 
 Model selection and tuning live in reusable Agent Skills instead of Python heuristics:
 
@@ -199,6 +229,7 @@ Profiles are the same aliases `lct serve <name>` uses. All output streams into t
 
 ```bash
 uv run lct setup --backend strata          # engines/strata/build.sh: Strata v0.2.9 + our patches, run configs
+engines/strata/qwen4/build.sh              # Strata at upstream PR #7774 for Qwen4-35B-A3B, its model files and configs
 uv run lct setup --backend loom            # engines/loom/build.sh: the tuned Inkling-2-Mini package
 engines/llama.cpp/build.sh b12415-vk       # a named llama.cpp build that a profile points at
 ```
