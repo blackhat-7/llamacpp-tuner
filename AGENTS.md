@@ -5,8 +5,9 @@
 
 ## What this is
 
-`lct` runs big local models fast on this PC for coding agents. The repo holds the engine work behind it (patches,
-our kernels, model packs, drafters, run configs) and the research behind each change. The Python CLI does six things:
+`lct` runs big open models fast on local hardware, mainly for coding agents. The repo holds the engine work behind it
+(patches, our kernels, model packs, drafters, run configs) and the research behind each change. The Python CLI does
+six things:
 
 1. set up engines: llama.cpp, Strata, Loom, Jeeves, ComfyUI (`llamacpp_tuner/backends/`, one module each)
 2. download an exact GGUF quantization and optional projector, or import a fine-tuned LoRA (`lct import`)
