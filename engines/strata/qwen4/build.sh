@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Rebuild what the qwen4 profiles serve: Strata at upstream PR #7774 (Qwen4-35B-A3B, geometry q4_lite, no patches of
-# ours) as a HIP engine and a CPU image reader, the model files it reads (made once from the Hub GGUF), the expert
+# Rebuild what the qwen4 profiles serve: Strata at upstream PR #7774 (Qwen4-35B-A3B, geometry q4_lite) + patches/
+# as a HIP engine and a CPU image reader, the model files it reads (made once from the Hub GGUF), the expert
 # profile, and the run configs.  See ../README.md, "Qwen4".
 #
 # usage: engines/strata/qwen4/build.sh [--force]      (--force replaces outputs that differ)
@@ -52,7 +52,8 @@ install_file() {
   MADE+=("$dst")
 }
 
-# 1. The source at the pin: that one commit, fetched shallow.
+# 1. The source: the pinned commit, fetched shallow, + patches/ on branch lct.
+git_src() { git -C "$STRATA_SRC" "$@"; }
 if [[ ! -d $STRATA_SRC/.git ]]; then
   [[ -e $STRATA_SRC ]] && die "$STRATA_SRC exists and is not a git checkout"
   rm -rf "$STRATA_SRC.part"
@@ -61,9 +62,24 @@ if [[ ! -d $STRATA_SRC/.git ]]; then
   git -C "$STRATA_SRC.part" checkout -q FETCH_HEAD
   mv -T "$STRATA_SRC.part" "$STRATA_SRC"
 fi
-[[ $(git -C "$STRATA_SRC" rev-parse HEAD) == "$COMMIT" ]] || die "$STRATA_SRC is not at $COMMIT"
-[[ -z $(git -C "$STRATA_SRC" status --porcelain --untracked-files=no) ]] || die "$STRATA_SRC has uncommitted changes"
-echo "source: $STRATA_SRC ($COMMIT)"
+[[ -z $(git_src status --porcelain --untracked-files=no) ]] || die "$STRATA_SRC has uncommitted changes"
+git_src cat-file -e "$COMMIT^{commit}" 2>/dev/null || git_src fetch -q --depth 1 "$UPSTREAM" "$COMMIT"
+
+# The tree the patches give, worked out in a scratch index, so an up-to-date checkout is left untouched.
+patches=("$HERE"/patches/*.patch)
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+GIT_INDEX_FILE=$scratch/index git_src read-tree "$COMMIT"
+for p in "${patches[@]}"; do GIT_INDEX_FILE=$scratch/index git_src apply --cached "$p"; done
+TREE=$(GIT_INDEX_FILE=$scratch/index git_src write-tree)
+if [[ $(git_src rev-parse -q --verify "lct^{tree}" || true) != "$TREE" ]]; then
+  git_src checkout -q -B lct "$COMMIT"
+  git_src -c user.name=lct -c user.email=lct@localhost am -q "${patches[@]}"
+elif [[ $(git_src symbolic-ref -q --short HEAD || true) != lct ]]; then
+  git_src checkout -q lct
+fi
+[[ $(git_src rev-parse 'HEAD^{tree}') == "$TREE" ]] || die "HEAD's tree is not the patches' tree $TREE"
+echo "source: $STRATA_SRC ($COMMIT + patches/, tree ${TREE:0:12})"
 
 # 2. The .venv that terminal/serve/server.py runs in, as upstream's setup makes it, plus ninja and cmake for the build.
 T=$STRATA_SRC/terminal

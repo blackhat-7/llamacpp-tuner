@@ -182,8 +182,15 @@ Profiles and vocabulary:
 `qwen4/build.sh` rebuilds what the `qwen4` and `qwen4-1m` profiles serve. Numbers and why: `docs/qwen4-research.md`.
 
 - **Source:** upstream PR #7774 (Qwen4-35B-A3B support), head `ac85058cad203cbd5aa2ea726fe2156a162eb0ef`, branched
-  from main `781d7d55a` (v0.2.25). No patches of ours. Unmerged third-party code, built with the user's OK
-  (2026-12-04). It fetches that one commit into `$QWEN4_SRC` (default `$LCT_HOME/strata/src-qwen4`).
+  from main `781d7d55a` (v0.2.25). Unmerged third-party code, built with the user's OK (2026-12-04). It fetches
+  that one commit into `$QWEN4_SRC` (default `$LCT_HOME/strata/src-qwen4`) and applies `qwen4/patches/` on branch
+  `lct`, as `build.sh` does for v0.2.9.
+- **Patch** `0001` (server only, no engine change): Qwen4's chat template takes the thinking levels `xhigh`, `high`,
+  `low` and `off`, and Strata sent a client's `medium` as `medium`, so the template refused it with a 400. That hit
+  Claude Code on every request (its default effort), any 2K-8K thinking budget, and OpenAI `reasoning_effort:
+  medium`. The server now reads the template's own list at start and moves a missing level up to the next one it
+  takes: `medium` becomes `high`, never lower. Its log says so: `the chat template does not take every reasoning
+  effort: medium becomes high`. Test: `terminal/serve/test_qwen4_efforts.py`.
 - **Build:** the HIP engine with `-DSTRATA_GEOMETRY=q4_lite` (needs no llama.cpp) and the CPU image reader
   (`terminal/tools/vision`, its own vision tower); the `.venv` for the server in `terminal/`. Outputs in
   `$STRATA_DATA/engines/`: `strata-qwen4-gfx1100-ac85058cad20` and `strata-vision-qwen4-ac85058cad20`.

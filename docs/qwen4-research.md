@@ -94,6 +94,19 @@ tokens): 5.0 s for a new picture with a 30-token answer, 0.8-1.4 s once cached. 
 - Found by halving the 35 gfx11 default switches until one changed the draft acceptance
   (`tmp/scratch/qwen4-strata/trace/bisect.sh`). Not reported upstream.
 
+## Thinking levels: a fix of ours
+
+Qwen4's chat template writes `Reasoning effort is set to <level>.` into the system message and takes only `xhigh`,
+`high` (its default), `low` and `off`; any other level raises an error. PR #7774's server passed a client's `medium`
+through, so every such request got a 400: all of Claude Code's (its default effort is medium, so `claude-local` could
+not use `qwen4` at all), any thinking budget from 2,048 to 8,191 tokens, and OpenAI `reasoning_effort: medium`.
+
+`engines/strata/qwen4/patches/0001` reads the template's own list at start and moves a level it lacks up to the next
+one it takes: `medium` becomes `high`, never `low`, so a request never thinks less than it asked. Strata already sends
+a client's `high` as `xhigh` and `low` as `low`. Adding `medium` to the template was rejected: the model never saw
+that level in training. The server log says `the chat template does not take every reasoning effort: medium becomes
+high`.
+
 ## llama.cpp notes (b12974 Vulkan)
 
 - The default split overloads the 4070 (the MTP draft context fails to allocate): use `-ts 12,28`.

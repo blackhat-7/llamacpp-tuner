@@ -11,7 +11,8 @@ temperature 1, the setting clients use. (Loom's 8-bit KV cache is older than thi
 
 - **Strata with 33 patches of ours:** faster decode kernels for RX 7900 GPUs (gfx1100), a CUDA plugin that lets an
   NVIDIA card run experts beside the AMD one, and a disk tier that restores a 200K-token chat in 3.9 s, not 70 s.
-- **Strata for Qwen4:** a build of upstream PR #7774, with two gfx1100 bugs found and switched off.
+- **Strata for Qwen4:** a build of upstream PR #7774, with two gfx1100 bugs found and switched off, and a fix
+  for clients that ask for `medium` thinking (Claude Code's default), which the model's template refused.
 - **Loom (AMD's engine), tuned:** 8-bit KV cache, a faster attention kernel, a 4,096-token drafter window and
   exact top-k sampling (+29-48% at temperature 1).
 - **Several agents on one GPU:** lct parks each finished Loom chat in RAM (a 189K-token chat is back in 3.7 s,

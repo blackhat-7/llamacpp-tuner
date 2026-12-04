@@ -206,3 +206,7 @@ The user asked for Strata-class speed and OK'd the unmerged PR: code 139-149 / p
 ## 2026-12-04: `qwen4` runs 4 slots, and its slots write for as long as each prompt chunk took
 The user wants 3-4 agents at 200K+ at once: four 256K slots (44-53 / 38-46 t/s each with four writing) instead of two. One shared 1M pool for any number of chats is not in Strata (each slot's cache is fixed at start); building it is parked.
 `STRATA_BATCH_DECODE_SHARE=1.0`: beside a 100K read three writers get 35-40 t/s instead of 18-19, the read 68 s instead of 73. `STRATA_PIPED_CONCURRENT=1` is for layer splits; on one GPU it slowed the writers to 12, so it is gone.
+
+## 2026-12-04: Qwen4 runs a client's `medium` thinking as `high`
+Qwen4's template takes only `xhigh`, `high`, `low` and `off`, and PR #7774 passed `medium` through: a 400 on every Claude Code request (its default effort). Patch `engines/strata/qwen4/patches/0001` moves a level the template lacks up to the next one it takes, never down.
+Rejected: `medium` as `low` (less thinking than asked) and adding `medium` to the template (the model never saw it in training).
