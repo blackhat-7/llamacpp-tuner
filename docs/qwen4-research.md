@@ -103,7 +103,7 @@ Code through `claude-local --offline` with its notes (claude-local's own `--effo
 
 | Model | Bare | With tools |
 |---|---|---|
-| **Qwen4-35B-A3B** (`qwen4`) | **74** (63-83) | **71** (63-79), 61 if the lost probe counts as 0 |
+| **Qwen4-35B-A3B** (`qwen4`) | **74** (63-83) | **71** (63-79), 61 if the lost probe counts as 0; after the claude-local fix **71** (61-81) |
 | Flash-Next (`local-flash`) | 55 | 71 (62-80) |
 | Opus 5.5 / Haiku / Sonnet | 74 / 68 / 66 | 75 / 63 / 67 (an older harness, before 2026-12-01's fixes) |
 
@@ -113,6 +113,16 @@ and `20261204-114712-2ndn` (tools). With tools, Qwen4 planned worse: claude-loca
 subagent before a plan, and it called one in 2 of 6 planning answers (Flash 17 of 18); the lowest two (14, 16) had
 none. One page task (`cabin-expenses`) used all 60 turns testing its finished page in the browser and gave no final
 answer; Forseti leaves it out. 103K output tokens in 21 min (Flash 56K in 14 min).
+
+The claude-local fix (ai-harnesses 4f46a26, 2026-12-04): Claude Code 2.1.335 drops the Agent tool's `model` input
+when claude-local forces subagents local, so the notes' required review asked for an input that no longer exists, and
+the shim told a model that looked the tool up "Agent is no longer available". Note variants on the planning part, 2
+answers a probe: fixed notes 62 (review in 7 of 12), + "plans still name risks" 58, fixed notes without the user's
+CLAUDE.md 51, review rule first 46, no notes 43 (old notes 52). Full rerun on the fixed notes (`20261204-131314-2v6w`):
+foresight 67 (was 52), priorities 65, creativity 39, craft 97, decisions 87, overall 71 again. With tools, Qwen4
+turns personal requests (a dog's pills, anniversary messages) into "a script and a timer on this PC" and misses the
+people parts (who confirms a dose, his own words): 0 on both, Flash 0 on the first. The page task ran out of its 60
+turns again: one browser click per turn (~22 clicks, 14 scripted checks).
 
 ## Thinking levels: a fix of ours
 
