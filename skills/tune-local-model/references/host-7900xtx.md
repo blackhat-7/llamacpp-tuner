@@ -101,21 +101,24 @@ UD-Q4_K_XL (16.4 GiB), greedy, decode t/s over all generated tokens (the model a
 - Details, files, how to rebuild the package and open leads: `docs/inkling-loom-research.md`.
 - **With no display on it, the idle XTX runtime-suspends after ~5 s** (`/sys/bus/pci/devices/0000:03:00.0/power/control` = `auto`, `runtime_status` = `suspended`). Suspend moves the model from VRAM to GTT (21.6 GB). On the next request the card wakes (+~2 s) and moves the model back, but ~0.6 GB stays in GTT. Measured afterwards: 101 t/s short (129 fresh), 73 at 200K (82 fresh). Fix: `lct serve` holds the card while the server runs (default since 2026-11-15; `--no-keep-awake` turns it off): 129-132 t/s across 20 s idle gaps, 81 at 200K. HIP processes hold the card on their own. While suspended, reads of its power sysfs files fail with EBUSY.
 
-## Qwen4-35B-A3B (2026-12-04, `docs/qwen4-research.md`)
+## Qwen4-35B-A3B (2026-12-04 and 12-05, `docs/qwen4-research.md`)
 
 - UD-Q6_K_XL (experts Q6_K, the rest Q8_0, the 20 GiB n-gram table alone in shard 2). Temperature 1, thinking off.
-- **`qwen4` (stack `local-qwen4`)**: Strata at upstream PR #7774 (`engines/strata/qwen4/`), the XTX alone, 4 slots x 256K,
-  fp16 K/V in pinned RAM, MTP `--spec 4 --spec-min-p 0.5`, images on the CPU. One user code 134-149, prose 87-102 t/s;
-  two at once 80-85 / 60-63 each, four 44-53 / 38-46; 100K and 200K reads 1,570-1,870 t/s with recall 3/3. **`qwen4-1m`**: one slot x 1M,
-  a 418K prompt read in 4.2 min, recall 3/3, 81 t/s after it; 20 GiB pinned K/V leaves ~17 GiB RAM free.
+- **`qwen4` (stack `local-qwen4`)**: Strata v0.2.26 + 3 patches (`engines/strata/qwen4/`), the XTX plus the 4070 as
+  expert helper (3,917 experts, 9.4 GiB), 4 slots x 256K, fp16 K/V in pinned RAM, MTP `--spec 4 --spec-min-p 0.5` with
+  a 40K-token draft head, images on the CPU. One user (12-05) code 139-170, prose 107-110 t/s. On 12-04's engine (PR
+  #7774, XTX alone): two at once 80-85 / 60-63 each, four 44-53 / 38-46; 100K and 200K reads 1,570-1,870 t/s with
+  recall 3/3. **`qwen4-1m`**: one slot x 1M, same short speed; a 418K prompt read in 4.2 min, recall 3/3, 81 t/s after
+  it (12-04); 20 GiB pinned K/V leaves ~17 GiB RAM free. **`qwen4-xtx`**: `qwen4` on the XTX alone (gaming), code
+  130-149, prose 96-102.
 - **`qwen4-vk`** (fallback): llama.cpp b12974 Vulkan on both cards, `-sm tensor -ts 12,28`, MTP 1, 64K: code 80, prose 67-71.
   The default split overloads the 4070; the projector must stay on the CPU (`--no-mmproj-offload`) or 128K spills to GTT.
-- **Two gfx1100 bugs in the PR:** `STRATA_PF_GEMM` (long prompts give token id 0 only) and `STRATA_HIP_FAST_DEC` (no
-  draft accepted). The configs set both to 0. Found by halving the gfx11 default switches by draft acceptance.
+- **gfx11 defaults to override:** `STRATA_PF_GEMM=0` (on, long prompts give token id 0 only) and `STRATA_HC_Q8=0` (on by
+  default, 8-bit hyper-connection weights: lossy). v0.2.26 fixed `STRATA_HIP_FAST_DEC` (no draft accepted in PR #7774).
 - Slots cost 0.84 GiB VRAM each (fewer cached experts) and 5 GiB pinned RAM per 256K. `STRATA_BATCH_DECODE_SHARE=1.0`
   lets three slots write at 35-40 t/s beside a 100K read (18-19 at the default 0.5); `STRATA_PIPED_CONCURRENT` is for
   layer splits and slowed them to 12 on one GPU.
-  Not tried: the 4070 as expert helper, 8-bit K/V (lossy).
+  Not tried: 8-bit K/V (lossy).
 
 ## Qwen3.8-Flash-Next (125B-A6B MoE, qwen4exp) — overnight long-context runs on Strata
 

@@ -179,37 +179,53 @@ Profiles and vocabulary:
 
 ## Qwen4
 
-`qwen4/build.sh` rebuilds what the `qwen4` and `qwen4-1m` profiles serve. Numbers and why: `docs/qwen4-research.md`.
+`qwen4/build.sh` rebuilds what the `qwen4`, `qwen4-1m` and `qwen4-xtx` profiles serve. Numbers and why:
+`docs/qwen4-research.md`.
 
-- **Source:** upstream PR #7774 (Qwen4-35B-A3B support), head `ac85058cad203cbd5aa2ea726fe2156a162eb0ef`, branched
-  from main `781d7d55a` (v0.2.25). Unmerged third-party code, built with the user's OK (2026-12-04). It fetches
-  that one commit into `$QWEN4_SRC` (default `$LCT_HOME/strata/src-qwen4`) and applies `qwen4/patches/` on branch
-  `lct`, as `build.sh` does for v0.2.9.
-- **Patch** `0001` (server only, no engine change): Qwen4's chat template takes the thinking levels `xhigh`, `high`,
-  `low` and `off`, and Strata sent a client's `medium` as `medium`, so the template refused it with a 400. That hit
-  Claude Code on every request (its default effort), any 2K-8K thinking budget, and OpenAI `reasoning_effort:
-  medium`. The server now reads the template's own list at start and moves a missing level up to the next one it
-  takes: `medium` becomes `high`, never lower. Its log says so: `the chat template does not take every reasoning
-  effort: medium becomes high`. Test: `terminal/serve/test_qwen4_efforts.py`.
-- **Build:** the HIP engine with `-DSTRATA_GEOMETRY=q4_lite` (needs no llama.cpp) and the CPU image reader
-  (`terminal/tools/vision`, its own vision tower); the `.venv` for the server in `terminal/`. Outputs in
-  `$STRATA_DATA/engines/`: `strata-qwen4-gfx1100-ac85058cad20` and `strata-vision-qwen4-ac85058cad20`.
+- **Source:** upstream tag v0.2.26, `119f81f2eff98c9a4516fe563c90cb51ff9fd9f3`: PR #7774 (Qwen4-35B-A3B support)
+  merged, and the gfx11 fast decode fixed (its `rdna_gr` kernel had Flash-Next's sizes built in, so no Qwen4 draft
+  was accepted). It fetches that one commit into `$QWEN4_SRC` (default `$LCT_HOME/strata/src-qwen4`) and applies
+  `qwen4/patches/` on branch `lct`, as `build.sh` does for v0.2.9.
+- **Patch** `0001` (server only): v0.2.26 maps a client's thinking level onto Qwen4's `xhigh`, `high`, `low` and `off`
+  (`terminal/serve/qwen4_dialect.py`; `medium` becomes `high`), but sends `high` as `high`, where Strata's earlier
+  table sent `xhigh`. The patch keeps `high` as `xhigh`, so a client never gets less thinking than before. Test:
+  `terminal/serve/test_qwen4_dialect.py`.
+- **Patch** `0002` (model-file tool only): `mtp_qwen4_rt.py` leaves out the drafter's copies of the token table and
+  the output head. The engine reads both from the main model, but uploaded the copies to VRAM: 1,031 MiB that now
+  hold ~420 more expert cache slots.
+- **Patch** `0003`: the RTX 4070 as expert helper, ported from v0.2.9's patches 23-33 (above). A CUDA plugin
+  (`libstrata_nvhelper.so`, `STRATA_NV_HELPER`) serves `--expert-cache-device1`: ~3,920 experts (9.4 GiB) the XTX
+  has no room for, which the CPU would run otherwise. Code +10%, prose +8%. Not ported: tail skip, `EXPDEC` (no
+  Q6_K kernel at Qwen4's sizes), `gu_swiglu`. `STRATA_NV_EARLY` and `STRATA_NV_PSUM` are ported but off.
+- **Build:** the HIP engine with `-DSTRATA_GEOMETRY=q4_lite` (needs no llama.cpp), the CPU image reader
+  (`terminal/tools/vision`, its own vision tower), the CUDA plugin (same geometry, `STRATA_WINDOW_MAX_T=16`,
+  `STRATA_Q6K_EXPERTS=ON`; the engine refuses a plugin built for other sizes) and the `.venv` for the server in
+  `terminal/`. It needs `nvcc` (`NVCC=~/cuda-13.4/opt/cuda/bin/nvcc` here) and the system `/usr/bin/g++`.
+  Outputs in `$STRATA_DATA/engines/`, named by the patched tree, so older builds stay as rollback:
+  `strata-qwen4-gfx1100-<tree>`, `strata-vision-qwen4-<tree>`, `libstrata_nvhelper-qwen4-<tree>.so` (now
+  `3ab8db26dd8f`).
 - **Model:** `lct pull unsloth/Qwen4-35B-A3B-GGUF --file UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf`
   (Hub revision `85a51187`; it also fetches shard 2 and `mmproj-F16.gguf`). sha256: shard 1 `078773c0…`, shard 2
   `537fac73…`, projector `3805de49…` (all match the Hub's LFS oids).
 - **Model files,** made once into `$STRATA_DATA/qwen4/` by upstream's tools (skipped when present):
   `qwen4-35b-a3b-q6kxl-trunk40.gguf` (29.5 GB, `qwen4_split_gguf.py`: the 40-layer trunk with the merged tensors
   split; byte slices, no requantizing), `pack-q6kxl/` (`iq_pack.py --compat-bf16`; 302 small tensors rounded to
-  BF16, max error 0.0078), `mtp-rt/` (1.9 GB, `mtp_qwen4_rt.py`: the drafter from `blk.40`).
+  BF16, max error 0.0078), `mtp-lean/` (0.92 GB, `mtp_qwen4_rt.py` with patch 0002: the drafter from `blk.40`).
 - **Expert profile** `qwen4/expert-profile-q6kxl.bin` (in git): which experts the cache prefers. Made from the
   routing of two 500-token generations at temperature 1 (a code and a prose prompt, `--dump-routing`) with
   `terminal/tools/make_profile.py --no-base --n-expert 256 --n-layer 40`.
 - **Configs** (`qwen4/*.json`, rendered to `$LCT_HOME/strata/configs/`): `strata-qwen4.json` (4 slots x 262,144,
-  `--batch 4 --batch-mtp`, `STRATA_BATCH_DECODE_SHARE=1.0`: slots write beside a long read) and `strata-qwen4-1m.json` (1 slot x 1,048,576). Both: the
-  XTX alone, fp16 K/V in pinned RAM with 20,480 tokens a layer in VRAM, `--spec 4 --spec-min-p 0.5`, images on the
-  CPU. Both turn off two gfx11 defaults that break this model on gfx1100: `STRATA_PF_GEMM=0` (long prompts gave
-  token 0 only) and `STRATA_HIP_FAST_DEC=0` (no draft was ever accepted).
+  `--batch 4 --batch-mtp`, `STRATA_BATCH_DECODE_SHARE=1.0`: slots write beside a long read), `strata-qwen4-1m.json`
+  (1 slot x 1,048,576) and `strata-qwen4-xtx.json` (the 4-slot config without the 4070, for when a game needs it;
+  stop `qwen4` first). The first two use the 4070: `--expert-cache-device1 auto`, `STRATA_NV_HELPER`,
+  `STRATA_DISJOINT_ADAPT=1` (the XTX never also caches an expert the 4070 holds). All three: fp16 K/V in pinned RAM with 20,480
+  tokens a layer in VRAM, `--spec 4 --spec-min-p 0.5`, the draft head over the 40,525 tokens of
+  `terminal/data/draft_vocab_en.bin` (`--mtp-draft-vocab`; only acceptance changes), images on the CPU. All turn
+  off two gfx11 defaults: `STRATA_PF_GEMM=0` (long prompts give token 0 only) and `STRATA_HC_Q8=0` (8-bit
+  hyper-connection weights: lossy).
 - **Images:** up to 1,024 tokens a picture (`"max_tokens"` in the `vision` section; the reader's CPU default of 300
   shrinks an 832x480 photo). 5 s for a new picture on the CPU, ~1 s when the server has it cached.
-- **First build here** (8 jobs, nice 10): ~2 min from an empty folder (fetch, venv, 156 objects). Disk: 0.5 GB
-  for the checkout and its build dirs, 31 GiB of model files beside the Hub's 50 GiB.
+- **First build here** (8 jobs, nice 10): ~2 min from an empty folder (fetch, venv, 156 objects). The CUDA
+  plugin adds ~2.5 min (20 jobs). Disk: 0.5 GB for the checkout and its build dirs, 31 GiB of model files beside the Hub's 50 GiB.
+- **Gotcha:** the `.venv` made by a Nix `python3` cannot load numpy (`libstdc++.so.6` not found), so the model-file
+  step fails. Run `build.sh` with `LD_LIBRARY_PATH=/usr/lib`.

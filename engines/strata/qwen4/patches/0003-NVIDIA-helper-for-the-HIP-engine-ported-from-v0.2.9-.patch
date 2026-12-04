@@ -1,0 +1,1378 @@
+From 459258e096438ac3ff6210024fcb5b041da150dc Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 02:00:31 +0530
+Subject: [PATCH] NVIDIA helper for the HIP engine, ported from v0.2.9
+ patches 0023-0033
+
+STRATA_NV_HELPER=path/libstrata_nvhelper.so puts the --expert-cache-device1
+tier on an NVIDIA card. HIP and CUDA cannot share a build, so the CUDA side
+is a plugin (target strata_nvhelper of the CUDA configuration) behind a small
+C ABI (nv_helper_abi.h, SNV_ABI 7). Everything crosses through pinned host
+memory. On Qwen4 the RTX 4070 holds about 3,920 experts (9.4 GiB).
+
+- The plugin refuses a model or window size it was not built for
+  (kCompiledGeometry n_embd/n_ff, kWindowMaxT), so Flash-Next constants
+  come from the compiled geometry.
+- The host quantizes rows to q8_1 bit-identically to the card.
+- begin() splits into claim() and dispatch(); the launch runs in the CPU
+  pool's new pre-drain hook, so the workers start first.
+- adapt_nv: the helper's own adaptive tier (STRATA_NV_ADAPT_SWAPS, default
+  a sixth of --adapt-swaps), fills on the card's copy stream.
+- Opt-in: STRATA_NV_EARLY (launch at claim), STRATA_NV_PSUM (one weighted
+  sum per token; the verifier publishes its routing weights),
+  STRATA_NV_TIMING (card time), STRATA_NV_PRE_DRAIN=0 (old launch order).
+
+Not ported: 0026 tail skip and per-layer stats; 0027 STRATA_NV_EXPDEC (no
+kernel covers Q6_K 2048/512); 0023/0028 gu_swiglu (n_embd 2560 only); 0029
+delay probes and ADAPT_PROTECT; 0033's native_router_tail changes (the
+doorbell publish carries the weights instead).
+
+Qwen4, temperature 1: code 150.5 -> 165.3 tok/s (+10%), prose on a fixed
+text +8%. Greedy output differs only at near-tie tokens, as much as moving
+the same experts from the CPU to the 7900 XTX does.
+---
+ engine/cmake/strata_gpu_engine.cmake          |  10 +
+ engine/include/strata/core/nv_helper_abi.h    |  61 +++
+ engine/include/strata/core/remote_experts.hpp |  54 ++-
+ engine/include/strata/core/remote_meta.hpp    |  24 +
+ engine/include/strata/core/verify.hpp         |   5 +
+ engine/include/strata/kernels/cpu/pool.hpp    |   5 +
+ engine/src/core/expert_source.cpp             |  33 +-
+ engine/src/core/nv_helper_plugin.cu           | 277 ++++++++++++
+ engine/src/core/remote_experts.cpp            | 426 +++++++++++++++++-
+ engine/src/core/verify.cpp                    |   2 +-
+ engine/src/kernels/cpu/pool.cpp               |   5 +
+ engine/src/program/generate.cpp               |  52 ++-
+ 12 files changed, 926 insertions(+), 28 deletions(-)
+ create mode 100644 engine/include/strata/core/nv_helper_abi.h
+ create mode 100644 engine/include/strata/core/remote_meta.hpp
+ create mode 100644 engine/src/core/nv_helper_plugin.cu
+
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index cce8af6..14a650c 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -121,6 +121,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     endif()
+   endif()
+   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
++  # The cross-vendor expert helper's CUDA side (include/strata/core/nv_helper_abi.h): a plugin a HIP engine loads
++  # with dlopen (STRATA_NV_HELPER) to compute the experts an NVIDIA card holds.  Built on request only.
++  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
++    add_library(strata_nvhelper SHARED EXCLUDE_FROM_ALL src/core/nv_helper_plugin.cu)
++    target_link_libraries(strata_nvhelper PRIVATE strata_kernels CUDA::cudart_static)
++    set_target_properties(strata_nvhelper PROPERTIES CUDA_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden
++                                                     POSITION_INDEPENDENT_CODE ON)
++    # only snv_api leaves the plugin: the kernels' symbols must not bind to the HIP engine's namesakes
++    target_link_options(strata_nvhelper PRIVATE -Wl,--exclude-libs,ALL -Wl,-Bsymbolic -Wl,--no-undefined -Wl,--as-needed)
++  endif()
+   if(STRATA_WITH_LOOP_BUILD)   # the looped-core adapter (q4_lite only): its kernels and cuBLAS
+     target_sources(strata_kernels PRIVATE src/kernels/cuda/loop_adapter.cu)
+     target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})
+diff --git a/engine/include/strata/core/nv_helper_abi.h b/engine/include/strata/core/nv_helper_abi.h
+new file mode 100644
+index 0000000..c03a5c9
+--- /dev/null
++++ b/engine/include/strata/core/nv_helper_abi.h
+@@ -0,0 +1,61 @@
++// include/strata/core/nv_helper_abi.h - the cross-vendor expert helper: an NVIDIA card serving a HIP engine's
++// --expert-cache-device1 tier.  HIP and CUDA cannot share a build, so the CUDA side is a plugin
++// (libstrata_nvhelper.so: the CUDA configuration's target strata_nvhelper) that the HIP engine loads with dlopen when
++// STRATA_NV_HELPER names it.  Everything crosses through pinned host memory, as the same-make helpers do.
++// Plain C: the two sides are built by different compilers.
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define SNV_ABI 7
++
++/// One layer's expert format (strata::kernels::cpu::NativeFmt's fields the GPU kernels read).
++typedef struct SnvFmt {
++    int gu_type, d_type;
++    int64_t n_embd, n_ff;
++    int had_gu, had_d, had_block;
++} SnvFmt;
++
++typedef struct SnvApi {
++    int abi;
++    /// Card number as CUDA counts it; spin = busy-wait syncs (the layer waits on this card).  Fills *free_bytes.
++    int (*preflight)(int device, int spin, size_t* free_bytes);
++    /// pool_bytes of VRAM for expert slots, staging for cap_rows rows of h floats, meta_bytes of group metadata.
++    /// Refused unless h, ff, cap_rows and meta_bytes are the plugin's own (it is built for one model geometry).
++    int (*open)(int device, uint64_t pool_bytes, int cap_rows, int h, int ff, uint64_t meta_bytes);
++    void (*close)(void);
++    uint64_t (*pool_base)(void);   ///< device address of slot offset 0, for the metadata's blob pointers
++    float* (*host_x)(void);        ///< pinned: the layer's activations, n_tok x h
++    float* (*host_out)(void);      ///< pinned: the computed rows, packed in metadata order
++    void* (*host_meta)(void);      ///< pinned: the group metadata, copied to the card at each launch
++    int (*fill)(uint64_t off, const void* src, uint64_t bytes, int wait);
++    /// Pin host memory for the card's copy engine (the expert arena), so swap fills are DMA, not staged.
++    int (*register_host)(void* p, uint64_t bytes);
++    /// The adaptive tier: queue a slot fill on the card's own copy stream (beside the experts' launches)...
++    int (*swap_fill)(uint64_t off, const void* src, uint64_t bytes);
++    /// ...and 1 once every queued swap fill has landed, 0 while one is in flight, -1 on an error.
++    int (*swap_done)(void);
++    int (*read)(uint64_t off, void* dst, uint64_t bytes);   ///< card -> host, waits
++    int (*set_signs)(const float* sx, int h, const float* sh, int ff);
++    /// Run the grouped experts on host_x, write host_out.  x_q8: host_x holds the n_tok rows as q8_1 blocks (the
++    /// engine quantized them), else as floats the card quantizes.  Returns at once; wait() joins.
++    /// psum (STRATA_NV_PSUM): host_out gets n_tok rows, each token's rows summed with the metadata's weights, instead.
++    int (*launch)(const SnvFmt* fmt, int n_tok, int groups, int rows, int x_q8, int psum);
++    int (*wait)(void);
++    /// STRATA_NV_TIMING=1: the card's own time from a launch's first copy to its last write, summed over the launches
++    /// waited for (cudaEvent stamps; 0 when off).
++    double (*gpu_ms)(void);
++    const char* (*last_error)(void);
++} SnvApi;
++
++/// The plugin's one exported symbol.
++const SnvApi* snv_api(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/engine/include/strata/core/remote_experts.hpp b/engine/include/strata/core/remote_experts.hpp
+index ed24d17..9a62227 100644
+--- a/engine/include/strata/core/remote_experts.hpp
++++ b/engine/include/strata/core/remote_experts.hpp
+@@ -12,6 +12,8 @@
+ #include <utility>
+ #include <vector>
+ 
++struct SnvApi;   // strata/core/nv_helper_abi.h
++
+ namespace strata::core {
+ class RemoteExpertOpt;
+ 
+@@ -27,6 +29,10 @@ public:
+     /// Initialise the device before the host expert arena registers
+     /// tens of GiB of portable mapped memory with CUDA.
+     static bool preflight(int device, double& free_gib, std::string& err);
++    /// STRATA_NV_HELPER=path/libstrata_nvhelper.so: the helper tier lives on an NVIDIA card (CUDA ordinal
++    /// STRATA_NV_DEVICE, default 0) served by the CUDA plugin, so a HIP engine gets a CUDA helper.  Loaded once;
++    /// nullptr when unset, or when loading failed (`err` says why).
++    static const SnvApi* nv_helper(std::string* err = nullptr);
+     bool open(int device, int slots, int64_t layers, int64_t experts,
+               const std::vector<std::pair<int32_t, int32_t>>& ranked,
+               const ExpertCache& primary, ExpertSource& source,
+@@ -38,20 +44,30 @@ public:
+     bool begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
+                int64_t k, const int32_t* kind, const int32_t* primary_res,
+                std::string& err);
++    /// begin() in two steps: claim() decides this helper's rows (owns() answers after it), dispatch() stages
++    /// them and launches, so a caller can launch while the CPU pool already works.
++    bool claim(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind,
++               const int32_t* primary_res, std::string& err);
++    bool dispatch(int64_t layer, const float* x, int64_t n_tok, std::string& err);
+     bool owns(int64_t index) const { return owned_[(size_t) index] != 0; }
+     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
+-    bool holds(int64_t layer, int32_t expert) const { return cache_.slot_of(layer, expert) >= 0; }
++    bool holds(int64_t layer, int32_t expert) const { return slot_of(layer, expert) >= 0; }
+     bool optimized_decode() const { return remote_opt_ != nullptr; }
+     bool finish(float* out, std::string& err);
+-    int64_t resident() const { return cache_.resident(); }
++    int64_t resident() const { return nv_ ? (int64_t) nv_off_.size() : cache_.resident(); }
+     int64_t computed() const { return computed_; }
+     int64_t launched_layers() const { return launched_layers_; }
+-    double gib() const { return cache_.gib(); }
++    double gib() const { return nv_ ? (double) nv_pool_bytes_ / 1073741824.0 : cache_.gib(); }
+     uint64_t returned_bytes() const { return returned_bytes_; }
+     uint64_t full_row_bytes() const { return full_row_bytes_; }
+     /// host time spent in begin() (staging + launches) and in finish() (waiting for this GPU), cumulative
+     double ms_begin() const { return ms_begin_; }
+     double ms_wait() const { return ms_wait_; }
++    double ms_copy() const { return ms_copy_; }   ///< NVIDIA helper: host time copying its rows into the window's rows
++    /// STRATA_NV_PSUM (NVIDIA helper only): the verifier's mapped input rows (the `x` dispatch receives) and its mapped
++    /// routing weights at the same token index; the card then returns one weighted sum per token (rounding-level).
++    void set_psum(const float* x_base, const float* w_base) { ps_x_base_ = x_base; ps_w_base_ = w_base; }
++    static bool psum_wanted();   ///< STRATA_NV_PSUM=1
+ 
+     /// STRATA_PREFILL_HELPER_SOURCE (opt-in): copy up to `n` cached blobs into the host buffers `dst[i]`
+     /// on this helper's own stream and wait.  `hit[i]` is set where this helper held (layer, expert); the
+@@ -62,17 +78,44 @@ public:
+     bool copy_cached_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n,
+                            uint8_t* hit, std::string& err);
+ 
++    /// The NVIDIA helper's adaptive tier, at the primary's adapt rounds: per layer, experts no GPU holds (routed
++    /// `usage` >= 2) replace the helper's least-routed ones, and first its copies of experts the primary now holds
++    /// (`primary_res` >= 0 or in `pending`, the primary's swaps in flight).  The fills run on the card's copy stream;
++    /// a swapped-in expert is used once its fill has landed (checked at the next round), the evicted one at once
++    /// goes back to the CPU.  Up to `max_swaps` a round, by gain.  No-op outside NV mode.
++    bool adapt_nv(const std::vector<float>& usage, const std::vector<int32_t>& primary_res,
++                  const std::vector<std::pair<int32_t, int32_t>>& pending, int max_swaps, float min_gain,
++                  ExpertSource& source, std::string& err);
++    int64_t swapped() const { return nv_swapped_; }
++    double nv_gpu_ms() const;   ///< STRATA_NV_TIMING=1: the NVIDIA card's own time in the launches (0 otherwise)
++    bool nv() const { return nv_ != nullptr; }   ///< the slots live on an NVIDIA card (nv_helper())
++
+ private:
+     friend class RemoteExpertOpt;
++    int32_t slot_of(int64_t layer, int32_t expert) const {
++        if (!nv_) return cache_.slot_of(layer, expert);
++        const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
++        return layer >= 0 && expert >= 0 && expert < n_expert_ && i < nv_res_.size() ? nv_res_[i] : -1;
++    }
++    bool open_nv(int slots, int64_t layers, int64_t experts, const std::vector<std::pair<int32_t, int32_t>>& ranked,
++                 const ExpertCache& primary, ExpertSource& source, std::vector<uint8_t>& claimed, std::string& err,
++                 bool auto_size);
++    const SnvApi* nv_ = nullptr;          ///< set: the slots live on an NVIDIA card (nv_helper())
++    std::vector<int32_t> nv_res_;         ///< NV: (layer, expert) -> slot, or -1
++    std::vector<uint64_t> nv_off_;        ///< NV: slot -> byte offset in the plugin's pool
++    uint64_t nv_pool_bytes_ = 0;
++    std::vector<std::pair<int32_t, int32_t>> nv_landing_;   ///< NV swaps in flight: (residency index, slot)
++    int64_t nv_swapped_ = 0;
+     RemoteExpertOpt* remote_opt_ = nullptr;
+     int device_ = -1;
+     int64_t n_expert_ = 0;
+     int32_t groups_ = 0;
++    int64_t claimed_n_ = 0;   ///< the window's routed entries at the last claim()
+     int64_t computed_ = 0;
+     int64_t launched_layers_ = 0;
+     uint64_t returned_bytes_ = 0;
+     uint64_t full_row_bytes_ = 0;
+-    double ms_begin_ = 0, ms_wait_ = 0;
++    double ms_begin_ = 0, ms_wait_ = 0, ms_copy_ = 0;
+     ExpertCache cache_;
+     cudaStream_t stream_ = nullptr;
+     cudaStream_t read_stream_ = nullptr;   ///< STRATA_PREFILL_HELPER_SOURCE: cache -> host copies
+@@ -102,6 +145,9 @@ private:
+     std::vector<int32_t> group_of_, group_id_;
+     std::vector<int32_t> start_, dst_, tok_, original_row_;
+     std::vector<unsigned long long> ptr_;
++    const float* ps_x_base_ = nullptr;   ///< STRATA_NV_PSUM: the verifier's mapped input rows
++    const float* ps_w_base_ = nullptr;   ///< ... and its mapped routing weights (null: off)
++    int64_t ps_ntok_ = 0;                ///< the last dispatch's tokens
+ };
+ 
+ /// STRATA_PREFILL_HELPER_SOURCE (opt-in): the prompt path's view of the expert tiers, where a blob a helper
+diff --git a/engine/include/strata/core/remote_meta.hpp b/engine/include/strata/core/remote_meta.hpp
+new file mode 100644
+index 0000000..db0f009
+--- /dev/null
++++ b/engine/include/strata/core/remote_meta.hpp
+@@ -0,0 +1,24 @@
++// include/strata/core/remote_meta.hpp - one layer's group metadata for a helper GPU's grouped experts, as
++// RemoteExperts fills it.  The NVIDIA helper plugin (nv_helper_plugin.cu) reads the same bytes.
++#pragma once
++
++#include "strata/kernels/window_limits.hpp"
++
++#include <cstdint>
++
++namespace strata::core {
++
++inline constexpr int64_t kRemoteCap = strata::kernels::kWindowMaxT * 10;   // a window's rows x top-10
++
++// Small enough to copy as one pinned buffer per layer. The kernels read the
++// individual arrays through pointers into the same device allocation.
++struct RemoteMeta {
++    unsigned long long ptr[kRemoteCap];
++    int32_t start[kRemoteCap + 1];
++    int32_t dst[kRemoteCap];
++    int32_t tok[kRemoteCap];
++    int32_t count;
++    float w[kRemoteCap];   // STRATA_NV_PSUM: each row's routing weight (the NVIDIA helper sums rows per token)
++};
++
++}  // namespace strata::core
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index c78a852..d8b2952 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -105,8 +105,12 @@ public:
+     Verifier(const Verifier&) = delete;
+     Verifier& operator=(const Verifier&) = delete;
+     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
++    /// STRATA_NV_PSUM (before init/capture): every window publishes its routing weights to h_w() before the ring, so
++    /// the NVIDIA helper can return one weighted sum per token instead of a row per expert.
++    void set_nv_psum(bool on) { nv_psum_ = on; }
+     uint32_t* h_seq() const { return h_seq_; }
+     float* h_x() const { return h_x_; }
++    float* h_w() const { return h_w_; }
+     int32_t* h_ids() const { return h_ids_; }
+     float* h_ymiss() const { return h_ymiss_; }
+     void set_peer(PeerExperts* peer, int parity = 0);
+@@ -609,6 +613,7 @@ private:
+     // pipelined windows (pl_launch ...)
+     cudaStream_t ext_stream_ = nullptr;   ///< set_stream: the stage's shared stream (not destroyed here)
+     bool always_publish_ = false;
++    bool nv_psum_ = false;       // STRATA_NV_PSUM (set_nv_psum)
+     bool adapt_gate_wait(int32_t layer, std::string& err);
+     AdaptGate* adapt_gate_ = nullptr;     ///< 0.1.43: STRATA_ADAPT_OVERLAP's gate (null: off)
+     void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]);
+diff --git a/engine/include/strata/kernels/cpu/pool.hpp b/engine/include/strata/kernels/cpu/pool.hpp
+index aa4b49d..b98273c 100644
+--- a/engine/include/strata/kernels/cpu/pool.hpp
++++ b/engine/include/strata/kernels/cpu/pool.hpp
+@@ -269,6 +269,9 @@ public:
+     /// (nt x n_embd, copied), all of them pick the same `top` experts not in VRAM (`res_row[e] >= 0`) by their votes
+     /// over the tokens' top k, and each reads its static slices of those blobs.  The next batch of any kind stops it.
+     void prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row);
++    /// Run once by the host thread right after the next phase's tasks are published, before it drains its own share:
++    /// the workers start meanwhile.  The NVIDIA helper's launch goes here, off the layer's critical path.
++    void set_pre_drain(void (*fn)(void*), void* ctx) { pre_drain_fn_ = fn; pre_drain_ctx_ = ctx; }
+     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
+     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
+     int64_t multi_bytes = 0;
+@@ -307,6 +310,8 @@ public:
+     static constexpr std::chrono::seconds kStall{60};
+ 
+ private:
++    void (*pre_drain_fn_)(void*) = nullptr;
++    void* pre_drain_ctx_ = nullptr;
+     int phase_tasks(int64_t rows) const;
+     int tasks_ = 0;
+     void worker(int id);
+diff --git a/engine/src/core/expert_source.cpp b/engine/src/core/expert_source.cpp
+index 3afee19..12cf40e 100644
+--- a/engine/src/core/expert_source.cpp
++++ b/engine/src/core/expert_source.cpp
+@@ -5807,10 +5807,31 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+             d.plan->peer_signals_flag = true;
+         }
+     }
++    // the NVIDIA helper's rows first (claim); its launch (dispatch) waits for the CPU pool's first phase below, when
++    // the pool has work: the workers start meanwhile, so the launch leaves the layer's critical path.  (It is the
++    // only tier when present: open_nv.)  Other helpers launch at once (begin).
++    struct HelperLaunch {
++        ExpertDispatch* d;
++        const float* x;
++        int64_t n_tok;
++        bool failed = false, done = false;
++        static void run(void* p) {
++            auto& h = *(HelperLaunch*) p;
++            h.done = true;
++            static thread_local std::string e;
++            for (int r = 0; r < h.d->remote_count && !h.failed; ++r)
++                if (!h.d->remote[r]->dispatch(h.d->layers, h.x, h.n_tok, e)) { h.failed = true; h.d->fail = e.c_str(); }
++        }
++    } helper_launch{&d, x_f, n_tok};
++    // STRATA_NV_EARLY=1 (opt-in): the NVIDIA helper launches at its claim, before the CPU's jobs are built (2026-11-17:
++    // generate mode prose +2%, code +3%; the server, 3 runs each: within noise, so off)
++    static const bool nv_early = [] { const char* v = std::getenv("STRATA_NV_EARLY"); return v && v[0] == '1'; }();
++    helper_launch.done = nv_early || !(d.remote_count > 0 && d.remote[0]->nv());
+     if (d.remote_count > 0) {
+         static thread_local std::string remote_error;
+         for (int r = 0; r < d.remote_count; ++r) {
+-            if (!d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, remote_error)) {
++            if (!(helper_launch.done ? d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, remote_error)
++                                     : d.remote[r]->claim(d.layers, ids, n_tok, k, kind, d.host_res, remote_error))) {
+                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
+             }
+             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
+@@ -5867,6 +5888,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+             }
+         }
+     }
++    if (!helper_launch.done && npend > 0) HelperLaunch::run(&helper_launch);   // 149-cold batches: launch before them
+     // the CPU's experts this batch takes: all (mode 0, or no read), else by their state (want 0: the ready ones,
+     // want 2: those that landed since the last batch)
+     auto take = [&](int64_t e, uint8_t want) {
+@@ -6011,10 +6033,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+     const auto c3 = std::chrono::steady_clock::now();
+     if (d.plan != nullptr) d.plan->cpu_jobs = njobs;
+     pt("run", njobs);
++    // STRATA_NV_PRE_DRAIN=0: launch the helpers before the pool instead (the old order, for A/B)
++    static const bool pre_drain = [] { const char* v = std::getenv("STRATA_NV_PRE_DRAIN"); return !(v && v[0] == '0'); }();
++    if (!helper_launch.done && !pre_drain) HelperLaunch::run(&helper_launch);
++    if (!helper_launch.done && njobs > 0 && npend == 0) d.pool->set_pre_drain(&HelperLaunch::run, &helper_launch);
+     if (njobs > 0 && npend == 0) {
+         if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
+         else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
+     }
++    if (!helper_launch.done) {   // no pool phase ran: launch now
++        d.pool->set_pre_drain(nullptr, nullptr);
++        HelperLaunch::run(&helper_launch);
++    }
++    if (helper_launch.failed) { d.failed = true; d.fail_layer = d.layers; return; }
+     if (d.remote_count > 0) {
+         static thread_local std::string remote_error;
+         for (int r = 0; r < d.remote_count; ++r)
+diff --git a/engine/src/core/nv_helper_plugin.cu b/engine/src/core/nv_helper_plugin.cu
+new file mode 100644
+index 0000000..d0d2789
+--- /dev/null
++++ b/engine/src/core/nv_helper_plugin.cu
+@@ -0,0 +1,277 @@
++// src/core/nv_helper_plugin.cu - the CUDA side of the cross-vendor expert helper (nv_helper_abi.h).  Built into
++// libstrata_nvhelper.so by the CUDA configuration (target strata_nvhelper); a HIP engine loads it to compute the
++// experts an NVIDIA card holds.  It runs the same kernels the CUDA engine's RemoteExperts runs, on one stream.
++#include "strata/core/geometry.hpp"
++#include "strata/core/nv_helper_abi.h"
++#include "strata/core/remote_meta.hpp"
++#include "strata/kernels/iq_kernels.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++namespace {
++constexpr int CAP = (int) strata::core::kRemoteCap;
++using Meta = strata::core::RemoteMeta;   // filled by the HIP side in host_meta()
++
++struct State {
++    int dev = -1, h = 0, ff = 0;
++    cudaStream_t s = nullptr, rs = nullptr, fs = nullptr;
++    cudaEvent_t fill_ev = nullptr, t0 = nullptr, t1 = nullptr, tq = nullptr, tg = nullptr;   // STRATA_NV_TIMING
++    double gpu_ms = 0, q_ms = 0, g_ms = 0, c_ms = 0;
++    bool fills_queued = false;
++    uint8_t* pool = nullptr;
++    float *h_x = nullptr, *h_out = nullptr, *z_x = nullptr, *z_out = nullptr, *d_xr = nullptr, *d_out = nullptr;
++    void *h_meta = nullptr, *z_meta = nullptr, *d_meta = nullptr, *d_scratch = nullptr;
++    uint8_t* d_q8 = nullptr;
++    const float *d_sx = nullptr, *d_sh = nullptr;
++    std::string err;
++} S;
++
++// A layer's inputs onto the card in one pass over the link: the metadata's used entries and the q8_1 rows.  The
++// grouped kernels then read card memory; read in place, every block would cross the link again for them.
++__global__ void stage_in(const Meta* __restrict__ hm, Meta* __restrict__ dm, const int4* __restrict__ hx,
++                         int4* __restrict__ dx, int groups, int rows, int nx16) {
++    const int t = blockIdx.x * blockDim.x + threadIdx.x, nt = gridDim.x * blockDim.x;
++    for (int i = t; i < nx16; i += nt) dx[i] = hx[i];
++    for (int i = t; i < groups; i += nt) dm->ptr[i] = hm->ptr[i];
++    for (int i = t; i <= groups; i += nt) dm->start[i] = hm->start[i];
++    for (int i = t; i < rows; i += nt) { dm->dst[i] = hm->dst[i]; dm->tok[i] = hm->tok[i]; dm->w[i] = hm->w[i]; }
++    if (t == 0) dm->count = hm->count;
++}
++
++// STRATA_NV_PSUM: token t's rows summed with their routing weights, in row order (rounding-level vs the engine's own
++// combine order); one block row per token, so the x4 link carries n_tok rows instead of one per routed expert.
++__global__ void psum_rows(const float4* __restrict__ rows, const Meta* __restrict__ m, float4* __restrict__ out, int n_rows,
++                          int n4) {
++    const int tk = blockIdx.y;
++    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < n4; c += gridDim.x * blockDim.x) {
++        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        for (int i = 0; i < n_rows; ++i) {
++            if (m->tok[i] != tk) continue;
++            const float w = m->w[i];
++            const float4 r = rows[(size_t) m->dst[i] * n4 + c];
++            acc.x = fmaf(r.x, w, acc.x);
++            acc.y = fmaf(r.y, w, acc.y);
++            acc.z = fmaf(r.z, w, acc.z);
++            acc.w = fmaf(r.w, w, acc.w);
++        }
++        out[(size_t) tk * n4 + c] = acc;
++    }
++}
++
++// The rows to the host in 16-byte stores: the down kernel writes one float per warp, and 4-byte writes over the
++// chipset's PCIe x4 link cost several times the whole layer's compute.
++__global__ void rows_to_host(const float4* __restrict__ src, float4* __restrict__ dst, int n4) {
++    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) dst[i] = src[i];
++}
++
++bool ok(cudaError_t e, const char* what) {
++    if (e == cudaSuccess) return true;
++    S.err = std::string(what) + ": " + cudaGetErrorString(e);
++    cudaGetLastError();
++    return false;
++}
++
++int p_preflight(int device, int spin, size_t* free_bytes) {
++    // The layer waits on this card from the CPU pool's critical path: spin instead of sleeping (only possible
++    // before the context exists).
++    if (spin) cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
++    cudaGetLastError();
++    size_t total = 0;
++    if (!ok(cudaSetDevice(device), "cudaSetDevice") || !ok(cudaMemGetInfo(free_bytes, &total), "cudaMemGetInfo"))
++        return -1;
++    return 0;
++}
++
++void p_close() {
++    if (S.dev < 0) return;
++    if (S.gpu_ms > 0)   // STRATA_NV_TIMING
++        std::fprintf(stderr, "strata nvhelper: card ms: quantize %.1f, experts %.1f, rows out %.1f, total %.1f\n",
++                     S.q_ms, S.g_ms, S.c_ms, S.gpu_ms);
++    cudaSetDevice(S.dev);
++    if (S.s) cudaStreamSynchronize(S.s);
++    if (S.rs) cudaStreamSynchronize(S.rs);
++    if (S.fs) cudaStreamSynchronize(S.fs);
++    for (void* p : {(void*) S.pool, S.d_meta, (void*) S.d_scratch, (void*) S.d_q8, (void*) S.d_xr, (void*) S.d_out})
++        if (p) cudaFree(p);
++    for (void* p : {(void*) S.h_x, (void*) S.h_out, S.h_meta})
++        if (p) cudaFreeHost(p);
++    if (S.s) cudaStreamDestroy(S.s);
++    if (S.rs) cudaStreamDestroy(S.rs);
++    if (S.fs) cudaStreamDestroy(S.fs);
++    if (S.fill_ev) cudaEventDestroy(S.fill_ev);
++    if (S.t0) cudaEventDestroy(S.t0);
++    if (S.t1) cudaEventDestroy(S.t1);
++    if (S.tq) cudaEventDestroy(S.tq);
++    if (S.tg) cudaEventDestroy(S.tg);
++    S = State{};
++}
++
++int p_open(int device, uint64_t pool_bytes, int cap_rows, int h, int ff, uint64_t meta_bytes) {
++    p_close();
++    if (cap_rows != CAP || meta_bytes != sizeof(Meta)) {
++        S.err = "the engine and the plugin were built with different window sizes (STRATA_WINDOW_MAX_T)";
++        return -1;
++    }
++    // the kernels and the metadata are compiled for one model shape (-DSTRATA_GEOMETRY)
++    if (h != strata::core::kCompiledGeometry.n_embd || ff != strata::core::kCompiledGeometry.n_ff) {
++        S.err = "the engine and the plugin were built for different model geometries (STRATA_GEOMETRY)";
++        return -1;
++    }
++    S.dev = device;
++    S.h = h;
++    S.ff = ff;
++    const size_t scratch = strata::kernels::native_expert_scratch_bytes(CAP, ff);
++    const bool good =
++        ok(cudaSetDevice(device), "cudaSetDevice") &&
++        ok(cudaStreamCreateWithFlags(&S.s, cudaStreamNonBlocking), "stream") &&
++        ok(cudaStreamCreateWithFlags(&S.rs, cudaStreamNonBlocking), "read stream") &&
++        ok(cudaStreamCreateWithFlags(&S.fs, cudaStreamNonBlocking), "swap stream") &&
++        ok(cudaEventCreateWithFlags(&S.fill_ev, cudaEventDisableTiming), "swap event") &&
++        ok(cudaMalloc((void**) &S.pool, pool_bytes), "expert slots") &&
++        ok(cudaHostAlloc((void**) &S.h_x, (size_t) CAP * h * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging") &&
++        ok(cudaHostAlloc((void**) &S.h_out, (size_t) CAP * h * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging") &&
++        ok(cudaHostAlloc(&S.h_meta, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "metadata staging") &&
++        ok(cudaHostGetDevicePointer(&S.z_meta, S.h_meta, 0), "mapped metadata") &&
++        ok(cudaMalloc(&S.d_meta, sizeof(Meta)), "group metadata") &&
++        ok(cudaHostGetDevicePointer((void**) &S.z_x, S.h_x, 0), "mapped input") &&
++        ok(cudaHostGetDevicePointer((void**) &S.z_out, S.h_out, 0), "mapped result") &&
++        ok(cudaMalloc((void**) &S.d_q8, (size_t) CAP * (h / 32) * 36), "activation") &&
++        ok(cudaMalloc((void**) &S.d_xr, (size_t) CAP * h * sizeof(float)), "rotated input") &&
++        ok(cudaMalloc((void**) &S.d_out, (size_t) (CAP + strata::kernels::kWindowMaxT) * h * sizeof(float)), "result") &&
++        ok(cudaMalloc(&S.d_scratch, scratch), "scratch");
++    const char* tv = std::getenv("STRATA_NV_TIMING");
++    if (good && tv != nullptr && tv[0] == '1') {
++        cudaEventCreate(&S.t0);
++        cudaEventCreate(&S.t1);
++        cudaEventCreate(&S.tq);
++        cudaEventCreate(&S.tg);
++    }
++    if (!good) {
++        const std::string e = S.err;
++        p_close();
++        S.err = e;
++        return -1;
++    }
++    return 0;
++}
++
++int p_fill(uint64_t off, const void* src, uint64_t bytes, int wait) {
++    cudaSetDevice(S.dev);
++    if (!ok(cudaMemcpyAsync(S.pool + off, src, bytes, cudaMemcpyHostToDevice, S.s), "slot fill")) return -1;
++    return wait && !ok(cudaStreamSynchronize(S.s), "slot fill wait") ? -1 : 0;
++}
++
++int p_register_host(void* p, uint64_t bytes) {
++    return ok(cudaHostRegister(p, bytes, cudaHostRegisterPortable), "cudaHostRegister") ? 0 : -1;
++}
++
++int p_swap_fill(uint64_t off, const void* src, uint64_t bytes) {
++    cudaSetDevice(S.dev);
++    if (!ok(cudaMemcpyAsync(S.pool + off, src, bytes, cudaMemcpyHostToDevice, S.fs), "swap fill")) return -1;
++    S.fills_queued = true;
++    return 0;
++}
++
++int p_swap_done() {
++    cudaSetDevice(S.dev);
++    if (S.fills_queued) {   // the event after the last batch: one query answers for all of them
++        if (!ok(cudaEventRecord(S.fill_ev, S.fs), "swap event")) return -1;
++        S.fills_queued = false;
++    }
++    const cudaError_t e = cudaEventQuery(S.fill_ev);
++    if (e == cudaErrorNotReady) { cudaGetLastError(); return 0; }
++    return ok(e, "swap wait") ? 1 : -1;
++}
++
++int p_read(uint64_t off, void* dst, uint64_t bytes) {
++    cudaSetDevice(S.dev);
++    return ok(cudaMemcpyAsync(dst, S.pool + off, bytes, cudaMemcpyDeviceToHost, S.rs), "slot read") &&
++                   ok(cudaStreamSynchronize(S.rs), "slot read wait")
++               ? 0 : -1;
++}
++
++int p_set_signs(const float* sx, int h, const float* sh, int ff) {
++    cudaSetDevice(S.dev);
++    S.d_sx = strata::kernels::hadamard_device_signs(sx, h);
++    S.d_sh = strata::kernels::hadamard_device_signs(sh, ff);
++    return ok(cudaGetLastError(), "hadamard signs") ? 0 : -1;
++}
++
++// No copy-engine work on this path (kernels move the bytes), so the adaptive tier's slot fills never queue in front
++// of a layer.
++int p_launch(const SnvFmt* f, int n_tok, int groups, int rows, int x_q8, int psum) {
++    cudaSetDevice(S.dev);
++    if (S.t0) cudaEventRecord(S.t0, S.s);
++    const int nx16 = x_q8 ? n_tok * (S.h / 32) * 36 / 16 : 0;
++    stage_in<<<8, 256, 0, S.s>>>((const Meta*) S.z_meta, (Meta*) S.d_meta, (const int4*) S.z_x, (int4*) S.d_q8,
++                                 groups, rows, nx16);
++    if (!x_q8) {   // floats from pinned host memory (zero-copy), quantized here
++        const float* xe = S.z_x;
++        if (f->had_gu) {
++            strata::kernels::hadamard_rows(xe, S.d_xr, n_tok, S.h, f->had_block, S.d_sx, S.s);
++            xe = S.d_xr;
++        }
++        strata::kernels::quantize_q8_1_rows(xe, n_tok, S.h, S.d_q8, S.s);
++    }
++    if (S.tq) cudaEventRecord(S.tq, S.s);
++    auto L = strata::kernels::native_expert_layout(f->gu_type, f->d_type, f->n_embd, f->n_ff);
++    if (f->had_d) {
++        L.had_block = f->had_block;
++        L.d_signs = S.d_sh;
++    }
++    auto* m = (Meta*) S.d_meta;
++    strata::kernels::native_expert_grouped(L, m->ptr, m->start, &m->count, m->dst, m->tok, groups, rows, S.d_q8,
++                                           S.d_scratch, S.d_out, S.s);
++    const float* back = S.d_out;
++    int back_rows = rows;
++    if (psum) {   // the per-token sums go after the rows (d_out has room for a window's tokens there)
++        float* sums = S.d_out + (size_t) CAP * S.h;
++        psum_rows<<<dim3((unsigned) ((S.h / 4 + 255) / 256), (unsigned) n_tok), 256, 0, S.s>>>(
++            (const float4*) S.d_out, (const Meta*) S.d_meta, (float4*) sums, rows, S.h / 4);
++        back = sums;
++        back_rows = n_tok;
++    }
++    if (S.tg) cudaEventRecord(S.tg, S.s);
++    const int n4 = back_rows * S.h / 4;
++    rows_to_host<<<std::min(64, (n4 + 255) / 256), 256, 0, S.s>>>((const float4*) back, (float4*) S.z_out, n4);
++    if (S.t1) cudaEventRecord(S.t1, S.s);
++    return ok(cudaGetLastError(), "expert launch") ? 0 : -1;
++}
++
++// Spins without a timeout: the layer cannot finish without these rows.  A card busy with other work (a game) slows
++// every layer by its wait, so stop the helper first.
++int p_wait() {
++    cudaError_t e;
++    while ((e = cudaStreamQuery(S.s)) == cudaErrorNotReady) {
++    }
++    if (!ok(e, "expert wait")) return -1;
++    if (S.t1) {
++        float ms = 0;
++        if (cudaEventElapsedTime(&ms, S.t0, S.t1) == cudaSuccess) S.gpu_ms += ms;
++        if (cudaEventElapsedTime(&ms, S.t0, S.tq) == cudaSuccess) S.q_ms += ms;
++        if (cudaEventElapsedTime(&ms, S.tq, S.tg) == cudaSuccess) S.g_ms += ms;
++        if (cudaEventElapsedTime(&ms, S.tg, S.t1) == cudaSuccess) S.c_ms += ms;
++        cudaGetLastError();
++    }
++    return 0;
++}
++
++const SnvApi kApi = {
++    SNV_ABI, p_preflight, p_open, p_close,
++    [] { return (uint64_t) (uintptr_t) S.pool; },
++    [] { return S.h_x; },
++    [] { return S.h_out; },
++    [] { return S.h_meta; },
++    p_fill, p_register_host, p_swap_fill, p_swap_done, p_read, p_set_signs, p_launch, p_wait,
++    [] { return S.gpu_ms; },
++    [] { return S.err.c_str(); },
++};
++} // namespace
++
++extern "C" __attribute__((visibility("default"))) const SnvApi* snv_api(void) { return &kApi; }
+diff --git a/engine/src/core/remote_experts.cpp b/engine/src/core/remote_experts.cpp
+index 7fc2f5f..bc53b9e 100644
+--- a/engine/src/core/remote_experts.cpp
++++ b/engine/src/core/remote_experts.cpp
+@@ -1,6 +1,8 @@
+ #include "strata/core/remote_experts.hpp"
+ #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
+ #include "strata/core/remote_expert_opt.hpp"
++#include "strata/core/remote_meta.hpp"
++#include "strata/core/nv_helper_abi.h"
+ 
+ #include "strata/kernels/cpu/expert_layout.hpp"
+ #include "strata/kernels/cpu/hadamard.hpp"
+@@ -9,8 +11,16 @@
+ #include "strata/kernels/s2_expert_grouped.hpp"
+ #include "strata/kernels/window_limits.hpp"
+ 
++// The NVIDIA helper (STRATA_NV_HELPER) needs dlopen and the AVX2 q8_1 quantizer below: a HIP engine on x86-64 Linux.
++#if defined(STRATA_USE_HIP) && defined(__linux__) && defined(__x86_64__)
++#define STRATA_NV_HELPER_BUILD 1
++#include <dlfcn.h>
++#include <immintrin.h>
++#endif
++
+ #include <algorithm>
+ #include <chrono>
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -19,17 +29,8 @@ namespace strata::core {
+ namespace {
+ constexpr int64_t H = strata::kernels::cpu::H;
+ constexpr int64_t FF = strata::kernels::cpu::FF;
+-constexpr int64_t CAP = strata::kernels::kWindowMaxT * 10;   // a window's rows x top-10
+-
+-// Small enough to copy as one pinned buffer per layer. The kernels read the
+-// individual arrays through pointers into the same device allocation.
+-struct RemoteMeta {
+-    unsigned long long ptr[CAP];
+-    int32_t start[CAP + 1];
+-    int32_t dst[CAP];
+-    int32_t tok[CAP];
+-    int32_t count;
+-};
++constexpr int64_t CAP = kRemoteCap;
++constexpr int64_t K = strata::core::kCompiledGeometry.n_expert_used;   // claim() takes no other routing width
+ 
+ struct DeviceScope {
+     int previous = -1;
+@@ -68,7 +69,100 @@ bool check(cudaError_t result, const char* what, std::string& err, int device) {
+ 
+ RemoteExperts::~RemoteExperts() { close(); }
+ 
++const SnvApi* RemoteExperts::nv_helper(std::string* err) {
++    static std::string why;
++    static const SnvApi* api = [] () -> const SnvApi* {
++        const char* path = std::getenv("STRATA_NV_HELPER");
++        if (path == nullptr || path[0] == '\0') return nullptr;
++#if !defined(STRATA_NV_HELPER_BUILD)
++        why = "STRATA_NV_HELPER: only a HIP build on x86-64 Linux loads an NVIDIA helper";
++        return nullptr;
++#else
++        // RTLD_LOCAL: the plugin's CUDA kernels share names with this engine's HIP ones
++        void* lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++        if (lib == nullptr) { why = std::string("STRATA_NV_HELPER: ") + dlerror(); return nullptr; }
++        auto get = (const SnvApi* (*)()) dlsym(lib, "snv_api");
++        const SnvApi* a = get ? get() : nullptr;
++        if (a == nullptr || a->abi != SNV_ABI) {
++            why = std::string("STRATA_NV_HELPER: ") + path + " is not a plugin of this engine (ABI " +
++                  std::to_string(a ? a->abi : -1) + ", want " + std::to_string(SNV_ABI) + ")";
++            return nullptr;
++        }
++        return a;
++#endif
++    }();
++    if (err != nullptr) *err = why;
++    return api;
++}
++
++namespace {
++#if defined(STRATA_NV_HELPER_BUILD)
++// q8_1 blocks of `n_tok` rows of H floats, bit for bit the GPU's quantize_q8_1_rows (iq_kernels.cu, IEEE division):
++// d = amax / 127 and the block sum taken in its warp's XOR-butterfly order (lane j + lane j^16, then ^8, ^4, ^2, ^1;
++// a + b == b + a, so every lane holds lane 0's sum), both kept finite as fp16 (q8_1_finite.hpp); codes roundf'ed.
++__attribute__((target("avx2,f16c"))) void quantize_q8_1_host(const float* x, int64_t n_tok, void* out) {
++    struct Blk { uint16_t d, s; int8_t qs[32]; };
++    static_assert(sizeof(Blk) == 36, "block_q8_1");
++    const __m256 sign = _mm256_set1_ps(-0.0f), half = _mm256_set1_ps(0.5f), one = _mm256_set1_ps(1.0f);
++    auto finite = [](float v) { return std::fabs(v) > 65504.0f ? std::copysign(65504.0f, v) : v; };
++    auto* b = (Blk*) out;
++    for (int64_t i = 0; i < n_tok * H / 32; ++i, ++b) {
++        const float* p = x + i * 32;
++        const __m256 v0 = _mm256_loadu_ps(p), v1 = _mm256_loadu_ps(p + 8), v2 = _mm256_loadu_ps(p + 16),
++                     v3 = _mm256_loadu_ps(p + 24);
++        __m256 m = _mm256_max_ps(_mm256_max_ps(_mm256_andnot_ps(sign, v0), _mm256_andnot_ps(sign, v1)),
++                                 _mm256_max_ps(_mm256_andnot_ps(sign, v2), _mm256_andnot_ps(sign, v3)));
++        m = _mm256_max_ps(m, _mm256_permute2f128_ps(m, m, 1));
++        m = _mm256_max_ps(m, _mm256_shuffle_ps(m, m, 0x4E));
++        m = _mm256_max_ps(m, _mm256_shuffle_ps(m, m, 0xB1));
++        const float amax = _mm256_cvtss_f32(m);
++        __m256 t = _mm256_add_ps(_mm256_add_ps(v0, v2), _mm256_add_ps(v1, v3));    // ^16, then ^8
++        t = _mm256_add_ps(t, _mm256_permute2f128_ps(t, t, 1));                      // ^4
++        t = _mm256_add_ps(t, _mm256_shuffle_ps(t, t, 0x4E));                        // ^2
++        t = _mm256_add_ps(t, _mm256_shuffle_ps(t, t, 0xB1));                        // ^1
++        const float d = std::fabs(amax / 127.0f) > 65504.0f ? 65504.0f : amax / 127.0f;
++        const __m256 dv = _mm256_set1_ps(d), lim = _mm256_set1_ps(127.0f);
++        __m256i q[4];
++        const __m256 vs[4] = {v0, v1, v2, v3};
++        for (int k = 0; k < 4; ++k) {
++            const __m256 y = _mm256_div_ps(vs[k], dv);
++            __m256 r = _mm256_round_ps(y, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);   // roundf: half away from zero
++            const __m256 up = _mm256_cmp_ps(_mm256_andnot_ps(sign, _mm256_sub_ps(y, r)), half, _CMP_GE_OQ);
++            r = _mm256_add_ps(r, _mm256_and_ps(up, _mm256_or_ps(one, _mm256_and_ps(sign, y))));
++            r = _mm256_min_ps(_mm256_max_ps(r, _mm256_sub_ps(_mm256_setzero_ps(), lim)), lim);
++            q[k] = _mm256_cvtps_epi32(amax == 0.0f ? _mm256_setzero_ps() : r);
++        }
++        const __m256i w01 = _mm256_packs_epi32(q[0], q[1]), w23 = _mm256_packs_epi32(q[2], q[3]);
++        const __m256i b8 = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(w01, w23), _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
++        _mm256_storeu_si256((__m256i*) b->qs, b8);
++        b->d = _cvtss_sh(d, _MM_FROUND_TO_NEAREST_INT);
++        b->s = _cvtss_sh(finite(_mm256_cvtss_f32(t)), _MM_FROUND_TO_NEAREST_INT);
++    }
++}
++#endif
++
++int nv_device() {
++    const char* v = std::getenv("STRATA_NV_DEVICE");
++    return v != nullptr && v[0] != '\0' ? std::atoi(v) : 0;
++}
++bool nv_spin() {
++    const char* v = std::getenv("STRATA_REMOTE_SPIN");
++    return !(v != nullptr && v[0] == '0');
++}
++} // namespace
++
+ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
++    std::string why;
++    if (const SnvApi* nv = nv_helper(&why)) {
++        size_t free_bytes = 0;
++        if (nv->preflight(nv_device(), nv_spin() ? 1 : 0, &free_bytes) != 0) {
++            err = std::string("NVIDIA helper: ") + nv->last_error();
++            return false;
++        }
++        free_gib = (double) free_bytes / 1073741824.0;
++        return true;
++    }
++    if (!why.empty()) { err = why; return false; }
+     int count = 0;
+     if (!check(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err, device)) return false;
+     if (device < 0 || device >= count) {
+@@ -99,6 +193,20 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
+ 
+ void RemoteExperts::close() {
+     if (device_ < 0) return;
++    if (nv_) {
++        nv_->close();
++        nv_ = nullptr;
++        nv_res_.clear();
++        nv_off_.clear();
++        nv_landing_.clear();
++        nv_pool_bytes_ = 0;
++        h_x_ = h_out_ = nullptr;
++        h_meta_ = nullptr;
++        device_ = -1;
++        original_row_.clear();
++        layers_present_.clear();
++        return;
++    }
+     DeviceScope scope(device_);
+     if (scope.ok) {
+         if (stream_) cudaStreamSynchronize(stream_);
+@@ -138,6 +246,10 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
+                          const ExpertCache& primary, ExpertSource& source,
+                          std::vector<uint8_t>& claimed, std::string& err, bool auto_size) {
+     close();
++    if (nv_helper() != nullptr) {
++        device_ = device;
++        return open_nv(slots, layers, experts, ranked, primary, source, claimed, err, auto_size);
++    }
+     int count = 0;
+     if (!check(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err, device)) return false;
+     if (device < 0 || device >= count || slots <= 0 || ranked.empty() ||
+@@ -262,14 +374,198 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
+     return true;
+ }
+ 
++bool RemoteExperts::open_nv(int slots, int64_t layers, int64_t experts,
++                            const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
++                            ExpertSource& source, std::vector<uint8_t>& claimed, std::string& err, bool auto_size) {
++    const SnvApi* nv = nv_helper();
++    if (nv->pool_base() != 0) {   // the plugin holds one card's state: a second tier would take the first one's
++        err = "NVIDIA helper: it serves one tier only (--expert-cache-device1)";
++        device_ = -1;
++        return false;
++    }
++    const auto& lay = strata::kernels::cpu::expert_layout();
++    auto fail = [&](const std::string& why) { err = "NVIDIA helper: " + why; nv->close(); device_ = -1; return false; };
++    if (!lay.native) return fail("needs a native (GGUF) expert pack");
++    if (slots <= 0 || ranked.empty() || layers <= 0 || experts <= 0 ||
++        claimed.size() != (size_t) layers * (size_t) experts)
++        return fail("need ranked experts and a positive slot count");
++    size_t free_bytes = 0;
++    if (nv->preflight(nv_device(), nv_spin() ? 1 : 0, &free_bytes) != 0) return fail(nv->last_error());
++    // the staging, scratch, the CUDA context's later allocations and the desktop this card may also drive:
++    // STRATA_NV_RESERVE_MIB stays free (default 1536; the CUDA helpers keep 512 on a card of their own)
++    const char* rv = std::getenv("STRATA_NV_RESERVE_MIB");
++    const uint64_t reserve_mib = rv != nullptr && rv[0] != '\0' ? (uint64_t) std::atoll(rv) : 1536;
++    const uint64_t keep = (reserve_mib << 20) + (uint64_t) CAP * H * sizeof(float) * 3;
++    std::vector<std::pair<int32_t, int32_t>> selected;
++    std::vector<uint64_t> off;
++    std::vector<uint8_t> picked(claimed.size(), 0);
++    uint64_t needed = 0;
++    for (const auto& pair : ranked) {
++        if (pair.first < 0 || pair.first >= layers || pair.second < 0 || pair.second >= experts) continue;
++        const size_t index = (size_t) pair.first * (size_t) experts + (size_t) pair.second;
++        if (primary.slot_of(pair.first, pair.second) >= 0 || claimed[index] || picked[index]) continue;
++        const uint64_t bytes = (lay.blob_bytes(pair.first) + 255) / 256 * 256;
++        if (auto_size && needed + bytes + keep > free_bytes) break;
++        selected.push_back(pair);
++        off.push_back(needed);
++        needed += bytes;
++        picked[index] = 1;
++        if ((int) selected.size() >= slots) break;
++    }
++    if (selected.empty()) return fail("no unclaimed expert fits");
++    if (needed + keep > free_bytes)
++        return fail("the slots leave less than STRATA_NV_RESERVE_MIB free; lower --expert-cache-device1");
++    if (nv->open(nv_device(), needed, (int) CAP, (int) H, (int) FF, sizeof(RemoteMeta)) != 0)
++        return fail(nv->last_error());
++    nv_ = nv;
++    n_expert_ = experts;
++    nv_res_.assign((size_t) layers * (size_t) experts, -1);
++    {   // the arena pinned for this card too, when it is one block, so the adaptive tier's fills are plain DMA
++        uintptr_t lo = UINTPTR_MAX, hi = 0;
++        uint64_t total = 0;
++        // each layer's first and last blob only: in the resident RAM mode blob() may read a file, and an arena is
++        // one linear block, so its ends and the summed sizes agree only then
++        for (int64_t l = 0; l < layers && lo != 0; ++l)
++            for (const int64_t e : {(int64_t) 0, experts - 1}) {
++                const uint8_t* b = source.blob(l, e);
++                if (b == nullptr) { lo = 0; break; }
++                lo = std::min(lo, (uintptr_t) b);
++                hi = std::max(hi, (uintptr_t) b + (uintptr_t) lay.blob_bytes(l));
++            }
++        for (int64_t l = 0; l < layers; ++l) total += lay.blob_bytes(l) * (uint64_t) experts;
++        const bool block = lo != 0 && hi > lo && hi - lo == total;
++        const char* why = !block ? "the arena is not one block" : nv->register_host((void*) lo, hi - lo) != 0 ? nv->last_error() : nullptr;
++        std::fprintf(stderr, "strata generate: NVIDIA helper: %s\n",
++                     why ? (std::string("arena not pinned for it (") + why + "); its swaps copy through staging").c_str()
++                         : (std::to_string((hi - lo) >> 20) + " MiB of expert arena pinned for its copy engine").c_str());
++    }
++    for (size_t i = 0; i < selected.size(); ++i) {
++        const auto& [l, e] = selected[i];
++        const uint8_t* blob = source.blob(l, e);
++        if (blob == nullptr || nv->fill(off[i], blob, lay.blob_bytes(l), i + 1 == selected.size()) != 0) {
++            const std::string why = blob ? nv->last_error() : "the expert source has no blob";
++            close();
++            return fail(why);
++        }
++        nv_res_[(size_t) l * (size_t) experts + (size_t) e] = (int32_t) i;
++    }
++    nv_off_ = std::move(off);
++    nv_pool_bytes_ = needed;
++    {   // the first slot back, byte for byte: proves the copies and the offsets
++        const auto& [l, e] = selected.front();
++        std::vector<uint8_t> back(lay.blob_bytes(l));
++        if (nv->read(nv_off_[0], back.data(), back.size()) != 0 ||
++            std::memcmp(back.data(), source.blob(l, e), back.size()) != 0) {
++            close();
++            return fail("slot 0 did not read back as written");
++        }
++    }
++    if (strata::kernels::cpu::hadamard_spec().any() &&
++        nv->set_signs(strata::kernels::cpu::hadamard_signs((int) H), (int) H,
++                      strata::kernels::cpu::hadamard_signs((int) FF), (int) FF) != 0) {
++        const std::string why = nv->last_error();
++        close();
++        return fail(why);
++    }
++    h_x_ = nv->host_x();
++    h_out_ = nv->host_out();
++    h_meta_ = nv->host_meta();
++    owned_.resize(CAP);
++    layers_present_.assign((size_t) layers, 0);
++    group_of_.resize(CAP);
++    group_id_.reserve(CAP);
++    ptr_.reserve(CAP);
++    start_.reserve(CAP + 1);
++    dst_.reserve(CAP);
++    tok_.reserve(CAP);
++    original_row_.reserve(CAP);
++    computed_ = 0;
++    launched_layers_ = 0;
++    returned_bytes_ = full_row_bytes_ = 0;
++    for (const auto& pair : selected) {
++        layers_present_[(size_t) pair.first] = 1;
++        claimed[(size_t) pair.first * (size_t) experts + (size_t) pair.second] = 1;
++    }
++    return true;
++}
++
++double RemoteExperts::nv_gpu_ms() const { return nv_ ? nv_->gpu_ms() : 0.0; }
++
++bool RemoteExperts::adapt_nv(const std::vector<float>& usage, const std::vector<int32_t>& primary_res,
++                             const std::vector<std::pair<int32_t, int32_t>>& pending, int max_swaps, float min_gain,
++                             ExpertSource& source, std::string& err) {
++    if (nv_ == nullptr || max_swaps <= 0) return true;
++    if (!nv_landing_.empty()) {   // the last round's fills first: their experts are used from now on
++        const int done = nv_->swap_done();
++        if (done < 0) { err = std::string("NVIDIA helper: ") + nv_->last_error(); return false; }
++        if (done == 0) return true;
++        for (const auto& [i, slot] : nv_landing_) nv_res_[(size_t) i] = slot;
++        nv_landing_.clear();
++    }
++    const auto& lay = strata::kernels::cpu::expert_layout();
++    const int64_t L = (int64_t) layers_present_.size(), E = n_expert_;
++    std::vector<uint8_t> incoming((size_t) (L * E), 0);
++    for (const auto& pr : pending) incoming[(size_t) pr.first] = 1;
++    struct Swap { float gain; int32_t layer, in, out; };
++    std::vector<Swap> swaps;
++    std::vector<std::pair<float, int32_t>> cand, vict;
++    for (int64_t l = 0; l < L; ++l) {
++        cand.clear();
++        vict.clear();
++        for (int32_t e = 0; e < (int32_t) E; ++e) {
++            const size_t i = (size_t) (l * E + e);
++            const bool primary = primary_res[i] >= 0 || incoming[i];
++            if (nv_res_[i] >= 0) vict.emplace_back(primary ? -1.0f : usage[i], e);   // a copy the primary holds: free
++            else if (!primary && usage[i] >= 2.0f) cand.emplace_back(usage[i], e);
++        }
++        if (cand.empty() || vict.empty()) continue;
++        const size_t n = std::min(cand.size(), vict.size());
++        std::partial_sort(cand.begin(), cand.begin() + (ptrdiff_t) n, cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
++        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) n, vict.end(), [](auto& a, auto& b) { return a.first < b.first; });
++        for (size_t k = 0; k < n && cand[k].first >= vict[k].first + min_gain; ++k)
++            swaps.push_back({cand[k].first - vict[k].first, (int32_t) l, cand[k].second, vict[k].second});
++    }
++    std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
++    if ((int) swaps.size() > max_swaps) swaps.resize((size_t) max_swaps);
++    for (const Swap& w : swaps) {
++        const size_t out = (size_t) w.layer * (size_t) E + (size_t) w.out, in = (size_t) w.layer * (size_t) E + (size_t) w.in;
++        const uint8_t* blob = source.blob_stable(w.layer, w.in);   // the fill reads it after this returns
++        if (blob == nullptr) continue;
++        const int32_t slot = nv_res_[out];
++        nv_res_[out] = -1;   // before the fill overwrites the slot: from now on the CPU computes it
++        if (nv_->swap_fill(nv_off_[(size_t) slot], blob, lay.blob_bytes(w.layer)) != 0) {
++            err = std::string("NVIDIA helper: ") + nv_->last_error();
++            return false;
++        }
++        nv_landing_.emplace_back((int32_t) in, slot);
++        layers_present_[(size_t) w.layer] = 1;
++        ++nv_swapped_;
++    }
++    if (!nv_landing_.empty() && nv_->swap_done() < 0) { err = std::string("NVIDIA helper: ") + nv_->last_error(); return false; }
++    return true;
++}
++
++namespace {
++// cumulative host time in claim() and dispatch() (staging and launches), reported per request by the driver
++struct BeginTimer {
++    double& acc;
++    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
++    ~BeginTimer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
++};
++} // namespace
++
+ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
+                           int64_t k, const int32_t* kind, const int32_t* primary_res,
+                           std::string& err) {
+-    // cumulative host time in here (staging and launches), reported per request by the driver
+-    struct Timer { double& acc; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+-        ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
++    return claim(layer, ids, n_tok, k, kind, primary_res, err) && dispatch(layer, x, n_tok, err);
++}
++
++bool RemoteExperts::claim(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind,
++                          const int32_t* primary_res, std::string& err) {
++    BeginTimer timer{ms_begin_};
+     const int64_t n = n_tok * k;
+-    if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT || k != (int) strata::core::kCompiledGeometry.n_expert_used || layer < 0 ||
++    claimed_n_ = 0;
++    if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT || k != K || layer < 0 ||
+         (size_t) layer >= layers_present_.size() || device_ < 0) {
+         err = "CUDA" + std::to_string(device_) + " experts: invalid layer, routing width or window size";
+         return false;
+@@ -282,7 +578,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
+         const int32_t e = ids[i];
+         if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_ ||
+             (primary_res && primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0)) continue;
+-        const int32_t slot = cache_.slot_of(layer, e);
++        const int32_t slot = slot_of(layer, e);
+         if (slot < 0) continue;
+         owned_[(size_t) i] = 1;
+         int32_t group = -1;
+@@ -291,7 +587,8 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
+         if (group < 0) {
+             group = (int32_t) group_id_.size();
+             group_id_.push_back(e);
+-            ptr_.push_back((unsigned long long) cache_.device_slot(slot));
++            ptr_.push_back(nv_ ? (unsigned long long) (nv_->pool_base() + nv_off_[(size_t) slot])
++                               : (unsigned long long) cache_.device_slot(slot));
+         }
+         group_of_[(size_t) i] = group;
+         ++computed_;
+@@ -308,17 +605,64 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
+         }
+     }
+     start_.push_back((int32_t) dst_.size());
++    claimed_n_ = n;
++    return true;
++}
++
++bool RemoteExperts::psum_wanted() {
++    static const bool on = [] { const char* v = std::getenv("STRATA_NV_PSUM"); return v && v[0] == '1'; }();
++    return on;
++}
++
++bool RemoteExperts::dispatch(int64_t layer, const float* x, int64_t n_tok, std::string& err) {
++    if (group_id_.empty()) return true;
++    BeginTimer timer{ms_begin_};
++    const int64_t n = claimed_n_;
+     // Private pinned buffers survive until this GPU has consumed them. The CPU
+     // pool can write other output rows without a cross-device race.
+-    std::memcpy(h_x_, x, (size_t) n_tok * H * sizeof(float));
++    // NVIDIA helper (native packs only, see open_nv): the rows cross its PCIe x4 link as q8_1 (a third of the bytes);
++    // a Hadamard-folded layer (APR) still sends floats for the card to rotate before quantizing
++    const auto* lfmt = nv_ != nullptr ? &strata::kernels::cpu::expert_layout().fmt[(size_t) layer] : nullptr;
++    const bool x_q8 = lfmt != nullptr && !lfmt->had_gu;
++    if (x_q8) {
++#if defined(STRATA_NV_HELPER_BUILD)
++        quantize_q8_1_host(x, n_tok, h_x_);
++#endif
++    } else {
++        std::memcpy(h_x_, x, (size_t) n_tok * H * sizeof(float));
++    }
+     auto* meta = (RemoteMeta*) h_meta_;
+     std::memcpy(meta->ptr, ptr_.data(), ptr_.size() * sizeof(ptr_[0]));
+     std::memcpy(meta->start, start_.data(), start_.size() * sizeof(start_[0]));
+     std::memcpy(meta->dst, dst_.data(), dst_.size() * sizeof(dst_[0]));
+     std::memcpy(meta->tok, tok_.data(), tok_.size() * sizeof(tok_[0]));
+     meta->count = (int32_t) group_id_.size();
++    const bool psum = nv_ != nullptr && ps_w_base_ != nullptr;
++    if (psum) {   // each packed row's routing weight, from the window's published weights at this group's tokens
++        const int64_t off = x - ps_x_base_;
++        if (off < 0 || off % H != 0 || off / H + n_tok > strata::kernels::kWindowMaxT) {
++            err = "STRATA_NV_PSUM: the expert rows are not the verifier's window rows";
++            return false;
++        }
++        const float* w = ps_w_base_ + (off / H) * K;
++        for (size_t i = 0; i < original_row_.size(); ++i) meta->w[i] = w[original_row_[i]];
++        ps_ntok_ = n_tok;
++    }
+     const bool reduce = remote_opt_ && remote_opt_->active();
+     if (reduce) remote_opt_->prepare(*this, meta + 1);
++    if (nv_) {
++        const SnvFmt f{lfmt->gu_type, lfmt->d_type, lfmt->n_embd, lfmt->n_ff, lfmt->had_gu ? 1 : 0,
++                       lfmt->had_d ? 1 : 0, lfmt->had_block};
++        groups_ = (int32_t) group_id_.size();
++        if (nv_->launch(&f, (int) n_tok, groups_, (int) dst_.size(), x_q8 ? 1 : 0, psum ? 1 : 0) != 0) {
++            err = std::string("NVIDIA helper: ") + nv_->last_error();
++            return false;
++        }
++        ++launched_layers_;
++        returned_bytes_ += (uint64_t) (psum ? n_tok : (int64_t) dst_.size()) * H * sizeof(float);
++        full_row_bytes_ += (uint64_t) n * H * sizeof(float);
++        return true;
++    }
+     DeviceScope scope(device_);
+     if (!scope.ok) { err = scope.error(device_); return false; }
+     groups_ = (int32_t) group_id_.size();
+@@ -360,6 +704,37 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
+ 
+ bool RemoteExperts::finish(float* out, std::string& err) {
+     if (group_id_.empty()) return true;
++    if (nv_) {
++        const auto w0 = std::chrono::steady_clock::now();
++        if (nv_->wait() != 0) { err = std::string("NVIDIA helper: ") + nv_->last_error(); return false; }
++        const auto w1 = std::chrono::steady_clock::now();
++        ms_wait_ += std::chrono::duration<double, std::milli>(w1 - w0).count();
++        if (ps_w_base_ != nullptr) {
++            // one weighted sum per token: it rides on the token's heaviest helper row, divided by that row's weight (the
++            // combine multiplies it back); the token's other helper rows are zero
++            const auto* meta = (const RemoteMeta*) h_meta_;
++            for (int64_t t = 0; t < ps_ntok_; ++t) {
++                int64_t carrier = -1;
++                for (size_t i = 0; i < original_row_.size(); ++i)
++                    if (original_row_[i] / K == t && (carrier < 0 || std::fabs(meta->w[i]) > std::fabs(meta->w[carrier])))
++                        carrier = (int64_t) i;
++                if (carrier < 0) continue;
++                for (size_t i = 0; i < original_row_.size(); ++i) {
++                    if (original_row_[i] / K != t) continue;
++                    float* dst = out + (size_t) original_row_[i] * H;
++                    if ((int64_t) i != carrier) { std::memset(dst, 0, (size_t) H * sizeof(float)); continue; }
++                    const float wc = meta->w[i];
++                    const float* sum = h_out_ + t * H;
++                    for (int64_t c = 0; c < H; ++c) dst[c] = sum[c] / wc;
++                }
++            }
++        } else {
++            for (size_t i = 0; i < original_row_.size(); ++i)
++                std::memcpy(out + (size_t) original_row_[i] * H, h_out_ + i * H, (size_t) H * sizeof(float));
++        }
++        ms_copy_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w1).count();
++        return true;
++    }
+     DeviceScope scope(device_);
+     if (!scope.ok) { err = scope.error(device_); return false; }
+     const auto w0 = std::chrono::steady_clock::now();
+@@ -394,6 +769,21 @@ bool RemoteExperts::finish(float* out, std::string& err) {
+ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst,
+                                       size_t n, uint8_t* hit, std::string& err) {
+     std::fill(hit, hit + n, 0);
++    if (nv_) {
++        const auto& lay = strata::kernels::cpu::expert_layout();
++        std::lock_guard<std::mutex> lock(read_mu_);
++        for (size_t i = 0; i < n; ++i) {
++            if (dst[i] == nullptr) continue;
++            const int32_t slot = slot_of(layers[i], experts[i]);
++            if (slot < 0) continue;
++            if (nv_->read(nv_off_[(size_t) slot], dst[i], lay.blob_bytes(layers[i])) != 0) {
++                err = std::string("NVIDIA helper: ") + nv_->last_error();
++                return false;   // the reads before it completed (each one waits)
++            }
++            hit[i] = 1;
++        }
++        return true;
++    }
+     if (device_ < 0 || read_stream_ == nullptr || n == 0) return true;
+     const auto& lay = strata::kernels::cpu::expert_layout();
+     DeviceScope scope(device_);
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 309004e..a44ed8f 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -3145,7 +3145,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #endif
+             // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
+             // whatever the device's residency table says (pipelined windows)
+-            if (remote_opt_ || always_publish_)
++            if (remote_opt_ || always_publish_ || nv_psum_)   // STRATA_NV_PSUM: the weights too
+                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
+                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
+             else {
+diff --git a/engine/src/kernels/cpu/pool.cpp b/engine/src/kernels/cpu/pool.cpp
+index db95842..f2d4001 100644
+--- a/engine/src/kernels/cpu/pool.cpp
++++ b/engine/src/kernels/cpu/pool.cpp
+@@ -1552,6 +1552,11 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
+     per_worker_ = per_worker;
+     if (dg) dg_pub_ns_.store(now_ns(), std::memory_order_relaxed);   // before the publish: the workers' wake starts here
+     const uint32_t e = begin_batch(n_tasks);
++    if (pre_drain_fn_ != nullptr) {
++        void (*fn)(void*) = pre_drain_fn_;
++        pre_drain_fn_ = nullptr;
++        fn(pre_drain_ctx_);
++    }
+     if (host_works_ && !per_worker) drain(-1, host_scratch_, e);
+     wait_done(n_tasks);
+     const int64_t dg_c = dg ? now_ns() : 0;
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index d8fcd1e..1d13825 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -3593,6 +3593,13 @@ static void prime_hw_queues() {
+ }
+ #endif
+ 
++// STRATA_NV_ADAPT_SWAPS: the NVIDIA helper tier's swaps per adapt round (default a sixth of --adapt-swaps: each one
++// crosses the chipset's PCIe x4 link)
++static int nv_adapt_swaps(int adapt_swaps) {
++    static const int env = [] { const char* v = std::getenv("STRATA_NV_ADAPT_SWAPS"); return v && *v ? std::atoi(v) : -1; }();
++    return env >= 0 ? env : adapt_swaps / 6;
++}
++
+ // STRATA_SPEC_PROB=1 with the default (pick) gate: a draft that fails the confidence gate is still a proposal attempt, and the
+ // verifier gets the gated measure (core/gated_proposal.hpp).  That is exact only where the window choice cannot see a draw or a
+ // timing that the next rounds draw again.  Where it cannot be kept, say why and return false: the caller keeps the older rule
+@@ -5184,8 +5191,9 @@ int main(int argc, char** argv) {
+         // card would otherwise fail later with "invalid device function")
+         std::vector<int> used{primary_device};   // STRATA_PRIMARY_DEVICE: the primary is not always 0
+         if (multi_gpu) used.insert(used.end(), split_devs.begin(), split_devs.end());
+-        for (int r = 0; r < 3; ++r)
+-            if (o.expert_cache_remote[(size_t) r] > 0) used.push_back(remote_dev[r]);
++        for (int r = 0; r < 3; ++r)   // an NVIDIA helper (STRATA_NV_HELPER) is no HIP device
++            if (o.expert_cache_remote[(size_t) r] > 0 && !strata::core::RemoteExperts::nv_helper())
++                used.push_back(remote_dev[r]);
+         for (const int d : used) {
+             if (const std::string why = strata::core::gpu_arch_problem(d); !why.empty()) {
+                 std::fprintf(stderr, "strata generate: %s\n", why.c_str());
+@@ -10513,6 +10521,11 @@ int main(int argc, char** argv) {
+ 
+     std::array<strata::core::RemoteExperts, 3> remote_experts;
+     std::unique_ptr<strata::core::RemoteExpertOpt> remote_opt;
++    if (o.remote_expert_opt && o.expert_cache_remote[0] > 0 && strata::core::RemoteExperts::nv_helper()) {
++        // its reduce and adaptive swaps run on the helper's stream, which is the plugin's here
++        std::fprintf(stderr, "strata generate: --remote-expert-opt is off: not with an NVIDIA helper (STRATA_NV_HELPER)\n");
++        o.remote_expert_opt = false;
++    }
+     if (o.remote_expert_opt && o.expert_cache_remote[0] > 0) remote_opt = std::make_unique<strata::core::RemoteExpertOpt>();
+     const bool multi_remote = o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
+     if (o.expert_cache_remote[0] > 0) {
+@@ -10598,6 +10611,8 @@ int main(int argc, char** argv) {
+                          (long long) remote_experts[(size_t) r].resident(), remote_experts[(size_t) r].gib());
+         }
+     }
++    // STRATA_NV_PSUM: the NVIDIA helper returns one weighted sum per token (the verifier publishes its routing weights)
++    const bool nv_psum = strata::core::RemoteExperts::psum_wanted() && o.expert_cache_remote[0] > 0 && remote_experts[0].nv();
+ 
+     // ---- Multi-GPU: the second GPU's expert tier, filled with the ranked pairs the primary does not hold
+     strata::core::PeerExperts peer;
+@@ -12197,6 +12212,7 @@ int main(int argc, char** argv) {
+                         : o.batch > 0 && o.batch_groups > 1 ? "not with --batch-groups (the pipelined slot groups)"
+                         : peer.valid() ? "not with --peer-device"
+                         : remote_opt ? "not with --remote-expert-opt"
++                        : o.expert_cache_remote[0] > 0 && strata::core::RemoteExperts::nv_helper() ? "not with an NVIDIA helper (STRATA_NV_HELPER)"
+                         : o.pipeline_windows >= 2 && !pl_async ? "not with --pipeline-windows 2 (STRATA_PIPELINE_ADAPT_ASYNC=0)"
+                         : nullptr;
+         if (why != nullptr) adapt_async_off(why);
+@@ -13952,6 +13968,7 @@ int main(int argc, char** argv) {
+             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
+         }
+         ver.set_remote_expert_opt(remote_opt.get());
++        ver.set_nv_psum(nv_psum);
+         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
+         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+ #if defined(STRATA_HAVE_DFLASH2)
+@@ -13967,6 +13984,7 @@ int main(int argc, char** argv) {
+             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+             return 1;
+         }
++        if (nv_psum) remote_experts[0].set_psum(ver.h_x(), ver.h_w());
+         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
+         if (peer.valid()) {
+             peer.set_target_flag(ver.h_flag());
+@@ -16035,6 +16053,16 @@ int main(int argc, char** argv) {
+                     return false;
+                 }
+             }
++            // the NVIDIA helper's own tier (no-op otherwise), after the primary's: `pending` holds this round's swaps,
++            // which it neither loads nor keeps copies of
++            for (int r = 0; r < drive.d.remote_count; ++r) {
++                std::string aerr;
++                if (!drive.d.remote[r]->adapt_nv(usage_snap, host_res, pending, nv_adapt_swaps(o.adapt_swaps),
++                                                 o.adapt_min_gain, *srcp, aerr)) {
++                    std::fprintf(stderr, "strata serve: %s\n", aerr.c_str());
++                    return false;
++                }
++            }
+             return true;
+         };
+         // ---- --adapt-async 1: the asynchronous adaptive tier (opt-in; the resident RAM mode, see the checks where
+@@ -25211,10 +25239,12 @@ int main(int argc, char** argv) {
+ #endif
+         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
+         if (peer.valid()) ver.set_peer(&peer, 0);
++        ver.set_nv_psum(nv_psum);
+         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
+             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+             return 1;
+         }
++        if (nv_psum) remote_experts[0].set_psum(ver.h_x(), ver.h_w());
+         const bool use_mtp = !o.mtp.empty();
+         if (peer.valid()) {
+             peer.set_target_flag(ver.h_flag());
+@@ -25514,6 +25544,16 @@ int main(int argc, char** argv) {
+             if (trace_adapt)
+                 std::fprintf(stderr, "strata: ADAPT round=%lld swapped %zu of %d slots, usage decayed\n",
+                              (long long) adapt_rounds, swaps.size(), o.adapt_swaps);
++            // the NVIDIA helper's own tier (no-op otherwise), after the primary's: `pending` holds this round's swaps,
++            // which it neither loads nor keeps copies of
++            for (int r = 0; r < drive.d.remote_count; ++r) {
++                std::string aerr;
++                if (!drive.d.remote[r]->adapt_nv(usage_snap, host_res, pending, nv_adapt_swaps(o.adapt_swaps),
++                                                 o.adapt_min_gain, *srcp, aerr)) {
++                    std::fprintf(stderr, "strata generate: %s\n", aerr.c_str());
++                    return false;
++                }
++            }
+             swaps_total += (int64_t) swaps.size();
+             ms_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+             return true;
+@@ -26229,8 +26269,12 @@ int main(int argc, char** argv) {
+         }
+         std::printf("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
+         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
+-            std::printf("  CUDA%d experts           %lld routed entries computed\n",
+-                        r + 1, (long long) remote_experts[(size_t) r].computed());
++            std::printf("  CUDA%d experts           %lld routed entries computed over %lld layer launches; host %.3f ms in "
++                        "begin, %.3f ms waiting, %.3f ms copying rows; %lld swapped in; card %.3f ms\n", r + 1,
++                        (long long) remote_experts[(size_t) r].computed(), (long long) remote_experts[(size_t) r].launched_layers(),
++                        remote_experts[(size_t) r].ms_begin(), remote_experts[(size_t) r].ms_wait(),
++                        remote_experts[(size_t) r].ms_copy(), (long long) remote_experts[(size_t) r].swapped(),
++                        remote_experts[(size_t) r].nv_gpu_ms());
+         // ---- **R4's DISPATCH MEASUREMENT: h, ON THE ENGINE'S OWN ROUTING.**  No offline trace, no corpus
+         // question, no k-fold - these are the ids the router actually produced on this run.  Reported as
+         // hits/lookups so it can be read directly as the h the cache would deliver, and alongside `refused`
+-- 
+2.56.0
+

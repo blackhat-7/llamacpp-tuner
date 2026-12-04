@@ -1,21 +1,25 @@
 # Qwen4-35B-A3B on this PC
 
-Research of 2026-12-03 and 12-04. Model: `Qwen/Qwen4-35B-A3B` (released 2026-12-03), Unsloth's UD-Q6_K_XL GGUF.
+Research of 2026-12-03 to 12-05. Model: `Qwen/Qwen4-35B-A3B` (released 2026-12-03), Unsloth's UD-Q6_K_XL GGUF.
 Every speed is at temperature 1, top-p 0.95, top-k 20, thinking off, through the server (`experiments/qwen4/speed.py`;
 raw rows in `$LCT_HOME/experiments/qwen4/results.jsonl`). Code = a C++ LRU cache, prose = 400 words (700 tokens
 each); recall = three deploy keys hidden in a code dump. Strata swings ~5-10% between identical runs.
 
 ## Answer
 
-- **`qwen4`** (stack `local-qwen4`): Strata at upstream PR #7774 on the XTX alone, 4 slots of 262,144 tokens, images
-  on the CPU. One user: code 134-149, prose 87-102 t/s. At once: two users 80-85 / 60-63 each, three 58-63 / 48-53,
-  four 44-53 / 38-46. 100K and 200K prompts: read at 1,570-1,870 t/s, recall 3/3, code 127 t/s at 100K (with 2 slots).
-  While one chat reads 100K tokens, three others still write at 35-40 t/s each. ~10 GiB of RAM stays free.
-- **`qwen4-1m`**: one slot of 1,048,576 tokens, same short speed. A 418K-token prompt: read in 4.2 min (1,644 t/s),
-  recall 3/3, then 81 t/s. Its K/V takes 20 GiB of pinned RAM; ~17 GiB of the 94 GiB stays free.
+- **`qwen4`** (stack `local-qwen4`): Strata v0.2.26 with our patches, the XTX plus the 4070 as expert helper, 4
+  slots of 262,144 tokens, images on the CPU. One user (12-05): code 139-170, prose 107-110 t/s. On 12-04's engine
+  (PR #7774, XTX alone): two users at once 80-85 / 60-63 each, three 58-63 / 48-53, four 44-53 / 38-46; 100K and
+  200K prompts read at 1,570-1,870 t/s, recall 3/3, code 127 t/s at 100K (with 2 slots); while one chat reads 100K
+  tokens, three others still write at 35-40 t/s each; ~10 GiB of RAM stays free.
+- **`qwen4-1m`**: one slot of 1,048,576 tokens, the same short speed (code 165, prose 110). A 418K-token prompt
+  (12-04): read in 4.2 min (1,644 t/s), recall 3/3, then 81 t/s. Its K/V takes 20 GiB of pinned RAM; ~17 GiB of the
+  94 GiB stays free.
+- **`qwen4-xtx`** (stack `local-qwen4-xtx`): `qwen4` without the 4070, for when a game needs it: code 130-149,
+  prose 96-102.
 - **`qwen4-vk`**: llama.cpp b12974 Vulkan on both GPUs, 64K, one slot: code 79-82, prose 71. The fallback.
-- All lossless: the published weights (experts Q6_K, the rest Q8_0), fp16 K/V, every draft checked by the full model.
-  The 4070 stays free under `qwen4` and `qwen4-1m`.
+- All lossless: the published weights (experts Q6_K, the rest Q8_0), bf16 hyper-connection reads, fp16 K/V, every
+  draft checked by the full model. `qwen4` and `qwen4-1m` take 9.4 GiB of the 4070: stop them before a game.
 
 ## The model
 
@@ -28,14 +32,15 @@ each); recall = three deploy keys hidden in a code dump. Strata swings ~5-10% be
 
 | Engine | GPUs | Context | Code | Prose |
 |---|---|---|---|---|
-| **Strata PR #7774, 4 slots** (adopted) | XTX | 256K | 134-149 | 87-102 |
+| **Strata v0.2.26 + 4070 helper, 4 slots** (adopted 12-05) | both | 256K | 139-170 | 107-110 |
+| Strata PR #7774, 4 slots, 8-bit hyper-connections (12-04) | XTX | 256K | 134-149 | 87-102 |
 | llama.cpp b12974 Vulkan, `-sm tensor -ts 12,28`, MTP 1 | both | 64K | 79-82 | 71 |
 | llama.cpp, layer split `-ts 12,28`, MTP 1 / 2 / 3 | both | 128K | 78-83 / 66-80 / 72-77 | 64-66 / 50-54 / 49-50 |
 | llama.cpp, layer split, no MTP | both | 128K | 63-65 | 63 |
 | llama.cpp `-ncmoe 12`, MTP 1 | XTX | 64K | 63 | 53 |
 
-Strata keeps the hottest 64% of the experts in VRAM (6,506 cache slots), runs the rest on the CPU from a pinned
-copy in RAM, streams K/V from pinned RAM (20,480 tokens a layer stay in VRAM), and drafts with the MTP block.
+Strata keeps the hottest experts in VRAM (12-05: 5,362 slots on the XTX and 3,917 on the 4070, 91% of the
+10,240), runs the rest on the CPU from a pinned copy in RAM, streams K/V from pinned RAM (20,480 tokens a layer stay in VRAM), and drafts with the MTP block.
 llama.cpp needs both cards to hold the file, and drafts poorly past one token at temperature 1.
 
 ## Strata tuning (XTX, 256K)
@@ -93,6 +98,71 @@ tokens): 5.0 s for a new picture with a 30-token answer, 0.8-1.4 s once cached. 
   of the drafts are accepted on code.
 - Found by halving the 35 gfx11 default switches until one changed the draft acceptance
   (`tmp/scratch/qwen4-strata/trace/bisect.sh`). Not reported upstream.
+- 2026-12-05: v0.2.26 fixed `STRATA_HIP_FAST_DEC` (its `rdna_gr` kernel had Flash-Next's sizes built in), so it is
+  back at its default. `STRATA_PF_GEMM` still gives token 0.
+
+## Speed round 2 (2026-12-05): v0.2.26, all lossless
+
+**A lossy default was on.** gfx11 turns on `STRATA_HC_Q8` by default: the hyper-connection weights read as 8-bit.
+The 12-04 config ran with it. Off (`STRATA_HC_Q8=0` in both configs), the old engine gave code 130-133, prose 86-96.
+
+| Server, 4 slots | Code | Prose |
+|---|---|---|
+| PR #7774, 8-bit hyper-connections (12-04 config) | 134-141 | 96-99 |
+| PR #7774, lossless | 130-133 | 86-96 |
+| v0.2.26, lossless | 140-144 | 99-100 |
+| **+ draft head over 40,525 tokens** (`--mtp-draft-vocab terminal/data/draft_vocab_en.bin`) | 142-146 | 101-102 |
+| + `STRATA_SPEC_COST=1` (window picked by measured cost; rejected) | 140-143 | 94-95 |
+
+Server numbers swing ~5% run to run, so small changes are compared on a replayed text: generate mode with
+`--spec-follow` emits a saved temperature-1 answer (700 tokens each) and accepts the drafts that match it, so every
+run does the same work. Scripts: `tmp/scratch/qwen4-opt/{gen.sh,fol.sh}`, cache pinned at the server's size.
+
+| Replayed text (generate mode) | Code | Prose |
+|---|---|---|
+| draft head over 40K tokens, cache 4,968 | 146.7 | 105.3 |
+| **+ lean drafter files** (patch 0002), cache 5,387 | **151.4** | **111.7** |
+
+**The lean drafter.** `mtp_qwen4_rt.py` copied the token table and the output head into the drafter's `dense.bin`,
+and the engine uploads all of that file to VRAM, but reads both tables from the main model. Without them the
+drafter takes 956 MiB instead of 1,987 and the 4-slot server's expert cache grows from 4,945 to 5,364 slots.
+
+**Where a step goes** (code, cache 4,968, 2.75 tokens a step, 18.7 ms): the GPU's check of the window 11.4 ms, CPU
+experts for cache misses 3.4 ms (~6.5% of the routed experts), MTP drafting 1.9 ms, host 0.3 ms. A window's cost
+by its size (`STRATA_SPEC_T_CYCLE=1,...,8`, ms a step): 2 rows 15.6, 3 17.9, 4 19.6, 5 24.4, 6 23.8, 7 25.6, 8 29.5.
+By estimate the GPU's part is ~3x what its memory reads need (~4 ms): each layer runs ~20 small kernels
+(`STRATA_VERIFY_PROFILE=1` lists them; the hyper-connection ones alone take ~3 ms a step).
+
+**DFlash2** (RadixArk's Qwen4 drafter) stays out: Strata's DFlash2 kernels are built for 32 heads / 8 K/V heads /
+hidden 2560 and refuse Qwen4's 16 / 2 / 2048 (a kernel port), and its 8-row windows cost ~10 ms more a step than 4
+rows, so it would need ~4.5 accepted tokens a step just to tie the MTP drafter.
+
+## The 4070 as expert helper (2026-12-05)
+
+Patch 0003 ports our v0.2.9 helper (`engines/strata/README.md`, patches 23-33) to v0.2.26: a CUDA plugin
+(`STRATA_NV_HELPER`) holds 3,917 experts (9.4 GiB) on the 4070 that the CPU ran before. Activations and results
+cross through pinned RAM; each layer's handoff costs ~50 µs, ~2 ms a step.
+
+| | Code | Prose |
+|---|---|---|
+| Server, 4 slots, XTX alone (lean drafter) | 130-149 | 96-102 |
+| **Server, + the 4070** | **139-170** | **107-110** |
+| Generate mode, temperature 1: helper off / on | 150-151 / 164-167 | 98-99 / 115-119 |
+| Replayed prose: off / on / on with `STRATA_DISJOINT_ADAPT=0` | | 97-101 / 107 / 103 |
+| On + `STRATA_NV_PSUM=1` (one weighted sum a token; not used) | 161-165 | 107-108 |
+
+`STRATA_DISJOINT_ADAPT=1` stops the XTX's adaptive cache from also taking experts the 4070 holds (+4% prose).
+
+**Exactness.** Each run replays the helper-off greedy answer (`--spec-follow`, fixed placement `--adapt-every 0`)
+and counts the positions, of 200, where its own top token differs (`--window-hashes`;
+`tmp/scratch/qwen4-opt/nv/{batch-follow.sh,whcmp.py}`). With the helper: code 1, prose 12. Without it, fixed
+placement: 0 and 15; 6,400 XTX slots instead: 0 and 14. So the helper moves tokens as much as moving experts from
+the CPU to the XTX does (GPU vs CPU math). The prose flip at token 6 is a near tie (p 0.47 vs 0.35).
+
+**Where a step goes now** (prose, `STRATA_SPEC_TRACE`): ~11 ms plus ~2.1 ms a window row (1 row 13.2 ms, 4 rows
+19.3). About 5 ms of it is the launch cost of ~1,000 small kernels; ~2 ms is waiting on the 4070's handoffs. Prose
+at 130 t/s needs ~15% less a step at the same acceptance: kernel fusion (days of work, maybe +5-10%) or a 4-bit
+model (lossy). The ~200 t/s posts all use 4-bit or FP8 weights (Radiance's IQR-V4: KL 0.040 vs ~0.003 for Q6_K).
 
 ## Answer quality: Forseti's judgment interview
 
@@ -137,6 +207,9 @@ a client's `high` as `xhigh` and `low` as `low`. Adding `medium` to the template
 that level in training. The server log says `the chat template does not take every reasoning effort: medium becomes
 high`.
 
+2026-12-05: v0.2.26 has its own Qwen4 map (`terminal/serve/qwen4_dialect.py`): `medium` becomes `high`, but `high`
+stays `high`. Patch 0001 is now one line of that map: a client's `high` still runs at `xhigh`, as before.
+
 ## llama.cpp notes (b12974 Vulkan)
 
 - The default split overloads the 4070 (the MTP draft context fails to allocate): use `-ts 12,28`.
@@ -147,6 +220,6 @@ high`.
 ## Not tested
 
 - A full 1M prompt (418K was the longest), and llama.cpp at 100K+.
-- The 4070 as Strata's expert helper: our helper patches exist for v0.2.9 only.
+- Two to four users at once and 100K+ prompts on v0.2.26 with the helper (Answer quotes 12-04's engine).
 - 8-bit K/V (lossy: needs the user's OK). It would halve the pinned RAM: more slots, or 1M with 2 slots.
 - The RDNA llama.cpp patch set (`PLAN.md`). The interview's sampling noise (one answer per probe).

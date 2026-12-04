@@ -15,6 +15,8 @@
     "${STRATA_DATA}/qwen4/expert-profile-q6kxl.bin",
     "--expert-cache",
     "auto",
+    "--expert-cache-device1",
+    "auto",
     "--vram-reserve-mib",
     "800",
     "--prefill",
@@ -30,7 +32,9 @@
     "--spec-min-p",
     "0.5",
     "--mtp",
-    "${STRATA_DATA}/qwen4/mtp-rt",
+    "${STRATA_DATA}/qwen4/mtp-lean",
+    "--mtp-draft-vocab",
+    "${STRATA_SRC}/terminal/data/draft_vocab_en.bin",
     "--batch",
     "4",
     "--batch-mtp"
@@ -63,7 +67,9 @@
   ],
   "env": {
     "STRATA_PF_GEMM": "0",
-    "STRATA_HIP_FAST_DEC": "0",
-    "STRATA_BATCH_DECODE_SHARE": "1.0"
+    "STRATA_BATCH_DECODE_SHARE": "1.0",
+    "STRATA_HC_Q8": "0",
+    "STRATA_NV_HELPER": "${NVHELPER}",
+    "STRATA_DISJOINT_ADAPT": "1"
   }
 }

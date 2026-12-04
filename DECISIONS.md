@@ -214,3 +214,15 @@ Rejected: `medium` as `low` (less thinking than asked) and adding `medium` to th
 ## 2026-12-05: `lct up` starts each server in its own systemd user scope
 On 2026-12-04 a bug in Forseti's simulated `diff` (fixed there) filled RAM. The kernel killed Strata, the biggest process; Strata ran in `paseo.service`'s cgroup (`OOMPolicy=stop`), so systemd then stopped Paseo and every agent. In its own scope (`systemd-run --user --scope`: same PID, environment and log) a server's OOM kill or a Paseo restart ends only one side. Hosts without `systemd-run` (macOS) start as before.
 Rejected: a transient service (systemd starts it: a new PID, no inherited environment or log file) and a fixed unit name (two `LCT_HOME`s serving one profile name would collide).
+
+## 2026-12-05: `qwen4` runs Strata v0.2.26, lossless, with a 40K-token draft head
+v0.2.26 merged PR #7774 and fixed gfx11 fast decode, so `STRATA_HIP_FAST_DEC` is back at its default (on). gfx11 also turns on 8-bit hyper-connection weights by default (lossy); the old config ran them, so the configs now set `STRATA_HC_Q8=0`. `--mtp-draft-vocab draft_vocab_en.bin`: drafts over 40,525 tokens (only acceptance changes).
+Server, 4 slots: code 142-146, prose 101-102 t/s (lossless before: 130-133 / 86-96; lossy before: 134-141 / 96-99). Rejected: `STRATA_SPEC_COST=1` (cost-picked windows, 140-143 / 94-95); DFlash2 (Strata's drafter kernels refuse Qwen4's 16-head shape, and 8-row windows cost ~10 ms more than 4).
+
+## 2026-12-05: Qwen4's drafter files leave out the token table and the head; `high` thinking stays `xhigh`
+Patch 0002: `mtp_qwen4_rt.py` drops the drafter's copies of both (the engine reads the main model's, but uploaded the copies to VRAM): 1,031 MiB more expert cache, 5,364 slots instead of 4,945; same text replayed (`--spec-follow`), code 146.7 -> 151.4, prose 105.3 -> 111.7 t/s.
+Patch 0001 now keeps a client's `high` at `xhigh`, as Strata's table sent it before v0.2.26 (whose own map sends `high`): never less thinking than before.
+
+## 2026-12-05: `qwen4` and `qwen4-1m` use the 4070 as Strata's expert helper; `qwen4-xtx` keeps the XTX alone
+Patch 0003 ports v0.2.9's helper (patches 23-33) to v0.2.26: the 4070 holds 3,917 experts the CPU ran. Server, 4 slots: code 139-170, prose 107-110 t/s (XTX alone 130-149 / 96-102). Replaying the greedy answer, 1 / 12 of 200 tokens differ (code / prose), as many as moving experts to the XTX (0 / 14): GPU vs CPU math.
+Kept off: `STRATA_NV_PSUM` (prose -8% in generate mode); `STRATA_NV_EARLY` not tried. `qwen4-xtx` frees the 4070 for games. `build.sh` now needs `nvcc`.

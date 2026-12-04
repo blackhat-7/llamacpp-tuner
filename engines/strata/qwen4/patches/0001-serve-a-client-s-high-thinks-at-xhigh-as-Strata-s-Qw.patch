@@ -1,0 +1,46 @@
+From bb0fca75e5e34811a35facfce42c1b83ce6d9484 Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 00:54:16 +0530
+Subject: [PATCH] serve: a client's high thinks at xhigh, as Strata's Qwen
+ table sent it
+
+v0.2.26's Qwen4 map sends a client's high to the template's high. Strata's Qwen table, which served Qwen4 before
+this map (PR #7774), sent high to xhigh, so every client asking for high would think less than it did. Keep xhigh.
+---
+ terminal/serve/qwen4_dialect.py      | 5 +++--
+ terminal/serve/test_qwen4_dialect.py | 2 +-
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/terminal/serve/qwen4_dialect.py b/terminal/serve/qwen4_dialect.py
+index 3c1e1a9..f2f04b1 100644
+--- a/terminal/serve/qwen4_dialect.py
++++ b/terminal/serve/qwen4_dialect.py
+@@ -23,9 +23,10 @@ TOOL_CALL_ID, TOOL_CALL_END_ID = 248058, 248059
+ SAMPLING_THINKING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0}
+ SAMPLING_NON_THINKING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0}
+ 
+-#: a client's word -> the template's `reasoning_effort` (None: thinking off)
++#: a client's word -> the template's `reasoning_effort` (None: thinking off).  A client's `high` thinks at `xhigh`, as Strata's
++#: Qwen table always sent it: a client that asks for high never gets less thinking than it did before this map.
+ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+-          "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
++          "low": "low", "medium": "high", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
+ 
+ 
+ def is_qwen4_template(source: str) -> bool:
+diff --git a/terminal/serve/test_qwen4_dialect.py b/terminal/serve/test_qwen4_dialect.py
+index 7a915ae..3cf620a 100644
+--- a/terminal/serve/test_qwen4_dialect.py
++++ b/terminal/serve/test_qwen4_dialect.py
+@@ -65,7 +65,7 @@ class Template(unittest.TestCase):
+ 
+ class Efforts(unittest.TestCase):
+     def test_client_words(self):
+-        self.assertEqual(D.effort_kwargs("high"), {"reasoning_effort": "high"})      # not xhigh, unlike Flash-Next
++        self.assertEqual(D.effort_kwargs("high"), {"reasoning_effort": "xhigh"})     # as Strata's Qwen table sent it
+         self.assertEqual(D.effort_kwargs("medium"), {"reasoning_effort": "high"})
+         self.assertEqual(D.effort_kwargs("max"), {"reasoning_effort": "xhigh"})
+         self.assertEqual(D.effort_kwargs("low"), {"reasoning_effort": "low"})
+-- 
+2.56.0
+

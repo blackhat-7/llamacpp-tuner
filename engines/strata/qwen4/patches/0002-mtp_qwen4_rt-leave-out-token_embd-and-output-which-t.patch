@@ -1,0 +1,33 @@
+From 8ebb71dfd88d7f2a83d6c54ea38c8e3800941b03 Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 01:35:45 +0530
+Subject: [PATCH] mtp_qwen4_rt: leave out token_embd and output, which the
+ drafter never reads
+
+MtpDrafter::bind takes the token table and the head from the main model (its WeightTable and NativeHead), but
+MtpDrafter::load uploads every byte of dense.bin to VRAM.  The two copies held 1031 MiB there for nothing: without
+them the 4-slot server's expert cache grows from 4945 to 5364 slots.
+---
+ terminal/tools/mtp_qwen4_rt.py | 6 ++----
+ 1 file changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/terminal/tools/mtp_qwen4_rt.py b/terminal/tools/mtp_qwen4_rt.py
+index 58ae5a4..7299874 100644
+--- a/terminal/tools/mtp_qwen4_rt.py
++++ b/terminal/tools/mtp_qwen4_rt.py
+@@ -165,10 +165,8 @@ def main() -> int:
+     sg = vals("blk.40.ffn_gate_inp_shexp.weight")
+     o.add("mlp.shared_expert_gate.weight", "bf16", 1, sg.size, bf16(sg))
+ 
+-    # ---- embedding / head
+-    for src in ("token_embd.weight", "output.weight"):
+-        t = T[src]
+-        o.add(src, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
++    # (no token_embd / output: the drafter reads both from the main model - MtpDrafter::bind's WeightTable and NativeHead -
++    # and the engine uploads all of dense.bin to VRAM, so copies here would hold 1 GiB of it for nothing)
+ 
+     dense_bytes = o.close()
+ 
+-- 
+2.56.0
+

@@ -11,8 +11,9 @@ temperature 1, the setting clients use. (Loom's 8-bit KV cache is older than thi
 
 - **Strata with 33 patches of ours:** faster decode kernels for RX 7900 GPUs (gfx1100), a CUDA plugin that lets an
   NVIDIA card run experts beside the AMD one, and a disk tier that restores a 200K-token chat in 3.9 s, not 70 s.
-- **Strata for Qwen4:** a build of upstream PR #7774, with two gfx1100 bugs found and switched off, and a fix
-  for clients that ask for `medium` thinking (Claude Code's default), which the model's template refused.
+- **Strata for Qwen4:** upstream v0.2.26 with three patches of ours: the RTX 4070 as expert helper, lean drafter
+  files (1 GiB more expert cache) and `high` thinking kept at `xhigh`. Lossless: a lossy gfx11 default (8-bit
+  hyper-connection weights) and a token-0 bug are switched off.
 - **Loom (AMD's engine), tuned:** 8-bit KV cache, a faster attention kernel, a 4,096-token drafter window and
   exact top-k sampling (+29-48% at temperature 1).
 - **Several agents on one GPU:** lct parks each finished Loom chat in RAM (a 189K-token chat is back in 3.7 s,
@@ -29,11 +30,11 @@ One chat, temperature 1, tokens per second:
 
 | Model | Engine and GPUs | Code / prose | Context |
 |---|---|---|---|
-| Qwen4-35B-A3B UD-Q6_K_XL | Strata (PR #7774), 7900 XTX alone | 134-149 / 87-102 | 4 chats x 256K, or 1M |
+| Qwen4-35B-A3B UD-Q6_K_XL | Strata v0.2.26 with our patches, both GPUs | 139-170 / 107-110 | 4 chats x 256K, or 1M |
 | Qwen4-35B-A3B UD-Q6_K_XL | llama.cpp b12974 Vulkan, both GPUs | 79-82 / 71 | 64K |
 | Inkling-2-Mini UD-Q4_K_XL | Loom with our changes, 7900 XTX alone | 171 / 132 | 204,800 |
 
-- Qwen4 on Strata with four chats writing at once: 44-53 / 38-46 each.
+- Qwen4 on Strata with four chats writing at once (the older PR #7774 build, XTX alone): 44-53 / 38-46 each.
 - Qwen3.8-Flash-Next 125B-A6B (Strata with our patches, both GPUs, 262K) is left out until it is measured again
   at temperature 1.
 
@@ -132,7 +133,7 @@ Our engine builds, each pinned and rebuilt from [`engines/`](engines/README.md):
 
 ```bash
 uv run lct setup --backend strata      # Strata v0.2.9 + our 33 patches, and run configs
-engines/strata/qwen4/build.sh          # Strata at upstream PR #7774 for Qwen4-35B-A3B, model files, configs
+engines/strata/qwen4/build.sh          # Strata v0.2.26 + our patches for Qwen4-35B-A3B, model files, configs
 uv run lct setup --backend loom        # the tuned Inkling-2-Mini Loom package
 engines/llama.cpp/build.sh b12415-vk   # a named llama.cpp build that a profile points at
 ```

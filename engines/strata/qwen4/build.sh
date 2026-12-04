@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Rebuild what the qwen4 profiles serve: Strata at upstream PR #7774 (Qwen4-35B-A3B, geometry q4_lite) + patches/
-# as a HIP engine and a CPU image reader, the model files it reads (made once from the Hub GGUF), the expert
-# profile, and the run configs.  See ../README.md, "Qwen4".
+# Rebuild what the qwen4 profiles serve: Strata v0.2.26 (Qwen4-35B-A3B, geometry q4_lite) + patches/
+# as a HIP engine, the CUDA expert-helper plugin (the 4070) and a CPU image reader, the model files it reads (made
+# once from the Hub GGUF), the expert profile, and the run configs.  See ../README.md, "Qwen4".
 #
 # usage: engines/strata/qwen4/build.sh [--force]      (--force replaces outputs that differ)
-# env:   LCT_HOME QWEN4_SRC STRATA_DATA HIP_ARCH ROCM_PATH JOBS PYTHON ALLOWED_HOST
+# env:   LCT_HOME QWEN4_SRC STRATA_DATA HIP_ARCH CUDA_ARCH NVCC CUDAHOSTCXX CUDAHOSTCC ROCM_PATH JOBS PYTHON ALLOWED_HOST
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 
 UPSTREAM=https://github.com/Niko1221/Strata.git
-COMMIT=ac85058cad203cbd5aa2ea726fe2156a162eb0ef # PR #7774's head, branched from main 781d7d55a (v0.2.25)
+COMMIT=119f81f2eff98c9a4516fe563c90cb51ff9fd9f3 # tag v0.2.26: PR #7774 merged, with the gfx11 rdna_gr fix
 
 FORCE=0
 for arg in "$@"; do
   case $arg in
     --force) FORCE=1 ;;
-    -h | --help) sed -n '2,8p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,7p' "$0"; exit 0 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -27,6 +27,11 @@ export STRATA_SRC=${QWEN4_SRC:-$LCT_HOME/strata/src-qwen4}
 export STRATA_DATA=${STRATA_DATA:-$LCT_HOME/strata/data}
 export ROCM_PATH=${ROCM_PATH:-/opt/rocm}
 HIP_ARCH=${HIP_ARCH:-gfx1100}
+CUDA_ARCH=${CUDA_ARCH:-89-real}
+# the CUDA build needs the system compilers: a Nix gcc's loader cannot find libcuda.so.1
+CUDAHOSTCXX=${CUDAHOSTCXX:-/usr/bin/g++}
+CUDAHOSTCC=${CUDAHOSTCC:-/usr/bin/gcc}
+NVCC=${NVCC:-$(command -v nvcc || true)}
 JOBS=${JOBS:-$(nproc)}
 PYTHON=${PYTHON:-python3}
 SHARD1=$LCT_HOME/models/unsloth%2FQwen4-35B-A3B-GGUF/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
@@ -34,6 +39,7 @@ DATA=$STRATA_DATA/qwen4
 MADE=()
 
 die() { echo "build.sh: $*" >&2; exit 1; }
+[[ -n $NVCC ]] || die "nvcc not found: set NVCC (here ~/cuda-13.4/opt/cuda/bin/nvcc)"
 
 # Copy SRC to DST.  A DST that differs needs --force.  (The same rule as ../build.sh.)
 install_file() {
@@ -79,7 +85,8 @@ elif [[ $(git_src symbolic-ref -q --short HEAD || true) != lct ]]; then
   git_src checkout -q lct
 fi
 [[ $(git_src rev-parse 'HEAD^{tree}') == "$TREE" ]] || die "HEAD's tree is not the patches' tree $TREE"
-echo "source: $STRATA_SRC ($COMMIT + patches/, tree ${TREE:0:12})"
+ID=${TREE:0:12}
+echo "source: $STRATA_SRC ($COMMIT + patches/, tree $ID)"
 
 # 2. The .venv that terminal/serve/server.py runs in, as upstream's setup makes it, plus ninja and cmake for the build.
 T=$STRATA_SRC/terminal
@@ -109,15 +116,28 @@ cmake --build "$STRATA_SRC/build-lct-hip" --target strata -j "$JOBS"
 configure "$T/tools/vision" "$STRATA_SRC/build-lct-vision" -DSTRATA_PORTABLE=OFF
 cmake --build "$STRATA_SRC/build-lct-vision" --target strata-vision -j "$JOBS"
 
-# 5. Install, named by the commit so other builds stay beside it; the expert profile is kept in git.
+# 5. The NVIDIA helper plugin (STRATA_NV_HELPER): the 4070 holds the experts the XTX has no room for.  Its geometry
+# and window size (16) must match the HIP engine's, or the engine refuses it.  A shared library: the static kernel
+# libraries it links must be PIC too.
+configure "$STRATA_SRC/engine" "$STRATA_SRC/build-lct-cuda" \
+  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_ENABLE_HIP=OFF -DSTRATA_BUILD_TESTS=OFF -DSTRATA_GEOMETRY=q4_lite \
+  -DSTRATA_WINDOW_MAX_T=16 -DSTRATA_Q6K_EXPERTS=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" -DCMAKE_CUDA_COMPILER="$NVCC" \
+  -DCUDAToolkit_ROOT="$(dirname "$(dirname "$NVCC")")" -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DCMAKE_CUDA_HOST_COMPILER="$CUDAHOSTCXX" -DCMAKE_CXX_COMPILER="$CUDAHOSTCXX" -DCMAKE_C_COMPILER="$CUDAHOSTCC"
+cmake --build "$STRATA_SRC/build-lct-cuda" --target strata_nvhelper -j "$JOBS"
+
+# 6. Install, named by the patched tree so older builds stay beside new ones; the expert profile is kept in git.
 ENGINES=$STRATA_DATA/engines
-export ENGINE=$ENGINES/strata-qwen4-$HIP_ARCH-${COMMIT:0:12}
-export VISION=$ENGINES/strata-vision-qwen4-${COMMIT:0:12}
+export ENGINE=$ENGINES/strata-qwen4-$HIP_ARCH-$ID
+export VISION=$ENGINES/strata-vision-qwen4-$ID
+export NVHELPER=$ENGINES/libstrata_nvhelper-qwen4-$ID.so
 install_file "$STRATA_SRC/build-lct-hip/strata" "$ENGINE" 755
 install_file "$STRATA_SRC/build-lct-vision/bin/strata-vision" "$VISION" 755
+install_file "$STRATA_SRC/build-lct-cuda/libstrata_nvhelper.so" "$NVHELPER" 755
 install_file "$HERE/expert-profile-q6kxl.bin" "$DATA/expert-profile-q6kxl.bin" 644
 
-# 6. The model files, made once from the Hub file with upstream's tools.  Each goes to NAME.part first, so a cut
+# 7. The model files, made once from the Hub file with upstream's tools.  Each goes to NAME.part first, so a cut
 # run never leaves a half-made NAME.
 [[ -f $SHARD1 ]] || die "missing $SHARD1; get it with: lct pull unsloth/Qwen4-35B-A3B-GGUF --file UD-Q6_K_XL/${SHARD1##*/}"
 make_once() {
@@ -134,9 +154,9 @@ make_once() {
 TRUNK=$DATA/qwen4-35b-a3b-q6kxl-trunk40.gguf
 make_once "$TRUNK" qwen4_split_gguf.py --gguf "$SHARD1"
 make_once "$DATA/pack-q6kxl" iq_pack.py --gguf "$TRUNK" --compat-bf16
-make_once "$DATA/mtp-rt" mtp_qwen4_rt.py --gguf "$SHARD1"
+make_once "$DATA/mtp-lean" mtp_qwen4_rt.py --gguf "$SHARD1"
 
-# 7. The run configs.
+# 8. The run configs.
 render_args=()
 ((FORCE)) && render_args+=(--force)
 "$PYTHON" -I "$HERE/../render.py" "${render_args[@]}" "$HERE"
