@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Recreate one of the named llama.cpp builds the profiles use, at the path they use. See README.md.
-# Usage: engines/llama.cpp/build.sh NAME [--force]     NAME: b12415-vk | h2o | hip
+# Usage: engines/llama.cpp/build.sh NAME [--force]     NAME: b12415-vk | b12974-vk | h2o | hip
 # Env: LCT_HOME (default <repo>/tmp), HIP_ARCH (default gfx1100), ROCM_PATH (default /opt/rocm), JOBS (default 8).
 set -euo pipefail
 
@@ -107,6 +107,9 @@ case $name in
   b12415-vk)
     vulkan_release 12415 4e5116f47 be4413d83d54e062009f162c2a40056175ab291f67e1963402277215b86a0749 \
       "$LCT_HOME/llama.cpp-b12415-vk" ;;
+  b12974-vk)
+    vulkan_release 12974 72a780e6a 515f81dbd6ab171bb9b48fe6d7b00d6e18298514be3d28d826bfc62c5083e261 \
+      "$LCT_HOME/llama.cpp-b12974-vk" ;;
   h2o)
     hip_build https://github.com/pseudotensor/llama.cpp 6245df86208e383bd12ffeee374c52b0c0f94a3a \
       "$LCT_HOME/llama.cpp-h2o" b11713 ;;
@@ -114,5 +117,5 @@ case $name in
     hip_build https://github.com/ggml-org/llama.cpp.git 17197474510622a3b4ea7d0909d70b606f542b96 \
       "$LCT_HOME/llama.cpp" ;;
   -h | --help) sed -n '2,4p' "$0" ;;
-  *) die "usage: build.sh b12415-vk|h2o|hip [--force]" ;;
+  *) die "usage: build.sh b12415-vk|b12974-vk|h2o|hip [--force]" ;;
 esac

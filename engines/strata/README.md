@@ -2,6 +2,7 @@
 
 This folder rebuilds the Strata engine that the `strata-swift-*` profiles serve. It holds the upstream pin, our
 changes as patches, the build script, the run configs as templates, and the tools that make the model packs.
+`qwen4/` rebuilds a second Strata, the one the `qwen4*` profiles serve (section "Qwen4" at the end).
 
 ## Upstream and pin
 
@@ -175,3 +176,33 @@ Profiles and vocabulary:
 3. Measure. Record the numbers in a `docs/` research file.
 4. Adopt: `engines/strata/export.sh my-change` rewrites `patches/`. Run `build.sh`: it rebuilds `lct` from the new
    patches and installs the new tree's binaries beside the old ones. Point the profile's config at them.
+
+## Qwen4
+
+`qwen4/build.sh` rebuilds what the `qwen4` and `qwen4-1m` profiles serve. Numbers and why: `docs/qwen4-research.md`.
+
+- **Source:** upstream PR #7774 (Qwen4-35B-A3B support), head `ac85058cad203cbd5aa2ea726fe2156a162eb0ef`, branched
+  from main `781d7d55a` (v0.2.25). No patches of ours. Unmerged third-party code, built with the user's OK
+  (2026-12-04). It fetches that one commit into `$QWEN4_SRC` (default `$LCT_HOME/strata/src-qwen4`).
+- **Build:** the HIP engine with `-DSTRATA_GEOMETRY=q4_lite` (needs no llama.cpp) and the CPU image reader
+  (`terminal/tools/vision`, its own vision tower); the `.venv` for the server in `terminal/`. Outputs in
+  `$STRATA_DATA/engines/`: `strata-qwen4-gfx1100-ac85058cad20` and `strata-vision-qwen4-ac85058cad20`.
+- **Model:** `lct pull unsloth/Qwen4-35B-A3B-GGUF --file UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf`
+  (Hub revision `85a51187`; it also fetches shard 2 and `mmproj-F16.gguf`). sha256: shard 1 `078773c0…`, shard 2
+  `537fac73…`, projector `3805de49…` (all match the Hub's LFS oids).
+- **Model files,** made once into `$STRATA_DATA/qwen4/` by upstream's tools (skipped when present):
+  `qwen4-35b-a3b-q6kxl-trunk40.gguf` (29.5 GB, `qwen4_split_gguf.py`: the 40-layer trunk with the merged tensors
+  split; byte slices, no requantizing), `pack-q6kxl/` (`iq_pack.py --compat-bf16`; 302 small tensors rounded to
+  BF16, max error 0.0078), `mtp-rt/` (1.9 GB, `mtp_qwen4_rt.py`: the drafter from `blk.40`).
+- **Expert profile** `qwen4/expert-profile-q6kxl.bin` (in git): which experts the cache prefers. Made from the
+  routing of two 500-token generations at temperature 1 (a code and a prose prompt, `--dump-routing`) with
+  `terminal/tools/make_profile.py --no-base --n-expert 256 --n-layer 40`.
+- **Configs** (`qwen4/*.json`, rendered to `$LCT_HOME/strata/configs/`): `strata-qwen4.json` (2 slots x 262,144,
+  `--batch 2 --batch-mtp`, `STRATA_PIPED_CONCURRENT=1`) and `strata-qwen4-1m.json` (1 slot x 1,048,576). Both: the
+  XTX alone, fp16 K/V in pinned RAM with 20,480 tokens a layer in VRAM, `--spec 4 --spec-min-p 0.5`, images on the
+  CPU. Both turn off two gfx11 defaults that break this model on gfx1100: `STRATA_PF_GEMM=0` (long prompts gave
+  token 0 only) and `STRATA_HIP_FAST_DEC=0` (no draft was ever accepted).
+- **Images:** up to 1,024 tokens a picture (`"max_tokens"` in the `vision` section; the reader's CPU default of 300
+  shrinks an 832x480 photo). 5 s for a new picture on the CPU, ~1 s when the server has it cached.
+- **First build here** (8 jobs, nice 10): ~2 min from an empty folder (fetch, venv, 156 objects). Disk: 0.5 GB
+  for the checkout and its build dirs, 31 GiB of model files beside the Hub's 50 GiB.

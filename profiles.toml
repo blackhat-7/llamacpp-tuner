@@ -18,6 +18,9 @@
 "ornith-vk" = "mradermacher/Huihui-Ornith-1.5-35B-A3B-abliterated-i1-GGUF --file Huihui-Ornith-1.5-35B-A3B-abliterated.i1-IQ4_XS.gguf --no-mmproj --server ${LCT_HOME}/llama.cpp-b12415-vk/llama-server --env GGML_VK_VISIBLE_DEVICES=1 --env GGML_VK_SUBALLOCATION_BLOCK_SIZE=4294967296 --ctx 262144 --host 0.0.0.0 --port 6868 --extra-args '-ngl all -fa on -ctk q8_0 -ctv q8_0 -np 1 -b 2048 -ub 256 --jinja'"
 "inkling" = "${LCT_HOME}/loom/kv8-r3v --backend loom --host 0.0.0.0 --port 6868 --extra-args '--preset=xtx-park --device=amdgpu --pool_backing=elastic --weight_slab_bytes=32mib'"
 "inkling-unbound" = "${LCT_HOME}/loom/kv8-r3vu --backend loom --host 0.0.0.0 --port 6868 --extra-args '--preset=xtx-park --device=amdgpu --pool_backing=elastic --weight_slab_bytes=32mib'"
+"qwen4" = "${LCT_HOME}/strata/configs/strata-qwen4.json --backend strata --host 0.0.0.0 --port 6868"
+"qwen4-1m" = "${LCT_HOME}/strata/configs/strata-qwen4-1m.json --backend strata --host 0.0.0.0 --port 6868"
+"qwen4-vk" = "unsloth/Qwen4-35B-A3B-GGUF --file UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf --server ${LCT_HOME}/llama.cpp-b12974-vk/llama-server --env GGML_VK_SUBALLOCATION_BLOCK_SIZE=4294967296 --ctx 65536 --host 0.0.0.0 --port 6868 --extra-args '-dev Vulkan0,Vulkan1 -sm tensor -ts 12,28 --no-mmproj-offload -ngl all -np 1 -fa on -ot per_layer_token_embd=CPU -lzm off --spec-type draft-mtp --spec-draft-n-max 1 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --jinja'"
 
 [stacks]
 "local" = ["swift-qwen", "side", "embed"]
@@ -29,3 +32,4 @@
 "birbot" = ["birbot-a3b"]
 "local-inkling" = ["inkling", "embed"]
 "local-inkling-unbound" = ["inkling-unbound", "embed"]
+"local-qwen4" = ["qwen4", "embed"]

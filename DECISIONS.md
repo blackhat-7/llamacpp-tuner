@@ -198,3 +198,7 @@ Now `parking._call` sends a dropped call again after 0.5 s, and `_park` releases
 ## 2026-11-25: A turn cut by max_tokens releases its chat's pin, so a retry reads afresh
 Loom failed again at 20:27: Claude Code retried a turn cut at 32,000 output tokens (85K row) with max_tokens 128,000; lct restored the chat's older pin (52K), and Loom kept the row's newer state beside the 181K reservation. A fresh read lets Loom drop the row first (near the 204,800 cap: peak 25.21 vs 25.35 GB, the gap being the cut output).
 Rejected: restoring under a new session name (Loom still kept the row: 25.35 GB) and releasing the pin when a client leaves mid-stream (Loom then hung or reset the next pin call, 4 of 4 through lct).
+
+## 2026-12-04: Qwen4-35B-A3B serves on Strata PR #7774 on the XTX: fp16 K/V, 2 slots of 256K, a 1M profile
+The user asked for Strata-class speed and OK'd the unmerged PR: code 139-149 / prose 95-102 t/s vs llama.cpp's best 80 / 71 on both cards (kept as `qwen4-vk`). fp16 K/V (lossless) sits in pinned RAM, 5 GiB per 256K per slot, so 1M is its own one-slot profile.
+`STRATA_PF_GEMM=0` and `STRATA_HIP_FAST_DEC=0`: on gfx1100 the first gives token 0 after long prompts, the second rejects every draft. Pictures get up to 1,024 tokens: the CPU default of 300 shrank a photo and misread its price.

@@ -5,6 +5,7 @@
 | NAME | Output | Pin | Why a profile needs it |
 |---|---|---|---|
 | `b12415-vk` | `$LCT_HOME/llama.cpp-b12415-vk/llama-server` | release b12415 Ubuntu Vulkan x64 (commit `4e5116f47`, asset sha256 checked) | `embed` (CPU only) and `ornith-vk`: a fixed Vulkan build while lct's own build is missing |
+| `b12974-vk` | `$LCT_HOME/llama.cpp-b12974-vk/llama-server` | release b12974 Ubuntu Vulkan x64 (commit `72a780e6a`, asset sha256 checked) | `qwen4-vk`: Qwen4's `qwen4exp` model code (PR #33626, from b12969); Vulkan is the one backend that sees the XTX and the 4070 together |
 | `h2o` | `$LCT_HOME/llama.cpp-h2o/build-hip/bin/llama-server` | `pseudotensor/llama.cpp` `6245df86208e` (PR #30361's branch merged with master), web UI b11713 | `h2o-lightning`: H2O-Lightning-4B needs the PR's model code |
 | `hip` | `$LCT_HOME/llama.cpp/build-hip/bin/llama-server` | `ggml-org/llama.cpp` `17197474510622` | `ornith`: HIP on the XTX |
 

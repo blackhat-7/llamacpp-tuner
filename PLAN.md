@@ -5,6 +5,13 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+### Qwen4-35B-A3B (released 2026-12-03; `docs/qwen4-research.md`)
+
+- [x] **Qwen4-35B-A3B, fast, several slots, longest context.** Done 2026-12-04: profile `qwen4` = Strata PR #7774 on the XTX (2 slots x 256K, images; `engines/strata/qwen4/build.sh` rebuilds it from scratch in ~2 min), `qwen4-1m` (one slot x 1M), `qwen4-vk` (llama.cpp b12974 on both GPUs, the fallback; replaces the planned `qwen4-xtx`). Short, two-user and 100K/200K/418K speed and recall (3/3) measured at temperature 1.
+- [ ] **Fix Strata PR #7774's two gfx1100 bugs** (`STRATA_PF_GEMM`: token 0 after long prompts; `STRATA_HIP_FAST_DEC`: no draft accepted; the configs turn both off). Done when both give the same tokens as with them off and prompt reads are measured. Reporting upstream needs the user's OK.
+- [ ] **Qwen4 with the 4070 as Strata's expert helper** (our helper patches are v0.2.9 only). Done when measured against `qwen4`.
+- [ ] **Qwen4 on the RDNA llama.cpp patch set** (`stew675/llama-cpp-rdna-boosts` r420, HIP, has qwen4exp kernels). Needs the user's OK to build it. Done when Qwen4 on it is measured against `qwen4`.
+
 - [x] **Reproducible repo.** Engine changes, run configs and profiles move from `tmp/` and unpushed branches into `engines/`, `profiles.toml` and `experiments/`; engines become `llamacpp_tuner/backends/` (`docs/architecture.md`). Done 2026-11-22: Strata rebuilt from v0.2.9 + 33 patches (tree = live source), Loom byte-identical, llama.cpp/ROCr pinned; 150 tests; `embed` restarted through the new code; isolated review's 10 findings fixed. `inkling`'s restart through the new code is left to the session benchmarking the XTX.
 - [x] **Publish the Strata drafter.** Done 2026-11-22: `illusion7/strata-flash-next-mtp-sd2` at `28526684` with both licenses and NOTICE (`engines/strata/publish-drafter.sh`); a fresh token-free download of the 4 files matches the local sha256; the pinned command is in `engines/strata/README.md`.
 

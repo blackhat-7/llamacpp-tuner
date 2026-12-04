@@ -1,0 +1,65 @@
+{
+  "exe": "${ENGINE}",
+  "args": [
+    "--pack",
+    "${STRATA_DATA}/qwen4/pack-q6kxl",
+    "--native",
+    "${STRATA_DATA}/qwen4/qwen4-35b-a3b-q6kxl-trunk40.gguf",
+    "--native-dense-gguf",
+    "${STRATA_DATA}/qwen4/qwen4-35b-a3b-q6kxl-trunk40.gguf",
+    "--ple-gguf",
+    "${LCT_HOME}/models/unsloth%2FQwen4-35B-A3B-GGUF/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+    "--ple-io",
+    "mmap",
+    "--expert-profile",
+    "${STRATA_DATA}/qwen4/expert-profile-q6kxl.bin",
+    "--expert-cache",
+    "auto",
+    "--vram-reserve-mib",
+    "800",
+    "--prefill",
+    "4096",
+    "--max-context",
+    "1048576",
+    "--kv",
+    "fp16",
+    "--kv-resident",
+    "20480",
+    "--spec",
+    "4",
+    "--spec-min-p",
+    "0.5",
+    "--mtp",
+    "${STRATA_DATA}/qwen4/mtp-rt"
+  ],
+  "cwd": "${STRATA_SRC}/terminal",
+  "tokenizer": "${STRATA_DATA}/qwen4/pack-q6kxl/tokenizer",
+  "model_name": "qwen4-35b-a3b",
+  "log": "${STRATA_SRC}/strata-qwen4-1m.log",
+  "lib_dirs": [
+    "${LCT_HOME}/rocr-7.2.4-fix/lib",
+    "${ROCM_PATH}/lib"
+  ],
+  "backend": "hip",
+  "vision": {
+    "exe": "${VISION}",
+    "mmproj": "${LCT_HOME}/models/unsloth%2FQwen4-35B-A3B-GGUF/mmproj-F16.gguf",
+    "model": "${STRATA_DATA}/qwen4/qwen4-35b-a3b-q6kxl-trunk40.gguf",
+    "gpu": false,
+    "max_tokens": 1024,
+    "threads": 10
+  },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "presence_penalty": 0
+  },
+  "allowed_hosts": [
+    "${ALLOWED_HOST}"
+  ],
+  "env": {
+    "STRATA_PF_GEMM": "0",
+    "STRATA_HIP_FAST_DEC": "0"
+  }
+}

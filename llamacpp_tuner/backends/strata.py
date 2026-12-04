@@ -1,7 +1,8 @@
-"""Run Strata (Niko1221/Strata), an engine built for Qwen3.8-Flash-Next alone.
+"""Run Strata (Niko1221/Strata), a MoE engine; here for Qwen3.8-Flash-Next and Qwen4.
 
-The repository's engines/strata/build.sh builds it with our changes. A run config
-(strata-<model>.json) names the model and engine; lct only starts that config.
+engines/strata/build.sh builds it with our changes, engines/strata/qwen4/build.sh the
+Qwen4 build. A run config (strata-<model>.json) names the model and engine; lct only
+starts that config.
 """
 
 import json
