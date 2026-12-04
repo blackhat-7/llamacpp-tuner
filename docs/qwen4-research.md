@@ -7,9 +7,10 @@ each); recall = three deploy keys hidden in a code dump. Strata swings ~5-10% be
 
 ## Answer
 
-- **`qwen4`** (stack `local-qwen4`): Strata at upstream PR #7774 on the XTX alone, 2 slots of 262,144 tokens, images
-  on the CPU. One user: code 139-149, prose 95-102 t/s. Two at once: code 81-88 each, prose 64-70 each. 100K and
-  200K prompts: read at 1,570-1,870 t/s, recall 3/3, code 127 t/s at 100K.
+- **`qwen4`** (stack `local-qwen4`): Strata at upstream PR #7774 on the XTX alone, 4 slots of 262,144 tokens, images
+  on the CPU. One user: code 134-149, prose 87-102 t/s. At once: two users 80-85 / 60-63 each, three 58-63 / 48-53,
+  four 44-53 / 38-46. 100K and 200K prompts: read at 1,570-1,870 t/s, recall 3/3, code 127 t/s at 100K (with 2 slots).
+  While one chat reads 100K tokens, three others still write at 35-40 t/s each. ~10 GiB of RAM stays free.
 - **`qwen4-1m`**: one slot of 1,048,576 tokens, same short speed. A 418K-token prompt: read in 4.2 min (1,644 t/s),
   recall 3/3, then 81 t/s. Its K/V takes 20 GiB of pinned RAM; ~17 GiB of the 94 GiB stays free.
 - **`qwen4-vk`**: llama.cpp b12974 Vulkan on both GPUs, 64K, one slot: code 79-82, prose 71. The fallback.
@@ -27,7 +28,7 @@ each); recall = three deploy keys hidden in a code dump. Strata swings ~5-10% be
 
 | Engine | GPUs | Context | Code | Prose |
 |---|---|---|---|---|
-| **Strata PR #7774, 2 slots** (adopted) | XTX | 256K | 139-149 | 95-102 |
+| **Strata PR #7774, 4 slots** (adopted) | XTX | 256K | 134-149 | 87-102 |
 | llama.cpp b12974 Vulkan, `-sm tensor -ts 12,28`, MTP 1 | both | 64K | 79-82 | 71 |
 | llama.cpp, layer split `-ts 12,28`, MTP 1 / 2 / 3 | both | 128K | 78-83 / 66-80 / 72-77 | 64-66 / 50-54 / 49-50 |
 | llama.cpp, layer split, no MTP | both | 128K | 63-65 | 63 |
@@ -50,14 +51,27 @@ lossless. Adopted: 4 and 0.5, also Strata's own default.
 | 4 | 0.7 | 143-145 | 93-96 | 0.71-0.77 |
 | 5 | 0.5 | 138-141 | 98-103 | 0.64-0.69 |
 
-Slots: `--batch N --batch-mtp` (each slot drafts too) and `STRATA_PIPED_CONCURRENT=1` (slots decode while another
-request's prompt is read). Each slot takes 0.84 GiB of VRAM from the expert cache and 5 GiB of pinned RAM at 256K.
+Slots: `--batch N --batch-mtp` (each slot drafts too). Each slot takes 0.84 GiB of VRAM from the expert cache and 5 GiB
+of pinned RAM at 256K. Four slots, the user's choice for 3-4 agents, cost two users ~5-15% against two slots.
 
 | Slots | Expert cache | 1 user code / prose | 2 users, each | 4 users, each |
 |---|---|---|---|---|
 | 1 | 6,506 | 141-149 / 98-102 | - | - |
-| **2** | 5,739 | 139-141 / 95-99 | 81-88 / 64-70 | - |
-| 4 | 4,972 | 132-143 / 95 | 68-72 / 63-68 | 45-52 / 37-43 |
+| 2 | 5,739 | 139-141 / 95-99 | 81-88 / 64-70 | - |
+| **4** | 4,969 | 134-149 / 87-102 | 80-85 / 60-63 | 44-53 / 38-46 |
+
+Three users on 4 slots: 58-63 / 48-53 each. On one GPU the slots write between a prompt's chunks, for
+`STRATA_BATCH_DECODE_SHARE` times the chunk's time (scheduling only; the prompt's arithmetic is unchanged). Three
+writers (700 code tokens each) beside one 100K reader:
+
+| Setting | Each writer | Reader's first token | Recall |
+|---|---|---|---|
+| share 0.5 (default) | 18-19 t/s | 73 s | 3/3 |
+| **share 1.0** (adopted) | 35-40 t/s | 68 s | 3/3 |
+| share 2.0 | 31-37 t/s | 73 s | 3/3 |
+| share 0.5 + `STRATA_PIPED_CONCURRENT=1` | 12 t/s | 82 s | 3/3 |
+
+`STRATA_PIPED_CONCURRENT` is meant for layer splits over several GPUs; on one GPU it made the writers slower.
 
 Context. The K/V lives in pinned RAM: 5 GiB per 262,144 tokens and per slot (the solo session counts as one).
 

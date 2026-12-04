@@ -197,8 +197,8 @@ Profiles and vocabulary:
 - **Expert profile** `qwen4/expert-profile-q6kxl.bin` (in git): which experts the cache prefers. Made from the
   routing of two 500-token generations at temperature 1 (a code and a prose prompt, `--dump-routing`) with
   `terminal/tools/make_profile.py --no-base --n-expert 256 --n-layer 40`.
-- **Configs** (`qwen4/*.json`, rendered to `$LCT_HOME/strata/configs/`): `strata-qwen4.json` (2 slots x 262,144,
-  `--batch 2 --batch-mtp`, `STRATA_PIPED_CONCURRENT=1`) and `strata-qwen4-1m.json` (1 slot x 1,048,576). Both: the
+- **Configs** (`qwen4/*.json`, rendered to `$LCT_HOME/strata/configs/`): `strata-qwen4.json` (4 slots x 262,144,
+  `--batch 4 --batch-mtp`, `STRATA_BATCH_DECODE_SHARE=1.0`: slots write beside a long read) and `strata-qwen4-1m.json` (1 slot x 1,048,576). Both: the
   XTX alone, fp16 K/V in pinned RAM with 20,480 tokens a layer in VRAM, `--spec 4 --spec-min-p 0.5`, images on the
   CPU. Both turn off two gfx11 defaults that break this model on gfx1100: `STRATA_PF_GEMM=0` (long prompts gave
   token 0 only) and `STRATA_HIP_FAST_DEC=0` (no draft was ever accepted).

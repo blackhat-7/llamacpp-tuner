@@ -7,8 +7,9 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ### Qwen4-35B-A3B (released 2026-12-03; `docs/qwen4-research.md`)
 
-- [x] **Qwen4-35B-A3B, fast, several slots, longest context.** Done 2026-12-04: profile `qwen4` = Strata PR #7774 on the XTX (2 slots x 256K, images; `engines/strata/qwen4/build.sh` rebuilds it from scratch in ~2 min), `qwen4-1m` (one slot x 1M), `qwen4-vk` (llama.cpp b12974 on both GPUs, the fallback; replaces the planned `qwen4-xtx`). Short, two-user and 100K/200K/418K speed and recall (3/3) measured at temperature 1.
+- [x] **Qwen4-35B-A3B, fast, several slots, longest context.** Done 2026-12-04: profile `qwen4` = Strata PR #7774 on the XTX (4 slots x 256K, images; `engines/strata/qwen4/build.sh` rebuilds it from scratch in ~2 min), `qwen4-1m` (one slot x 1M), `qwen4-vk` (llama.cpp b12974 on both GPUs, the fallback; replaces the planned `qwen4-xtx`). Short, two-user and 100K/200K/418K speed and recall (3/3) measured at temperature 1.
 - [ ] **Fix Strata PR #7774's two gfx1100 bugs** (`STRATA_PF_GEMM`: token 0 after long prompts; `STRATA_HIP_FAST_DEC`: no draft accepted; the configs turn both off). Done when both give the same tokens as with them off and prompt reads are measured. Reporting upstream needs the user's OK.
+- [ ] **Qwen4: one cache pool shared by any number of chats** (parked by the user 2026-12-04). Today each slot's cache is fixed at start (`--batch 4`, 256K each). Pages of one ~1M pinned pool, handed out as chats grow, oldest idle chat out when full, slots made on demand; the RAM copy is used in ~90 places in 9 engine files. Done when 1-4 agents at 200K+ share one 1M pool with tokens equal to today's engine.
 - [ ] **Qwen4 with the 4070 as Strata's expert helper** (our helper patches are v0.2.9 only). Done when measured against `qwen4`.
 - [ ] **Qwen4 on the RDNA llama.cpp patch set** (`stew675/llama-cpp-rdna-boosts` r420, HIP, has qwen4exp kernels). Needs the user's OK to build it. Done when Qwen4 on it is measured against `qwen4`.
 

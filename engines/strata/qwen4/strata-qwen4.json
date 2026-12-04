@@ -32,7 +32,7 @@
     "--mtp",
     "${STRATA_DATA}/qwen4/mtp-rt",
     "--batch",
-    "2",
+    "4",
     "--batch-mtp"
   ],
   "cwd": "${STRATA_SRC}/terminal",
@@ -64,6 +64,6 @@
   "env": {
     "STRATA_PF_GEMM": "0",
     "STRATA_HIP_FAST_DEC": "0",
-    "STRATA_PIPED_CONCURRENT": "1"
+    "STRATA_BATCH_DECODE_SHARE": "1.0"
   }
 }

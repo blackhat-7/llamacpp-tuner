@@ -104,15 +104,17 @@ UD-Q4_K_XL (16.4 GiB), greedy, decode t/s over all generated tokens (the model a
 ## Qwen4-35B-A3B (2026-12-04, `docs/qwen4-research.md`)
 
 - UD-Q6_K_XL (experts Q6_K, the rest Q8_0, the 20 GiB n-gram table alone in shard 2). Temperature 1, thinking off.
-- **`qwen4` (stack `local-qwen4`)**: Strata at upstream PR #7774 (`engines/strata/qwen4/`), the XTX alone, 2 slots x 256K,
-  fp16 K/V in pinned RAM, MTP `--spec 4 --spec-min-p 0.5`, images on the CPU. One user code 139-149, prose 95-102 t/s;
-  two at once 81-88 / 64-70 each; 100K and 200K reads 1,570-1,870 t/s with recall 3/3. **`qwen4-1m`**: one slot x 1M,
+- **`qwen4` (stack `local-qwen4`)**: Strata at upstream PR #7774 (`engines/strata/qwen4/`), the XTX alone, 4 slots x 256K,
+  fp16 K/V in pinned RAM, MTP `--spec 4 --spec-min-p 0.5`, images on the CPU. One user code 134-149, prose 87-102 t/s;
+  two at once 80-85 / 60-63 each, four 44-53 / 38-46; 100K and 200K reads 1,570-1,870 t/s with recall 3/3. **`qwen4-1m`**: one slot x 1M,
   a 418K prompt read in 4.2 min, recall 3/3, 81 t/s after it; 20 GiB pinned K/V leaves ~17 GiB RAM free.
 - **`qwen4-vk`** (fallback): llama.cpp b12974 Vulkan on both cards, `-sm tensor -ts 12,28`, MTP 1, 64K: code 80, prose 67-71.
   The default split overloads the 4070; the projector must stay on the CPU (`--no-mmproj-offload`) or 128K spills to GTT.
 - **Two gfx1100 bugs in the PR:** `STRATA_PF_GEMM` (long prompts give token id 0 only) and `STRATA_HIP_FAST_DEC` (no
   draft accepted). The configs set both to 0. Found by halving the gfx11 default switches by draft acceptance.
-- Slots cost 0.84 GiB VRAM each (fewer cached experts) and 5 GiB pinned RAM per 256K; 4 slots: 45-52 / 37-43 t/s each.
+- Slots cost 0.84 GiB VRAM each (fewer cached experts) and 5 GiB pinned RAM per 256K. `STRATA_BATCH_DECODE_SHARE=1.0`
+  lets three slots write at 35-40 t/s beside a 100K read (18-19 at the default 0.5); `STRATA_PIPED_CONCURRENT` is for
+  layer splits and slowed them to 12 on one GPU.
   Not tried: the 4070 as expert helper, 8-bit K/V (lossy).
 
 ## Qwen3.8-Flash-Next (125B-A6B MoE, qwen4exp) — overnight long-context runs on Strata
