@@ -1,7 +1,9 @@
 """Tests for the lct CLI."""
 
 import json
+import shutil
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -272,6 +274,25 @@ def test_up_starts_a_stack_waits_and_down_stops_it(monkeypatch, tmp_path):
     finally:
         for pid in servers.running().values():
             servers.interrupt(pid)
+
+
+@pytest.mark.skipif(not shutil.which("systemd-run"), reason="needs systemd")
+def test_a_server_leaves_the_callers_cgroup(monkeypatch):
+    # In it, an agent host's restart or OOM stop (Paseo) would take the server down too.
+    monkeypatch.setattr(
+        "llamacpp_tuner.servers.LCT", [sys.executable, "-c", FAKE_SERVER]
+    )
+    ours = Path("/proc/self/cgroup").read_text()
+    pid = servers.start("a")
+    cgroup = Path(f"/proc/{pid}/cgroup")
+    try:
+        deadline = time.monotonic() + 10
+        while cgroup.read_text() == ours and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert cgroup.read_text() != ours
+        assert servers.alive(pid)
+    finally:
+        servers.interrupt(pid)
 
 
 def test_up_rejects_unknown_names(monkeypatch, tmp_path):

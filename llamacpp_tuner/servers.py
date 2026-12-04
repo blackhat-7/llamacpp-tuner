@@ -5,6 +5,7 @@ import ctypes
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -64,6 +65,11 @@ def start(name: str) -> int:
     if name in running():
         raise RuntimeError(f"{name} is already running.")
     cmd = [*LCT, "serve", name]
+    # In the caller's cgroup a server shares the caller's fate: restarting the caller's
+    # unit kills it, and when the kernel OOM-kills the server, a unit with OOMPolicy=stop
+    # (Paseo) stops every agent in it. A scope of its own keeps the two apart.
+    if shutil.which("systemd-run"):
+        cmd = ["systemd-run", "--user", "--scope", "--collect", "--", *cmd]
     with log_path(name).open("w") as log:
         log.write(f"$ {shlex.join(cmd)}\n")
         log.flush()

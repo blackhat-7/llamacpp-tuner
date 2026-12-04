@@ -210,3 +210,7 @@ The user wants 3-4 agents at 200K+ at once: four 256K slots (44-53 / 38-46 t/s e
 ## 2026-12-04: Qwen4 runs a client's `medium` thinking as `high`
 Qwen4's template takes only `xhigh`, `high`, `low` and `off`, and PR #7774 passed `medium` through: a 400 on every Claude Code request (its default effort). Patch `engines/strata/qwen4/patches/0001` moves a level the template lacks up to the next one it takes, never down.
 Rejected: `medium` as `low` (less thinking than asked) and adding `medium` to the template (the model never saw it in training).
+
+## 2026-12-05: `lct up` starts each server in its own systemd user scope
+On 2026-12-04 a bug in Forseti's simulated `diff` (fixed there) filled RAM. The kernel killed Strata, the biggest process; Strata ran in `paseo.service`'s cgroup (`OOMPolicy=stop`), so systemd then stopped Paseo and every agent. In its own scope (`systemd-run --user --scope`: same PID, environment and log) a server's OOM kill or a Paseo restart ends only one side. Hosts without `systemd-run` (macOS) start as before.
+Rejected: a transient service (systemd starts it: a new PID, no inherited environment or log file) and a fixed unit name (two `LCT_HOME`s serving one profile name would collide).
