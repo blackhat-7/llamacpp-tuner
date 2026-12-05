@@ -1,6 +1,7 @@
 """Terminal UI for serving, downloading and benchmarking models."""
 
 import asyncio
+import contextlib
 import html
 import json
 import os
@@ -39,6 +40,7 @@ from textual.widgets import (
 from textual.widgets.option_list import Option
 
 from llamacpp_tuner import servers
+from llamacpp_tuner.backends import strata
 from llamacpp_tuner.backends.llama import get_llama_binary, pick_projector
 from llamacpp_tuner.cache import get_profiles_path
 from llamacpp_tuner.cli import VIDEO_PROFILE, serve
@@ -50,7 +52,7 @@ from llamacpp_tuner.downloader import (
     resolve_repository,
     search_repos,
 )
-from llamacpp_tuner.live import Live, Request
+from llamacpp_tuner.live import Live, Pool, Request
 from llamacpp_tuner.profiles import (
     ProfileError,
     load_profiles,
@@ -130,7 +132,7 @@ Input:focus { background: $selection; }
 .tile { width: 1fr; height: 7; border: round """
     + EDGE
     + """; padding: 0 1; margin-right: 1; }
-#lanes, #pulse { height: auto; }
+#lanes, #pool, #pulse { height: auto; }
 #live-bottom { height: auto; min-height: 12; }
 #recent { width: 3fr; height: auto; }
 #tools { width: 1fr; height: auto; }
@@ -731,20 +733,72 @@ def tools_view(live: Live) -> RenderableType:
 
 
 class Bar:
-    """A bar filling a share of its column, in eighths."""
+    """A bar filling a share of its column, in eighths; a track style draws the rest."""
 
-    def __init__(self, share: float, style: Style) -> None:
-        self.share, self.style = share, style
+    def __init__(self, share: float, style: Style | str, track: str = "") -> None:
+        self.share, self.style, self.track = min(share, 1.0), style, track
 
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
         eighths = round(self.share * options.max_width * 8)
-        yield Text(
+        bar = Text(
             "█" * (eighths // 8) + (" ▏▎▍▌▋▊▉"[eighths % 8] if eighths % 8 else ""),
             style=self.style,
             no_wrap=True,
         )
+        if self.track:
+            bar.append("─" * (options.max_width - bar.cell_len), style=self.track)
+        yield bar
+
+
+SLOT_STATES = {"decoding": "writing"}  # Strata's slot states in the lanes' words
+
+
+def pool_view(live: Live) -> RenderableType:
+    """Each Strata server's context: its slots, then the chats it keeps in RAM and on the SSD."""
+    if not live.pools:
+        return Text("A Strata server shows its slots and kept chats here.", style=MUTED)
+    table = Table.grid(padding=(0, 2), expand=True)
+    table.add_column(no_wrap=True, style=SOFT)  # server
+    table.add_column(no_wrap=True, style=MUTED)  # part
+    table.add_column(ratio=1)  # how full
+    table.add_column(no_wrap=True, justify="right", style=NUMBER)  # numbers
+    for name, pool in live.pools.items():
+        rows = [
+            (
+                f"slot {index} {SLOT_STATES.get(state, state)}",
+                used / pool.context if pool.context else 0.0,
+                f"{compact(used)} of {compact(pool.context)} tok",
+            )
+            for index, (state, used) in enumerate(pool.slots)
+        ]
+        kept = [("in RAM", pool.ram, pool.ram_cap, pool.ram_chats)]
+        kept += (
+            [("on SSD", pool.ssd, pool.ssd_cap, pool.ssd_chats)] if pool.ssd_cap else []
+        )
+        rows += [
+            (
+                f"kept {where}",
+                used / cap if cap else 0.0,
+                f"{used / 1024:.1f} of {cap / 1024:.0f} GiB · {chats} chat"
+                + ("" if chats == 1 else "s"),
+            )
+            for where, used, cap, chats in kept
+        ]
+        for index, (part, share, numbers) in enumerate(rows):
+            colour = GOOD if share < 0.6 else WARN if share < 0.85 else BAD
+            table.add_row(
+                name if index == 0 else "", part, Bar(share, colour, EDGE), numbers
+            )
+        if pool.lost:
+            table.add_row(
+                "",
+                "lost",
+                "",
+                Text(f"{pool.lost} chats read again in full", style=BAD),
+            )
+    return table
 
 
 def tiles(live: Live, now: float) -> dict[str, Tile]:
@@ -959,6 +1013,7 @@ class LctApp(App[None]):
                         yield Static(id=f"tile-{key}", classes="tile")
                 for key, title in (
                     ("lanes", "Lanes"),
+                    ("pool", "Context · slots and kept chats"),
                     ("pulse", "Pulse · one column a second"),
                 ):
                     panel = Static(id=key, classes="panel")
@@ -1526,6 +1581,10 @@ class LctApp(App[None]):
     async def follow_server(self, name: str, pid: int) -> None:
         """Show one server's log, prefixed with its name, until it exits."""
         self.servers[name] = pid
+        details = self.profiles.get(name, {})
+        if details.get("backend") == "strata":
+            # A Strata profile's model is its run config.
+            self.follow_pool(name, pid, Path(details["model_tokens"][0]).expanduser())
         self.render_profiles()
         self.update_state()
         log = self.query_one("#log", RichLog)
@@ -1562,6 +1621,33 @@ class LctApp(App[None]):
         self.refresh_profiles()
         self.update_state()
 
+    @work(group="pool")
+    async def follow_pool(self, name: str, pid: int, config: Path) -> None:
+        """Follow a Strata server's context until it exits: the slots and RAM from its
+        /metrics, the SSD tier from its engine's log."""
+        pool = self.live.pools[name] = Pool()
+        try:
+            log = Path(json.loads(config.read_text())["log"])
+        except (OSError, ValueError, KeyError):
+            log = None
+        # Without a log, or before a new config's first run makes it, no SSD tier shows.
+        with (log if log and log.is_file() else Path(os.devnull)).open(
+            errors="replace"
+        ) as file:
+            partial = ""
+            while servers.alive(pid):
+                # The first read takes in all earlier runs, which can be large.
+                *lines, partial = (partial + await asyncio.to_thread(file.read)).split(
+                    "\n"
+                )
+                for line in lines:
+                    pool.feed(line)
+                if url := self.urls.get(name):
+                    # Busy starting or stopping: keep the last numbers.
+                    with contextlib.suppress(OSError, ValueError):
+                        pool.status(await asyncio.to_thread(strata.status, url))
+                await asyncio.sleep(2)
+
     # Live page
 
     def draw_live(self) -> None:
@@ -1571,6 +1657,7 @@ class LctApp(App[None]):
         for key, renderable in tiles(self.live, now).items():
             self.query_one(f"#tile-{key}", Static).update(renderable)
         self.query_one("#lanes", Static).update(lanes_view(self.live, now))
+        self.query_one("#pool", Static).update(pool_view(self.live))
         self.query_one("#pulse", Static).update(Pulse(self.live))
         self.query_one("#recent", Static).update(recent_view(self.live, 12))
         self.query_one("#tools", Static).update(tools_view(self.live))

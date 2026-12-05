@@ -473,6 +473,63 @@ def test_live_page_shows_a_request_in_flight_then_served(monkeypatch, workspace)
     asyncio.run(run())
 
 
+# Strata's /metrics, cut to what the context panel reads, and its engine's log lines.
+STRATA_METRICS = {
+    "engine": {"context": 262144},
+    "live": {
+        "slots": [
+            {"state": "decoding", "prompt_tokens": 100747, "generated": 1253},
+            {"state": "idle", "held_tokens": 98422},
+        ]
+    },
+    "conversation_cache": {"budget_mib": 16384, "parked": 3, "bytes": 14388382168},
+}
+STRATA_ENGINE_LOG = """\
+[strata] 2026-12-05 18:25:49 engine started: /data/strata-qwen4-gfx1100 --serve
+strata serve: conversation cache: SSD tier in /data/conversation-spill/1-8f, up to 32768 MiB
+strata serve: conversation cache: spilled 130888 tokens to the SSD tier (evicted from RAM, written in the background) in 5558.3 ms; on SSD 1, 1953 MiB
+strata serve: conversation cache: could not read 135513 tokens back from the SSD tier (session file: not enough RAM to read it); the prompt is read again
+"""
+
+
+def test_live_page_shows_a_strata_servers_slots_and_kept_chats(
+    monkeypatch, workspace, tmp_path
+):
+    log = tmp_path / "strata-qwen4.log"
+    log.write_text(STRATA_ENGINE_LOG)
+    config = tmp_path / "strata-qwen4.json"
+    config.write_text(json.dumps({"log": str(log)}))
+    write_profiles({"qwen4": f"{config} --backend strata"})
+    monkeypatch.setattr(
+        "llamacpp_tuner.servers.LCT", [sys.executable, "-c", FAKE_STRATA]
+    )
+    asked = []
+    monkeypatch.setattr(
+        "llamacpp_tuner.backends.strata.status",
+        lambda url: asked.append(url) or STRATA_METRICS,
+    )
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.press("5")
+            app.draw_live()
+            assert "A Strata server shows" in text(app, "#pool")
+            await pilot.press("1", "enter")
+            await until(pilot, lambda: "qwen4" in app.live.pools and asked)
+            await pilot.press("5")
+            app.draw_live()
+            pool = text(app, "#pool")
+            assert asked[0] == "http://127.0.0.1:9"
+            assert "slot 0 writing" in pool and "102k of 262k tok" in pool
+            assert "slot 1 idle" in pool and "98.4k of 262k tok" in pool
+            assert "kept in RAM" in pool and "13.4 of 16 GiB · 3 chats" in pool
+            assert "kept on SSD" in pool and "1.9 of 32 GiB · 1 chat" in pool
+            assert "lost" in pool and "1 chats read again in full" in pool
+
+    asyncio.run(run())
+
+
 def test_stack_members_are_nested_once_and_start_alone(monkeypatch, workspace):
     write_profiles({"a": str(workspace), "b": str(workspace), "solo": str(workspace)})
     (workspace.parent / "aliases.toml").write_text(

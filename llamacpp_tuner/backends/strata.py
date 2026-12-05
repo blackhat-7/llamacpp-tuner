@@ -7,6 +7,7 @@ starts that config.
 
 import json
 import shlex
+import urllib.request
 from pathlib import Path
 
 from llamacpp_tuner.backends.base import (
@@ -77,3 +78,9 @@ def address(line: str) -> str:
     if line.startswith("ready: http"):
         return line.split()[1].removesuffix("/v1")
     return ""
+
+
+def status(url: str) -> dict:
+    """The server's /metrics: its slots, conversation cache and latest requests."""
+    with urllib.request.urlopen(f"{url}/metrics", timeout=2) as response:
+        return json.load(response)

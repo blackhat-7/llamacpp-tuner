@@ -1,4 +1,5 @@
-"""Requests in flight and served, read from llama-server and Strata log lines."""
+"""Requests in flight and served, read from llama-server and Strata log lines, and
+the context a Strata server holds."""
 
 import re
 import time
@@ -27,6 +28,13 @@ PROGRESS = re.compile(r"prompt processing, n_tokens = +(\d+), progress = ([\d.]+
 GENERATING = re.compile(r"n_gen = +(\d+), tg = +([\d.]+) t/s")
 TIMING = re.compile(r"\s*(prompt eval|eval|total) time = +([\d.]+) ms / +(\d+) tokens")
 DRAFT = re.compile(r"draft acceptance = ([\d.]+)")
+# Strata's engine log (its run config's "log"): the SSD tier, where the conversation cache
+# keeps the chats RAM cannot, and kept chats lost. Each run starts with "engine started".
+ENGINE_STARTED = re.compile(r"^\[strata\] .*engine started: ")
+SSD_TIER = re.compile(r"conversation cache: SSD tier in .*, up to (\d+) MiB")
+ON_SSD = re.compile(r"conversation cache: .*; on SSD (\d+), (\d+) MiB$")
+LOST = re.compile(r"conversation cache: could not (?:read \d+ tokens back|spill)")
+EVICTED = re.compile(r"conversation cache: evicted (\d+) parked")
 
 _finished = count()
 
@@ -60,6 +68,52 @@ class Request:
         self.phase, self.tool = phase, tool
         if not self.steps or self.steps[-1] != (phase, tool):
             self.steps.append((phase, tool))
+
+
+@dataclass
+class Pool:
+    """A Strata server's context: the chats in its slots, and the chats it keeps for
+    their next turn, in RAM and then on the SSD. Sizes in MiB."""
+
+    context: int = 0  # the most tokens a slot holds
+    slots: list[tuple[str, int]] = field(default_factory=list)  # state, tokens
+    ram: int = 0
+    ram_cap: int = 0
+    ram_chats: int = 0
+    ssd: int = 0
+    ssd_cap: int = 0  # 0: no SSD tier
+    ssd_chats: int = 0
+    lost: int = 0  # kept chats dropped: each is read again in full
+
+    def status(self, metrics: dict) -> None:
+        """Take the slots and the RAM tier from the server's /metrics."""
+        cache = metrics.get("conversation_cache", {})
+        self.context = metrics.get("engine", {}).get("context") or 0
+        self.slots = [
+            (
+                slot.get("state", ""),
+                slot.get("held_tokens")
+                or (slot.get("prompt_tokens") or 0) + (slot.get("generated") or 0),
+            )
+            for slot in metrics.get("live", {}).get("slots", [])
+        ]
+        self.ram = (cache.get("bytes") or 0) >> 20
+        self.ram_cap = cache.get("budget_mib") or 0
+        self.ram_chats = cache.get("parked") or 0
+
+    def feed(self, line: str) -> None:
+        """Take the SSD tier and lost chats from a line of the engine's log."""
+        if ENGINE_STARTED.match(line):
+            self.ssd = self.ssd_cap = self.ssd_chats = self.lost = 0
+        elif found := SSD_TIER.search(line):
+            self.ssd_cap = int(found[1])
+        elif found := ON_SSD.search(line):
+            self.ssd_chats, self.ssd = int(found[1]), int(found[2])
+        elif LOST.search(line):
+            self.lost += 1
+        # With an SSD tier, a chat evicted from RAM goes there instead.
+        elif (found := EVICTED.search(line)) and not self.ssd_cap:
+            self.lost += int(found[1])
 
 
 class Monitor:
@@ -180,6 +234,7 @@ class Live:
 
     def __init__(self) -> None:
         self.monitors: dict[str, Monitor] = {}
+        self.pools: dict[str, Pool] = {}  # Strata servers only
         # Total generation speed and what the fastest request was doing, per sample.
         self.speed: deque[tuple[float, str]] = deque(maxlen=HISTORY)
         self.busy: deque[int] = deque(maxlen=HISTORY)
@@ -192,6 +247,7 @@ class Live:
 
     def forget(self, server: str) -> None:
         self.monitors.pop(server, None)
+        self.pools.pop(server, None)
 
     @property
     def serving(self) -> list[Monitor]:

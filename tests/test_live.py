@@ -4,7 +4,7 @@ from collections import Counter
 
 import pytest
 
-from llamacpp_tuner.live import Live, Monitor, Request
+from llamacpp_tuner.live import Live, Monitor, Pool, Request
 
 # Lines copied from the servers' own logs in tmp/servers, request by request.
 STRATA_TOOL_CALL_REQUEST = [
@@ -46,6 +46,38 @@ SWARM_REQUEST_TIMINGS = [
     "0.28.453.191 I slot      release: id  0 | task 2 | stop processing: n_tokens = 421, truncated = 0",
 ]
 NON_MODEL_LINE = "(null): No such file or directory"  # jeeves.log: logs no requests
+# Strata's GET /metrics, cut to what the pool reads.
+STRATA_METRICS = {
+    "engine": {"context": 262144, "batch_slots": 2},
+    "live": {
+        "slots": [
+            {
+                "slot": 0,
+                "state": "decoding",
+                "prompt_tokens": 100747,
+                "prompt_read": None,
+                "generated": 1253,
+            },
+            {"slot": 1, "state": "idle", "held_tokens": 98422},
+        ]
+    },
+    "conversation_cache": {
+        "budget_mib": 16384,
+        "parked": 3,
+        "bytes": 14388382168,
+        "evictions": 1,
+    },
+}
+# A run of Strata's engine log (strata-qwen4.log) with its SSD tier.
+STRATA_ENGINE_LOG = [
+    "[strata] 2026-12-05 18:25:49 engine started: /home/u/strata-qwen4-gfx1100 --serve --pack /data/qwen4/pack-q6kxl",
+    "strata serve: conversation cache: SSD tier in /data/conversation-spill/1718437-869fcb1f3bd236fe, up to 32768 MiB",
+    "strata serve: conversation cache: spilled 130888 tokens to the SSD tier (evicted from RAM, written in the background) in 5558.3 ms; on SSD 1, 3416 MiB",
+    "strata serve: conversation cache: spilled 66503 tokens to the SSD tier (evicted from RAM, written in the background) in 1699.7 ms; on SSD 2, 5369 MiB",
+    "strata serve: conversation cache: read 130888 tokens back from the SSD tier in 2358.3 ms (this prompt starts with 130888 of them); on SSD 1, 1953 MiB",
+    "strata serve: conversation cache: could not read 135513 tokens back from the SSD tier (session file: not enough RAM to read it (3539 MiB plus a floor of 2560 MiB needed, 5209 MiB available, source meminfo)); the prompt is read again",
+]
+STRATA_NO_SSD_EVICTION = "strata serve: conversation cache: evicted 1 parked conversation to admit this snapshot (2584 MiB plus 2560 MiB floor)"
 
 
 def feed(monitor: Monitor, *lines: str) -> None:
@@ -179,3 +211,35 @@ def test_live_samples_history_and_ranks_finished_requests_newest_first():
     assert [request.tokens for request in recent] == [157, 60]
     orders = [request.order for request in recent]
     assert orders == sorted(orders, reverse=True)  # newest first, across servers
+
+
+def test_strata_pool_takes_slots_and_ram_from_metrics():
+    pool = Pool()
+    pool.status(STRATA_METRICS)
+
+    assert pool.context == 262144
+    assert pool.slots == [("decoding", 102000), ("idle", 98422)]
+    assert (pool.ram, pool.ram_cap, pool.ram_chats) == (13721, 16384, 3)
+
+
+def test_strata_pool_follows_the_ssd_tier_and_counts_lost_chats_per_run():
+    pool = Pool()
+    for line in STRATA_ENGINE_LOG:
+        pool.feed(line)
+
+    assert (pool.ssd, pool.ssd_cap, pool.ssd_chats) == (1953, 32768, 1)
+    assert pool.lost == 1  # the read back that failed, not the one that worked
+
+    pool.feed(STRATA_ENGINE_LOG[0])  # the next run starts empty
+    assert (pool.ssd, pool.ssd_cap, pool.ssd_chats, pool.lost) == (0, 0, 0, 0)
+
+
+def test_strata_pool_counts_an_eviction_as_lost_only_without_an_ssd_tier():
+    without = Pool()
+    without.feed(STRATA_NO_SSD_EVICTION)
+    with_ssd = Pool()
+    for line in (*STRATA_ENGINE_LOG[:2], STRATA_NO_SSD_EVICTION):
+        with_ssd.feed(line)
+
+    assert without.lost == 1
+    assert with_ssd.lost == 0
