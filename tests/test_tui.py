@@ -13,9 +13,17 @@ from huggingface_hub import ModelInfo
 from rich.console import Console
 from textual.widgets import Input, OptionList, RichLog, Static
 
+from llamacpp_tuner.live import Live, Pool
 from llamacpp_tuner.profiles import load_profiles, write_profiles
 from llamacpp_tuner.servers import LCT
-from llamacpp_tuner.tui import LctApp, bench_row, card_summary, profile, video_command
+from llamacpp_tuner.tui import (
+    LctApp,
+    bench_row,
+    card_summary,
+    pool_view,
+    profile,
+    video_command,
+)
 
 FAKE_SERVER = """
 import time
@@ -528,6 +536,18 @@ def test_live_page_shows_a_strata_servers_slots_and_kept_chats(
             assert "lost" in pool and "1 chats read again in full" in pool
 
     asyncio.run(run())
+
+
+def test_the_context_panel_names_a_chat_on_the_solo_path():
+    live = Live()
+    live.pools["qwen4"] = Pool(
+        context=262144, sessions=[("solo", "generating", 196794)]
+    )
+    console = Console(width=120, record=True, file=io.StringIO())
+    console.print(pool_view(live))
+    shown = console.export_text()
+
+    assert "solo writing" in shown and "197k of 262k tok" in shown
 
 
 def test_stack_members_are_nested_once_and_start_alone(monkeypatch, workspace):

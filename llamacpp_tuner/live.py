@@ -72,11 +72,12 @@ class Request:
 
 @dataclass
 class Pool:
-    """A Strata server's context: the chats in its slots, and the chats it keeps for
-    their next turn, in RAM and then on the SSD. Sizes in MiB."""
+    """A Strata server's context: the chats in its sessions (the solo path and the slots),
+    and the chats it keeps for their next turn, in RAM and then on the SSD. Sizes in MiB."""
 
-    context: int = 0  # the most tokens a slot holds
-    slots: list[tuple[str, int]] = field(default_factory=list)  # state, tokens
+    context: int = 0  # the most tokens a session holds
+    # (name, state, tokens): the solo path while it runs, then each slot
+    sessions: list[tuple[str, str, int]] = field(default_factory=list)
     ram: int = 0
     ram_cap: int = 0
     ram_chats: int = 0
@@ -86,17 +87,29 @@ class Pool:
     lost: int = 0  # kept chats dropped: each is read again in full
 
     def status(self, metrics: dict) -> None:
-        """Take the slots and the RAM tier from the server's /metrics."""
+        """Take the sessions and the RAM tier from the server's /metrics."""
+        live = metrics.get("live", {})
+        slots = live.get("slots", [])
         cache = metrics.get("conversation_cache", {})
         self.context = metrics.get("engine", {}).get("context") or 0
-        self.slots = [
+        self.sessions = [
             (
+                f"slot {index}",
                 slot.get("state", ""),
                 slot.get("held_tokens")
                 or (slot.get("prompt_tokens") or 0) + (slot.get("generated") or 0),
             )
-            for slot in metrics.get("live", {}).get("slots", [])
+            for index, slot in enumerate(slots)
         ]
+        # A request alone runs on the solo path, a session of its own beside the slots.
+        # /metrics shows it only at the top of "live", and only while it runs.
+        if (
+            live.get("prompt_tokens")
+            and not (live.get("waiting") or live.get("admitting"))
+            and all(slot.get("state") == "idle" for slot in slots)
+        ):
+            solo = live["prompt_tokens"] + (live.get("generated") or 0)
+            self.sessions.insert(0, ("solo", live.get("state", ""), solo))
         self.ram = (cache.get("bytes") or 0) >> 20
         self.ram_cap = cache.get("budget_mib") or 0
         self.ram_chats = cache.get("parked") or 0

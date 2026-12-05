@@ -752,11 +752,11 @@ class Bar:
         yield bar
 
 
-SLOT_STATES = {"decoding": "writing"}  # Strata's slot states in the lanes' words
+SESSION_STATES = {"decoding": "writing", "generating": "writing"}  # in the lanes' words
 
 
 def pool_view(live: Live) -> RenderableType:
-    """Each Strata server's context: its slots, then the chats it keeps in RAM and on the SSD."""
+    """Each Strata server's context: its sessions, then the chats it keeps in RAM and on the SSD."""
     if not live.pools:
         return Text("A Strata server shows its slots and kept chats here.", style=MUTED)
     table = Table.grid(padding=(0, 2), expand=True)
@@ -767,11 +767,11 @@ def pool_view(live: Live) -> RenderableType:
     for name, pool in live.pools.items():
         rows = [
             (
-                f"slot {index} {SLOT_STATES.get(state, state)}",
+                f"{session} {SESSION_STATES.get(state, state)}",
                 used / pool.context if pool.context else 0.0,
                 f"{compact(used)} of {compact(pool.context)} tok",
             )
-            for index, (state, used) in enumerate(pool.slots)
+            for session, state, used in pool.sessions
         ]
         kept = [("in RAM", pool.ram, pool.ram_cap, pool.ram_chats)]
         kept += (

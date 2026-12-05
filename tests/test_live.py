@@ -218,8 +218,37 @@ def test_strata_pool_takes_slots_and_ram_from_metrics():
     pool.status(STRATA_METRICS)
 
     assert pool.context == 262144
-    assert pool.slots == [("decoding", 102000), ("idle", 98422)]
+    assert pool.sessions == [("slot 0", "decoding", 102000), ("slot 1", "idle", 98422)]
     assert (pool.ram, pool.ram_cap, pool.ram_chats) == (13721, 16384, 3)
+
+
+def test_strata_pool_shows_a_request_alone_on_the_solo_path():
+    live = {
+        "state": "generating",
+        "prompt_tokens": 195987,
+        "generated": 807,
+        "running": 1,
+        "outside_slots": 1,
+        "waiting": 0,
+        "admitting": 0,
+        "slots": [
+            {"slot": 0, "state": "idle", "held_tokens": 97003},
+            {"slot": 1, "state": "idle", "held_tokens": 200840},
+        ],
+    }
+    pool = Pool()
+    pool.status({**STRATA_METRICS, "live": live})
+
+    assert pool.sessions == [
+        ("solo", "generating", 196794),
+        ("slot 0", "idle", 97003),
+        ("slot 1", "idle", 200840),
+    ]
+
+    # The top of "live" may then describe a request waiting for a slot instead.
+    pool.status({**STRATA_METRICS, "live": {**live, "waiting": 1}})
+
+    assert [name for name, _, _ in pool.sessions] == ["slot 0", "slot 1"]
 
 
 def test_strata_pool_follows_the_ssd_tier_and_counts_lost_chats_per_run():
