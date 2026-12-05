@@ -28,7 +28,7 @@
     "--kv-resident",
     "20480",
     "--conversation-cache-mib",
-    "16384",
+    "8192",
     "--conversation-spill-dir",
     "${STRATA_DATA}/conversation-spill",
     "--spec",
