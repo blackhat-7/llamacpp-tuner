@@ -57,7 +57,9 @@ lossless. Adopted: 4 and 0.5, also Strata's own default.
 | 5 | 0.5 | 138-141 | 98-103 | 0.64-0.69 |
 
 Slots: `--batch N --batch-mtp` (each slot drafts too). Each slot takes 0.84 GiB of VRAM from the expert cache and 5 GiB
-of pinned RAM at 256K. Four slots, the user's choice for 3-4 agents, cost two users ~5-15% against two slots.
+of pinned RAM at 256K. Four slots, the user's choice for 3-4 agents, cost two users ~5-15% against two slots. Since 12-05 evening the
+server runs two: four pinned 20 GiB, and with 6 chats in use too little RAM was left for saved chats, so dropped chats
+were read again (~2 min per 100K).
 
 | Slots | Expert cache | 1 user code / prose | 2 users, each | 4 users, each |
 |---|---|---|---|---|

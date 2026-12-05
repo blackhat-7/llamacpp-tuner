@@ -246,3 +246,7 @@ Greedy replay: the top token differs at 9 of 201 positions (helper on vs psum), 
 ## 2026-12-05: `qwen4` keeps 4 slots: 2 slots, a longer draft and no packed Q8 copy were no faster
 `--batch 2` gave the expert cache 820 more XTX slots (6,130), but server prose and code ran at the same ms a round (11.4 / 12.2); the 4070's share fell only 29% -> 27%. The 4070's per-layer handoff (~63 µs, mostly fixed cost) is the limit, not VRAM.
 Also flat in replayed prose: `--spec 5/6`, `--spec-min-p 0.3`, `STRATA_Q8_PACKED=0` with its 1,275 MiB given to the cache.
+
+## 2026-12-05: `qwen4` runs 2 slots, a 16 GiB saved-chat cache and the cache's SSD tier
+Each slot pins 5 GiB of RAM for a 256K chat at start. On 4 slots with 6 chats in use (an agent + 3 subagents, another agent, side calls), RAM ran out: 23 saved chats were dropped and read again (~2 min per 100K), as the engine's start warning said ("only 3 slots would keep 8 GiB free").
+2 slots free 10 GiB for `--conversation-cache-mib 16384` (~600K tokens); `--conversation-spill-dir` turns on the SSD tier (upstream's default, off here because the pack is not under `<data>/packs`): chats RAM cannot hold go to disk, not away. Same tokens; one user runs as fast (entry above). The user's call; supersedes "keeps 4 slots".
