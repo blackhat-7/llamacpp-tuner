@@ -2,7 +2,7 @@
 
 Handoff note. Rewritten at the end of every session, never appended to. Cap 40 lines. Next task: `PLAN.md`. Rules: `AGENTS.md`.
 
-**Last session:** 2026-12-05 night (**Qwen4 launch path, lossless**, `docs/qwen4-research.md` "Speed round 3": patches 0004-0009 + `kmirror`/`selfacq`: server code 215-226, prose 142-145 t/s, vs 139-170 / 107-110; the user's goal is prose above 150, `PLAN.md`). Before: 2026-12-05 (v0.2.26, lean drafter files, the 4070 as expert helper; Forseti board for Qwen4; `lct up` starts each server in its own systemd scope). Before: 2026-12-04 (**Qwen4-35B-A3B** first profiles; Forseti interview bare 74 = Opus, with tools 71 = Flash).
+**Last session:** 2026-12-05 night (**Qwen4 launch path, lossless**, `docs/qwen4-research.md` "Speed round 3": patches 0004-0009 + `kmirror`/`selfacq`: server code 215-226, prose 142-145 t/s, vs 139-170 / 107-110; the user's goal is prose above 150, `PLAN.md`; 2 slots, longer drafts and no packed Q8 copy measured no faster: the 4070's per-layer handoff is the limit). Before: 2026-12-05 (v0.2.26, lean drafter files, the 4070 as expert helper; Forseti board for Qwen4; `lct up` starts each server in its own systemd scope). Before: 2026-12-04 (**Qwen4-35B-A3B** first profiles; Forseti interview bare 74 = Opus, with tools 71 = Flash).
 
 ## State
 

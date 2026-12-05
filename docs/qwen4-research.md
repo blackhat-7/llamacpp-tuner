@@ -197,11 +197,16 @@ moves the draft queue if they share a pipe (moved in 3 of 6 starts; 6 of 6 then 
 experts 2.6, drafting 1.05, the rest ~0.9. The server adds ~0.6 ms a round, partly because its prose sends ~30% of
 routed experts to the 4070 (24% in generate mode).
 
-**The biggest lever left is VRAM.** The 4 slots (`--batch 4`) take 3.35 GiB of the XTX: ~1,400 expert slots. In
-generate mode with that room (6,899 slots) prose reaches 164.7 t/s. Fewer slots is the user's call.
+**VRAM is not the lever.** `--batch 2` gives the XTX 820 more expert slots (6,130), yet server prose and code run at
+the same 11.4 / 12.2 ms a round: the 4070's share falls only from 29% to 27%. Dropping the packed Q8 decode copy
+(`STRATA_Q8_PACKED=0`, 518 more slots) is a wash too: the cache gains what the unpacked kernels lose. The 4070's
+handoff costs ~63 µs a layer, and only ~22 µs of it is reading expert weights; the rest is launches, PCIe round
+trips and the host thread between the two cards. Cutting that (the XTX driving the 4070 directly, one fused 4070
+kernel) is the next big step, est. +5-10%.
 
 **Rejected:** `STRATA_NV_EARLY` (generate +1%, server edits -16%); two-queue "lanes" (small kernels gain 2-3 µs,
-big ones run 15-25% slower on half the GPU: ~0); pinning the server to the P-cores (no gain; generate mode +3%).
+big ones run 15-25% slower on half the GPU: ~0); pinning the server to the P-cores (no gain; generate mode +3%);
+longer drafts (`--spec 5/6`, `--spec-min-p 0.3`: +9% tokens a round, but the 4070's work grows more: 158-159 vs 162).
 
 ## Answer quality: Forseti's judgment interview
 

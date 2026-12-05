@@ -242,3 +242,7 @@ All window-hash exact. Server prose 118 -> 122 for device hits; the merges ~+1-3
 ## 2026-12-05: The 4070 helper reads its input in one pass, uses its own expert layout and returns one sum a token
 Patch 0007: one-pass input copy and `STRATA_NV_EXP_MODE=8 STRATA_NV_EXP_GU_SMALL=3` (bitwise equal): exact, -0.35 ms a round. `STRATA_NV_PSUM=1` with patch 0008 (the router publishes the weights the sum needs): only the summation order changes, so it falls under the rounding rule.
 Greedy replay: the top token differs at 9 of 201 positions (helper on vs psum), 14 for helper vs CPU. -0.2 ms a round.
+
+## 2026-12-05: `qwen4` keeps 4 slots: 2 slots, a longer draft and no packed Q8 copy were no faster
+`--batch 2` gave the expert cache 820 more XTX slots (6,130), but server prose and code ran at the same ms a round (11.4 / 12.2); the 4070's share fell only 29% -> 27%. The 4070's per-layer handoff (~63 µs, mostly fixed cost) is the limit, not VRAM.
+Also flat in replayed prose: `--spec 5/6`, `--spec-min-p 0.3`, `STRATA_Q8_PACKED=0` with its 1,275 MiB given to the cache.
