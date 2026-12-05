@@ -1,0 +1,173 @@
+From 43b8ad15330c38f128cfbf3e7152087878e8285c Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 10:54:27 +0530
+Subject: [PATCH 6/9] rdna_gr: fused GR down/up (STRATA_GR_FUSED=1)
+
+Exact (window hashes equal); +0.75% generate prose.
+---
+ engine/src/kernels/cuda/rdna_gr.cu | 78 +++++++++++++++++++++++++++---
+ 1 file changed, 70 insertions(+), 8 deletions(-)
+
+diff --git a/engine/src/kernels/cuda/rdna_gr.cu b/engine/src/kernels/cuda/rdna_gr.cu
+index 059bba0..2449f70 100644
+--- a/engine/src/kernels/cuda/rdna_gr.cu
++++ b/engine/src/kernels/cuda/rdna_gr.cu
+@@ -16,6 +16,8 @@
+ #include <cuda_runtime.h>
+ #include <cstdio>
+ #include <cstdlib>
++#include <mutex>
++#include <vector>
+ 
+ namespace strata::kernels {
+ 
+@@ -51,7 +53,8 @@ static_assert(LR % (2 * WV) == 0, "the a8 inject row is rg = LR / (RW * WV)");
+ static_assert(N % UC == 0, "up covers N in UC columns");
+ static_assert(8 * UC <= TH, "T * UC lanes fit a block, the threads read one token each up to 8");
+ 
+-unsigned* g_gr_bar[64] = {};
++unsigned* g_gr_bar[64] = {};   // kGrBarSlots barrier slots of 16 words each, one per stream (gr_bar_for)
++constexpr int kGrBarSlots = 64;
+ int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
+ int g_gr_off[64] = {};        // set by the verifier's check (fused_gr_check): the read disagreed, the default one runs
+ 
+@@ -131,11 +134,11 @@ __device__ __forceinline__ float dot8q(const uint2 w, float d, const float4 x0,
+ }
+ 
+ template <int T, int RW>
+-__global__ void __launch_bounds__(TH) rdna_gr_down(RdnaGr m) {
++__device__ __forceinline__ void down_bf16_body(const RdnaGr& m, const int rg, const int slice) {
+     __shared__ __align__(16) float xs[T][H];
+     __shared__ float sq[WV][T];
+     const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
+-    const int rg = blockIdx.x, slice = blockIdx.y, c = slice >> 1, h = slice & 1;
++    const int c = slice >> 1, h = slice & 1;
+     uint4 wv4[RW][HQ];
+     bool act[RW];
+ #pragma unroll
+@@ -219,6 +222,11 @@ __global__ void __launch_bounds__(TH) rdna_gr_down(RdnaGr m) {
+     }
+ }
+ 
++template <int T, int RW>
++__global__ void __launch_bounds__(TH) rdna_gr_down(RdnaGr m) {
++    down_bf16_body<T, RW>(m, blockIdx.x, blockIdx.y);
++}
++
+ template <int T>
+ __device__ __forceinline__ void inject_slice(const RdnaGr& m, int slice) {
+     const int t = threadIdx.x, lane = t & 31, wv = t >> 5, c = slice >> 1, h = slice & 1, e0 = c * N + h * H;
+@@ -384,8 +392,9 @@ __device__ __forceinline__ void q8_tail(const RdnaGr& m, int d0) {
+     if (lane == 0) y->ds = q8_1_ds(d, sum);
+ }
+ 
++// wpre: the BF16 weights, already loaded by the caller (rdna_gr_fused_bf16); nullptr loads them here
+ template <int T, bool Q8 = false, bool A8 = false>
+-__device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
++__device__ __forceinline__ void up_body(const RdnaGr& m, const int bx, const uint4* wpre = nullptr) {
+     __shared__ __align__(16) uint32_t loq[A8 ? T : 1][LR / 4];
+     __shared__ float lod[A8 ? T : 1][LR / 32];
+     __shared__ __align__(16) float lo[T][LR];
+@@ -406,6 +415,9 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
+             w8[u] = ntload2(w2 + q + 4 * u);
+             d8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)];
+         }
++    } else if (wpre != nullptr) {
++#pragma unroll
++        for (int u = 0; u < LU; ++u) w[u] = wpre[u];
+     } else {
+         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+ #pragma unroll
+@@ -526,6 +538,26 @@ __global__ void __launch_bounds__(TH) rdna_gr_fused(RdnaGr m) {
+     if (b < UB) up_body<T, true, true>(m, b);
+ }
+ 
++// STRATA_GR_FUSED=1 on BF16 weights: the down and up reads in one launch, joined by a grid barrier.  Each block first
++// issues its up weights, which stream in while its down half runs: both halves' 8 MB arrive in one burst instead of
++// two launches that each ramp up and drain.  Every value is computed as in rdna_gr_down + rdna_gr_up.
++template <int T>
++__global__ void __launch_bounds__(TH) rdna_gr_fused_bf16(RdnaGr m) {
++    constexpr int NBX = (PR + 2 * WV - 1) / (2 * WV);
++    const uint64_t t0 = (uint64_t) wall_clock64();
++    const int b = (int) blockIdx.x;
++    uint4 wu[LU];
++    if (b < UB) {
++        const int t = threadIdx.x, rr = t >> 2, q = t & 3, c = rr / UC, i = c * N + b * UC + (rr - c * UC);
++        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
++#pragma unroll
++        for (int u = 0; u < LU; ++u) wu[u] = ntload(w4 + q + 4 * u);
++    }
++    down_bf16_body<T, 2>(m, b % NBX, b / NBX);
++    if (!grid_barrier_bounded(m.bar, gridDim.x, t0)) return;
++    if (b < UB) up_body<T>(m, b, wu);
++}
++
+ // The fused read is asked for with STRATA_GR_FUSED=1 only (any other value, 0 included, leaves it off and allocates nothing).
+ bool gr_fused_requested() {
+     static const bool req = [] {
+@@ -564,11 +596,41 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
+         rdna_gr_up<T, true, true><<<UB, TH, 0, st>>>(m);
+         return;
+     }
+-    rdna_gr_down<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
++    constexpr int NBX = (PR + 2 * WV - 1) / (2 * WV);
++    if (gr_fused_requested() && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
++        static int can16[64][kFusedGrMaxT + 1] = {};   // 0 unknown, 1 no, 2 yes: every block co-resident
++        int& can = can16[dev][T];
++        if (can == 0) {
++            int cus = 0, per = 0;
++            cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
++            (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, rdna_gr_fused_bf16<T>, TH, 0);
++            can = compute_safe_persistent_grid(cus, per > 0 ? per : 1, NBX * 2 * HC, false).can_fuse_fixed ? 2 : 1;
++        }
++        if (can == 2) {
++            rdna_gr_fused_bf16<T><<<NBX * 2 * HC, TH, 0, st>>>(m);
++            return;
++        }
++    }
++    rdna_gr_down<T, 2><<<dim3(NBX, 2 * HC), TH, 0, st>>>(m);
+     if (sb) gpu_stamp(sb, si + 1, st);
+     rdna_gr_up<T><<<UB, TH, 0, st>>>(m);
+ }
+ 
++// A stream's own barrier slot for the fused reads: the MTP draft reads on its own queue, and two reads sharing a
++// slot at once would corrupt each other's barrier.  A graph keeps the slot of the stream it was captured on.
++unsigned* gr_bar_for(int dev, cudaStream_t st) {
++    static std::mutex mu;
++    static std::vector<cudaStream_t> owners[64];
++    if (g_gr_bar[dev] == nullptr) return nullptr;
++    std::lock_guard<std::mutex> lock(mu);
++    std::vector<cudaStream_t>& o = owners[dev];
++    for (size_t i = 0; i < o.size(); ++i)
++        if (o[i] == st) return g_gr_bar[dev] + 16 * i;
++    if ((int) o.size() >= kGrBarSlots) return nullptr;   // the two-launch read
++    o.push_back(st);
++    return g_gr_bar[dev] + 16 * (o.size() - 1);
++}
++
+ }  // namespace
+ 
+ bool rdna_gr_enabled() {
+@@ -598,8 +660,8 @@ void rdna_gr_init() {
+     int dev = 0;
+     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_gr_bar[dev] != nullptr) return;
+     unsigned* bar = nullptr;
+-    if (cudaMalloc((void**) &bar, 64) == cudaSuccess) {
+-        if (cudaMemset(bar, 0, 64) == cudaSuccess) g_gr_bar[dev] = bar;
++    if (cudaMalloc((void**) &bar, kGrBarSlots * 64) == cudaSuccess) {
++        if (cudaMemset(bar, 0, kGrBarSlots * 64) == cudaSuccess) g_gr_bar[dev] = bar;
+         else cudaFree(bar);
+     }
+ }
+@@ -619,7 +681,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
+     if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+         // #6730 / #6760: the barrier word is made by rdna_gr_init() before any graph capture; a cudaMalloc here (the first call
+         // is the verifier's capture of its 1-token window) invalidated the capture and the engine exited. No word: the two-kernel read runs.
+-        m.bar = g_gr_bar[dev];
++        m.bar = gr_bar_for(dev, (cudaStream_t) stream);
+     }
+     cudaStream_t st = (cudaStream_t) stream;
+     switch (n_tok) {
+-- 
+2.56.0
+

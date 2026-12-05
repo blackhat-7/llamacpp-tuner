@@ -66,6 +66,9 @@
     "STRATA_PF_GEMM": "0",
     "STRATA_HC_Q8": "0",
     "STRATA_NV_HELPER": "${NVHELPER}",
-    "STRATA_DISJOINT_ADAPT": "1"
+    "STRATA_DISJOINT_ADAPT": "1",
+    "HSA_TOOLS_LIB": "${KMIRROR}",
+    "KMIRROR": "1",
+    "KMIRROR_NOACQ": "1"
   }
 }

@@ -1,0 +1,257 @@
+From e692f43856506de27687e57837c5ad32bbeb442f Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 10:54:27 +0530
+Subject: [PATCH 9/9] mtp: keep the draft queue off the verifier's
+ command-processor pipe
+
+Two HSA queues on one pipe that both run chains of small kernels slow each other several-fold (7900 XTX:
+3.5 -> 23 us an empty kernel). The pipe follows queue creation order, so the draft queue (STRATA_MTP_OWNQ)
+met the verifier's in about 1 start in 3: the MTP round graph took 1.18 instead of 0.61 ms. After both
+exist, place_beside() probes the pair and moves the draft queue if needed (3 of 6 starts moved, 6 of 6
+normal). The --batch-mtp slot drafters keep shared queues: four idle queues of their own pushed the
+server to 9 queues.
+---
+ engine/cmake/strata_gpu_engine.cmake     |  2 +-
+ engine/include/strata/core/mtp.hpp       |  4 ++
+ engine/include/strata/core/own_queue.hpp | 21 ++++++
+ engine/src/core/mtp.cpp                  | 35 +++++++---
+ engine/src/core/own_queue.cu             | 82 ++++++++++++++++++++++++
+ engine/src/program/generate.cpp          |  2 +
+ 6 files changed, 136 insertions(+), 10 deletions(-)
+ create mode 100644 engine/include/strata/core/own_queue.hpp
+ create mode 100644 engine/src/core/own_queue.cu
+
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index 14a650c..b3a74ba 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -324,7 +324,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+   # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
+   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
+   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
+-    src/core/remote_expert_opt.cu
++    src/core/remote_expert_opt.cu src/core/own_queue.cu
+     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
+     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
+     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
+diff --git a/engine/include/strata/core/mtp.hpp b/engine/include/strata/core/mtp.hpp
+index 0a6b0aa..25aa461 100644
+--- a/engine/include/strata/core/mtp.hpp
++++ b/engine/include/strata/core/mtp.hpp
+@@ -133,6 +133,9 @@ public:
+     /// a free waits for the device, whose windows wait for the main thread's doorbell service (#31).
+     bool reserve_prefill(int64_t n, std::string& err);
+     cudaStream_t stream() const { return cs_; }
++    /// STRATA_MTP_OWNQ: move the draft queue off `main`'s command-processor pipe if it shares it (own_queue.hpp); once
++    /// both streams exist, before drafting
++    void place_beside(cudaStream_t main);
+ 
+     /// Successful producer result, including a generated row that failed admission.
+     /// budget is the actual producer max_steps; failure/entry resets both fields.
+@@ -366,6 +369,7 @@ private:
+     bool experts_lent_ = false;
+     // Slot drafters borrow immutable weights and head; each still owns its state and scratch.
+     bool owns_weights_ = true;
++    bool own_queue_ = false;   // cs_ is a queue of its own (STRATA_MTP_OWNQ)
+     bool owns_draft_head_ = true;
+     bool dhead_plain_ = false;               ///< the subset is the main head's rows as gathered (no Q4_0 copy, no repack)
+     void* state_arena_ = nullptr;
+diff --git a/engine/include/strata/core/own_queue.hpp b/engine/include/strata/core/own_queue.hpp
+new file mode 100644
+index 0000000..cd3380a
+--- /dev/null
++++ b/engine/include/strata/core/own_queue.hpp
+@@ -0,0 +1,21 @@
++#pragma once
++// A stream on a hardware queue of its own, kept off the command-processor pipe of the stream it runs beside.
++// HIP gives a stream with a CU mask a new HSA queue, and the scheduler (MES) puts each new queue on one of a few pipes
++// by the order queues are made.  Two queues on one pipe that both feed chains of dependent kernels slow each other
++// several-fold: 7900 XTX, empty kernels, 3.5 us each alone and 23 us each when the other queue runs its chain too.  A
++// queue made early can land on the pipe of one made later, so the draft queue met the verifier's in about 1 start in 3
++// (the MTP round graph 1.18 instead of 0.61 ms of GPU time).  mb/qprobe/pprobe.hip maps the pairs.
++
++#include <cuda_runtime.h>
++
++namespace strata::core {
++
++/// HIP only: whether `a`'s and `b`'s queues share a pipe (each runs a chain of empty kernels, alone and then both at
++/// once).  Both streams must be idle.
++bool queues_share_pipe(cudaStream_t a, cudaStream_t b);
++
++/// HIP only: a stream with every CU in its mask (so only the queue changes) whose queue shares no pipe with `beside`'s
++/// (idle; nullptr: any queue); nullptr when a few tries found none.
++cudaStream_t own_queue_stream(cudaStream_t beside);
++
++}  // namespace strata::core
+diff --git a/engine/src/core/mtp.cpp b/engine/src/core/mtp.cpp
+index 0d889cc..e7aea33 100644
+--- a/engine/src/core/mtp.cpp
++++ b/engine/src/core/mtp.cpp
+@@ -33,6 +33,7 @@
+ #include "strata/kernels/s2_expert_grouped.hpp"
+ #include "strata/kernels/sampler.hpp"
+ #include "strata/kernels/shared_expert.hpp"
++#include "strata/core/own_queue.hpp"
+ #include "strata/kernels/verify_kernels.hpp"
+ #include "strata/kernels/ngram.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+@@ -207,6 +208,26 @@ bool file_size_bytes(const std::string& path, uint64_t& out_bytes) {
+ 
+ }  // namespace
+ 
++void MtpDrafter::place_beside(cudaStream_t main) {
++#if !defined(STRATA_USE_HIP)
++    (void) main;
++#else
++    if (!own_queue_ || main == nullptr) return;
++    const OnDevice on_device(device_);
++    cudaStreamSynchronize(cs_);
++    cudaStreamSynchronize(main);
++    if (!queues_share_pipe(cs_, main)) return;
++    cudaStream_t s = own_queue_stream(main);
++    if (s == nullptr) {
++        std::fprintf(stderr, "strata mtp: the draft queue shares the verifier's pipe and no other queue was free; it stays\n");
++        return;
++    }
++    cudaStreamDestroy(cs_);
++    cs_ = s;
++    std::fprintf(stderr, "strata mtp: the draft queue shared the verifier's pipe; it moved to another\n");
++#endif
++}
++
+ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
+     if (rt_dir.empty()) return base_mib;
+     uint64_t exp_bytes = 0;
+@@ -645,16 +666,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
+         // STRATA_MTP_OWNQ=1 (without the priority): a stream with a CU mask always gets a hardware queue of its own, so
+         // the draft never shares one with the commit graph. The priority stream above starts in a slow mode in about
+         // 1 of 3 runs (draft 1.85 instead of 1.18 ms a round); this mask covers every CU, so only the queue changes.
++        // place_beside() then keeps it off the verifier's pipe.  The --batch-mtp slot drafters keep the shared queues:
++        // they draft one at a time, and four more queues of their own crowd the pipes the scheduler has.
+         static const bool own_q = [] { const char* v = std::getenv("STRATA_MTP_OWNQ"); return v != nullptr && std::atoi(v) != 0; }();
+-        if (!prio && own_q) {
+-            cudaDeviceProp prop{};
+-            if (cudaGetDeviceProperties(&prop, prio_dev) == cudaSuccess) {
+-                const int n = prop.multiProcessorCount;
+-                std::vector<uint32_t> mask((size_t) (n + 31) / 32, 0u);
+-                for (int cu = 0; cu < n; ++cu) mask[(size_t) cu / 32] |= 1u << (cu % 32);
+-                prio = hipExtStreamCreateWithCUMask(&cs_, (uint32_t) mask.size(), mask.data()) == hipSuccess;
+-            }
+-            (void) cudaGetLastError();
++        if (!prio && own_q && shared == nullptr) {
++            cs_ = own_queue_stream(nullptr);
++            prio = own_queue_ = cs_ != nullptr;
+         }
+     }
+ #endif
+diff --git a/engine/src/core/own_queue.cu b/engine/src/core/own_queue.cu
+new file mode 100644
+index 0000000..ad5f5d2
+--- /dev/null
++++ b/engine/src/core/own_queue.cu
+@@ -0,0 +1,82 @@
++// src/core/own_queue.cu - a draft queue off the verifier's command-processor pipe (own_queue.hpp).
++#include "strata/core/own_queue.hpp"
++
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++
++namespace strata::core {
++
++#if defined(STRATA_USE_HIP)
++namespace {
++
++__global__ void oq_gate(volatile int* go, unsigned long long* t) {
++    while (*go == 0) {}
++    t[0] = wall_clock64();
++}
++__global__ void oq_tick(unsigned long long* t) { t[1] = wall_clock64(); }
++
++}  // namespace
++
++bool queues_share_pipe(cudaStream_t a, cudaStream_t b) {
++    constexpr int kChain = 32;
++    int* go = nullptr;
++    unsigned long long* t = nullptr;
++    if (cudaHostAlloc(&go, 64, cudaHostAllocMapped) != cudaSuccess ||
++        cudaHostAlloc(&t, 64, cudaHostAllocMapped) != cudaSuccess) {
++        if (go) cudaFreeHost(go);
++        (void) cudaGetLastError();
++        return false;
++    }
++    int* d_go = nullptr;
++    unsigned long long* d_t = nullptr;
++    (void) cudaHostGetDevicePointer((void**) &d_go, go, 0);
++    (void) cudaHostGetDevicePointer((void**) &d_t, t, 0);
++    // ticks per kernel of a's chain, alone or while b runs one too; both chains start together behind a host flag
++    auto chain = [&](bool both) {
++        __atomic_store_n(go, 0, __ATOMIC_RELEASE);
++        oq_gate<<<1, 1, 0, a>>>(d_go, d_t);
++        for (int k = 0; k < kChain; ++k) oq_tick<<<1, 1, 0, a>>>(d_t);
++        if (both) {
++            oq_gate<<<1, 1, 0, b>>>(d_go, d_t + 2);
++            for (int k = 0; k < kChain; ++k) oq_tick<<<1, 1, 0, b>>>(d_t + 2);
++        }
++        __atomic_store_n(go, 1, __ATOMIC_RELEASE);
++        cudaStreamSynchronize(a);
++        if (both) cudaStreamSynchronize(b);
++        return (double) (__atomic_load_n(&t[1], __ATOMIC_ACQUIRE) - __atomic_load_n(&t[0], __ATOMIC_ACQUIRE)) / kChain;
++    };
++    chain(true);   // warm both queues
++    const double alone = std::min(chain(false), chain(false));
++    const double beside = std::min(chain(true), chain(true));
++    cudaFreeHost(go);
++    cudaFreeHost(t);
++    (void) cudaGetLastError();
++    return beside > 2.0 * alone;   // a shared pipe: ~6.5x; separate pipes: ~1.0x
++}
++
++cudaStream_t own_queue_stream(cudaStream_t beside) {
++    int dev = 0;
++    cudaDeviceProp p{};
++    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return nullptr;
++    }
++    std::vector<uint32_t> mask((size_t) (p.multiProcessorCount + 31) / 32, 0u);
++    for (int cu = 0; cu < p.multiProcessorCount; ++cu) mask[(size_t) cu / 32] |= 1u << (cu % 32);
++    // a rejected queue stays until the end: given back, its slot would be handed out again
++    std::vector<cudaStream_t> rejected;
++    cudaStream_t found = nullptr;
++    for (int i = 0; i < 4 && found == nullptr; ++i) {
++        hipStream_t s = nullptr;
++        if (hipExtStreamCreateWithCUMask(&s, (uint32_t) mask.size(), mask.data()) != hipSuccess) break;
++        if (beside == nullptr || !queues_share_pipe(s, beside)) found = s;
++        else rejected.push_back(s);
++    }
++    for (cudaStream_t s : rejected) cudaStreamDestroy(s);
++    (void) cudaGetLastError();
++    return found;
++}
++#endif
++
++}  // namespace strata::core
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 518a3d2..8861acf 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -13984,6 +13984,7 @@ int main(int argc, char** argv) {
+             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+             return 1;
+         }
++        if (use_mtp) mtp.place_beside(ver.stream());
+         if (nv_psum) remote_experts[0].set_psum(ver.h_x(), ver.h_w());
+         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
+         if (peer.valid()) {
+@@ -25262,6 +25263,7 @@ int main(int argc, char** argv) {
+             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+             return 1;
+         }
++        if (use_mtp) mtp.place_beside(ver.stream());
+ #if defined(STRATA_HAVE_DFLASH2)
+         if (use_df2 && !ver.tapping()) {
+             std::fprintf(stderr, "strata generate: --draft dflash2: the verifier keeps no taps here; the MTP drafts instead\n");
+-- 
+2.56.0
+

@@ -8,7 +8,7 @@ each); recall = three deploy keys hidden in a code dump. Strata swings ~5-10% be
 ## Answer
 
 - **`qwen4`** (stack `local-qwen4`): Strata v0.2.26 with our patches, the XTX plus the 4070 as expert helper, 4
-  slots of 262,144 tokens, images on the CPU. One user (12-05): code 139-170, prose 107-110 t/s. On 12-04's engine
+  slots of 262,144 tokens, images on the CPU. One user (12-05 night): code 215-226, prose 142-145 t/s. On 12-04's engine
   (PR #7774, XTX alone): two users at once 80-85 / 60-63 each, three 58-63 / 48-53, four 44-53 / 38-46; 100K and
   200K prompts read at 1,570-1,870 t/s, recall 3/3, code 127 t/s at 100K (with 2 slots); while one chat reads 100K
   tokens, three others still write at 35-40 t/s each; ~10 GiB of RAM stays free.
@@ -163,6 +163,45 @@ the CPU to the XTX does (GPU vs CPU math). The prose flip at token 6 is a near t
 19.3). About 5 ms of it is the launch cost of ~1,000 small kernels; ~2 ms is waiting on the 4070's handoffs. Prose
 at 130 t/s needs ~15% less a step at the same acceptance: kernel fusion (days of work, maybe +5-10%) or a 4-bit
 model (lossy). The ~200 t/s posts all use 4-bit or FP8 weights (Radiance's IQR-V4: KL 0.040 vs ~0.003 for Q6_K).
+
+## Speed round 3 (2026-12-05 night): the launch path, all lossless
+
+Goal (the user's): server prose above 150 t/s, no lossy settings. Reached 142-146 (`experiments/qwen4/speed.py`:
+code 215-226, prose 142-145; before: 139-170 / 107-110). Patches 0004-0009, `qwen4/kmirror.cpp` and
+`qwen4/selfacq.cpp` (`engines/strata/README.md`, "Qwen4"). Every step but `STRATA_NV_PSUM` leaves the window
+hashes bitwise equal; psum changes only the summation order.
+
+| Replayed prose (generate mode, 4-slot cache sizes) | t/s |
+|---|---|
+| live engine before (`3ab8db26dd8f`) | 117-118 |
+| + cache hits in the device graph, upstream's launch merges | 129 |
+| + kernel arguments in VRAM (`kmirror`) | 134 |
+| + no command-processor cache flush per kernel (`selfacq` + `KMIRROR_NOACQ=1`) | 147-148 |
+| + fewer launches in a layer's expert half; the 4070: one-pass input, its own expert layout, one sum a token | 151-155 |
+| + the draft queue never on the verifier's pipe, pinned to the P-cores | 158-161 |
+
+**Why launches cost so much here.** A verify window runs ~1,100 small kernels. Without large BAR, HIP leaves
+kernel arguments in host RAM, so each kernel's first loads cross PCIe; and the command processor flushes the
+caches before every kernel (+0.65 µs each). Raw HSA timings (`tmp/scratch/qwen4-deep/mb/aql`): 4.04 µs a kernel
+before, 2.08 after both fixes. That floor is the command processor's own packet work: no barrier bit (2.43 µs) and
+a narrower release scope (same) do not help. Only fewer packets (fused kernels) or two hardware queues on
+different pipes can cut it further.
+
+**The slow starts.** In ~1 start of 3 the MTP draft graph took 1.18 ms instead of 0.61 (-5%). The GPU's
+scheduler puts hardware queues on 4 command-processor pipes by creation order (1st..8th: A B C A D B C A). Two
+queues on one pipe that both feed kernel chains run each kernel at 23 µs instead of 3.5
+(`tmp/scratch/qwen4-deep/mb/qprobe/pprobe.hip`). Patch 0009 times the draft and main queues together at start and
+moves the draft queue if they share a pipe (moved in 3 of 6 starts; 6 of 6 then ran at full speed).
+
+**Where a prose round goes now** (generate, 10.8 ms, 1.75 tokens): the XTX's window 6.3 ms, waiting on the 4070's
+experts 2.6, drafting 1.05, the rest ~0.9. The server adds ~0.6 ms a round, partly because its prose sends ~30% of
+routed experts to the 4070 (24% in generate mode).
+
+**The biggest lever left is VRAM.** The 4 slots (`--batch 4`) take 3.35 GiB of the XTX: ~1,400 expert slots. In
+generate mode with that room (6,899 slots) prose reaches 164.7 t/s. Fewer slots is the user's call.
+
+**Rejected:** `STRATA_NV_EARLY` (generate +1%, server edits -16%); two-queue "lanes" (small kernels gain 2-3 µs,
+big ones run 15-25% slower on half the GPU: ~0); pinning the server to the P-cores (no gain; generate mode +3%).
 
 ## Answer quality: Forseti's judgment interview
 

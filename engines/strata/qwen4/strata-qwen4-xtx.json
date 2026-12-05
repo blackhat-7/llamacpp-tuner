@@ -66,6 +66,9 @@
   "env": {
     "STRATA_PF_GEMM": "0",
     "STRATA_BATCH_DECODE_SHARE": "1.0",
-    "STRATA_HC_Q8": "0"
+    "STRATA_HC_Q8": "0",
+    "HSA_TOOLS_LIB": "${KMIRROR}",
+    "KMIRROR": "1",
+    "KMIRROR_NOACQ": "1"
   }
 }

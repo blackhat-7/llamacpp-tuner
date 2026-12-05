@@ -37,7 +37,9 @@
     "${STRATA_SRC}/terminal/data/draft_vocab_en.bin",
     "--batch",
     "4",
-    "--batch-mtp"
+    "--batch-mtp",
+    "--pcie-frac",
+    "0"
   ],
   "cwd": "${STRATA_SRC}/terminal",
   "tokenizer": "${STRATA_DATA}/qwen4/pack-q6kxl/tokenizer",
@@ -70,6 +72,23 @@
     "STRATA_BATCH_DECODE_SHARE": "1.0",
     "STRATA_HC_Q8": "0",
     "STRATA_NV_HELPER": "${NVHELPER}",
-    "STRATA_DISJOINT_ADAPT": "1"
+    "STRATA_DISJOINT_ADAPT": "1",
+    "STRATA_VERIFY_DEVICE_HITS": "1",
+    "STRATA_DEVHITS_HELPER": "1",
+    "STRATA_MTP_HIP_PRIO": "0",
+    "STRATA_MTP_OWNQ": "1",
+    "STRATA_FUSE_WAIT": "1",
+    "STRATA_FUSE_HITS": "1",
+    "STRATA_FUSE_CONVAB": "1",
+    "STRATA_ROUTE_WIN": "1",
+    "STRATA_FFN_FUSE": "3",
+    "STRATA_VERIFY_QDEDUP": "1",
+    "STRATA_GR_FUSED": "1",
+    "STRATA_NV_EXP_MODE": "8",
+    "STRATA_NV_EXP_GU_SMALL": "3",
+    "STRATA_NV_PSUM": "1",
+    "HSA_TOOLS_LIB": "${KMIRROR}",
+    "KMIRROR": "1",
+    "KMIRROR_NOACQ": "1"
   }
 }

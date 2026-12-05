@@ -2,7 +2,8 @@
 $LCT_HOME/strata/configs/.
 
 The names come from the environment (the build scripts set them): LCT_HOME, STRATA_SRC, STRATA_DATA, ENGINE, VISION,
-NVHELPER, ROCM_PATH (default /opt/rocm), ALLOWED_HOST (default localhost: an extra Host name the server answers to).
+NVHELPER, KMIRROR, ROCM_PATH (default /opt/rocm), ALLOWED_HOST (default localhost: an extra Host name the server
+answers to).
 A template needs only the names it uses. A file that exists and differs is kept unless --force. A symlink is always
 kept and never written through.
 
@@ -17,7 +18,15 @@ from pathlib import Path
 from string import Template
 
 HERE = Path(__file__).resolve().parent
-NAMES = ("LCT_HOME", "STRATA_SRC", "STRATA_DATA", "ENGINE", "VISION", "NVHELPER")
+NAMES = (
+    "LCT_HOME",
+    "STRATA_SRC",
+    "STRATA_DATA",
+    "ENGINE",
+    "VISION",
+    "NVHELPER",
+    "KMIRROR",
+)
 
 
 def fill(value: object, names: dict[str, str]) -> object:

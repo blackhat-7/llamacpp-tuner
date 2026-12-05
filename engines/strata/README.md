@@ -196,14 +196,28 @@ Profiles and vocabulary:
 - **Patch** `0003`: the RTX 4070 as expert helper, ported from v0.2.9's patches 23-33 (above). A CUDA plugin
   (`libstrata_nvhelper.so`, `STRATA_NV_HELPER`) serves `--expert-cache-device1`: ~3,920 experts (9.4 GiB) the XTX
   has no room for, which the CPU would run otherwise. Code +10%, prose +8%. Not ported: tail skip, `EXPDEC` (no
-  Q6_K kernel at Qwen4's sizes), `gu_swiglu`. `STRATA_NV_EARLY` and `STRATA_NV_PSUM` are ported but off.
+  Q6_K kernel at Qwen4's sizes), `gu_swiglu`. `STRATA_NV_EARLY` is ported but off (server edits -16%).
+- **Patches** `0004`-`0009` (2026-12-05, all exact unless noted; `DECISIONS.md` has the numbers): `0004` the drafter on
+  its own hardware queue (`STRATA_MTP_OWNQ=1`) and cache hits in the device graph for `--batch` servers with the 4070
+  (`STRATA_DEVHITS_HELPER=1`, needs `--pcie-frac 0`); `0005` fewer launches in a layer's expert half
+  (`STRATA_FFN_FUSE=3`, `STRATA_VERIFY_QDEDUP=1`); `0006` one kernel for both hyper-connection reads
+  (`STRATA_GR_FUSED=1`); `0007` the 4070 copies its input in one pass and keeps its own expert layout
+  (`STRATA_NV_EXP_MODE=8`, `STRATA_NV_EXP_GU_SMALL=3`); `0008` the router publishes the weights that
+  `STRATA_NV_PSUM=1` needs (the 4070 returns one weighted sum a token: summation order only); `0009` at start, the
+  engine moves the draft queue if it shares a command-processor pipe with the verifier's (in ~1 start of 3 it did:
+  each small kernel then took ~6x longer).
+- **Launch path** (`qwen4/kmirror.cpp`, `qwen4/selfacq.cpp`): without large BAR, HIP keeps kernel arguments in host
+  RAM. `libkmirror-qwen4-<id>.so`, loaded by ROCr as `HSA_TOOLS_LIB` (`KMIRROR=1`), copies them to VRAM once.
+  `selfacq.cpp` is an LLVM pass (`-fpass-plugin`) that starts every engine kernel with its own cache invalidation and
+  marks the module; with `KMIRROR_NOACQ=1` the hook drops the command processor's cache flush before marked kernels.
+  Together: replayed prose 129 -> 148 t/s, window hashes unchanged.
 - **Build:** the HIP engine with `-DSTRATA_GEOMETRY=q4_lite` (needs no llama.cpp), the CPU image reader
   (`terminal/tools/vision`, its own vision tower), the CUDA plugin (same geometry, `STRATA_WINDOW_MAX_T=16`,
   `STRATA_Q6K_EXPERTS=ON`; the engine refuses a plugin built for other sizes) and the `.venv` for the server in
   `terminal/`. It needs `nvcc` (`NVCC=~/cuda-13.4/opt/cuda/bin/nvcc` here) and the system `/usr/bin/g++`.
-  Outputs in `$STRATA_DATA/engines/`, named by the patched tree, so older builds stay as rollback:
-  `strata-qwen4-gfx1100-<tree>`, `strata-vision-qwen4-<tree>`, `libstrata_nvhelper-qwen4-<tree>.so` (now
-  `3ab8db26dd8f`).
+  Outputs in `$STRATA_DATA/engines/`, named by an id of the patched tree and the two hook sources, so older builds
+  stay as rollback: `strata-qwen4-gfx1100-<id>`, `strata-vision-qwen4-<id>`, `libstrata_nvhelper-qwen4-<id>.so`,
+  `libkmirror-qwen4-<id>.so` (now `12cf0c83525e`; before 2026-12-05 the id was the tree's, `3ab8db26dd8f`).
 - **Model:** `lct pull unsloth/Qwen4-35B-A3B-GGUF --file UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf`
   (Hub revision `85a51187`; it also fetches shard 2 and `mmproj-F16.gguf`). sha256: shard 1 `078773c0…`, shard 2
   `537fac73…`, projector `3805de49…` (all match the Hub's LFS oids).

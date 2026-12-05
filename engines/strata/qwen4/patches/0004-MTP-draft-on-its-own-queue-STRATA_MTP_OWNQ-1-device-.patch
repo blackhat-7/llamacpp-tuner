@@ -1,0 +1,77 @@
+From 51c8bbe9709d5fbb40b149077138aed0ee3db07a Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:04:52 +0530
+Subject: [PATCH 4/9] MTP draft on its own queue (STRATA_MTP_OWNQ=1); device
+ hits with the NVIDIA helper (STRATA_DEVHITS_HELPER=1)
+
+OWNQ: a full CU mask gives the draft stream a hardware queue of its own, without the
+priority stream's slow start. DEVHITS_HELPER: the device plans its own VRAM hits in a
+solo window while the helper's and the CPU's rows come back through the mapped rows.
+---
+ engine/src/core/mtp.cpp         | 14 ++++++++++++++
+ engine/src/program/generate.cpp | 17 +++++++++++++++--
+ 2 files changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/core/mtp.cpp b/engine/src/core/mtp.cpp
+index 24129bf..0d889cc 100644
+--- a/engine/src/core/mtp.cpp
++++ b/engine/src/core/mtp.cpp
+@@ -642,6 +642,20 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
+         if (hip_prio && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
+             prio = hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi) == hipSuccess;
+         (void) cudaGetLastError();
++        // STRATA_MTP_OWNQ=1 (without the priority): a stream with a CU mask always gets a hardware queue of its own, so
++        // the draft never shares one with the commit graph. The priority stream above starts in a slow mode in about
++        // 1 of 3 runs (draft 1.85 instead of 1.18 ms a round); this mask covers every CU, so only the queue changes.
++        static const bool own_q = [] { const char* v = std::getenv("STRATA_MTP_OWNQ"); return v != nullptr && std::atoi(v) != 0; }();
++        if (!prio && own_q) {
++            cudaDeviceProp prop{};
++            if (cudaGetDeviceProperties(&prop, prio_dev) == cudaSuccess) {
++                const int n = prop.multiProcessorCount;
++                std::vector<uint32_t> mask((size_t) (n + 31) / 32, 0u);
++                for (int cu = 0; cu < n; ++cu) mask[(size_t) cu / 32] |= 1u << (cu % 32);
++                prio = hipExtStreamCreateWithCUMask(&cs_, (uint32_t) mask.size(), mask.data()) == hipSuccess;
++            }
++            (void) cudaGetLastError();
++        }
+     }
+ #endif
+     if (!prio && cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 1d13825..518a3d2 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -15599,7 +15599,15 @@ int main(int argc, char** argv) {
+                               : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
+                               : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch"
+                               : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
+-        if (fetch_off == nullptr && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
++        // lct: helper GPUs and --batch only stop the pool's fetches; with no PCIe share the device can still plan its own
++        // VRAM hits in a solo window (batch windows keep the host plan), the helper's and the CPU's rows come back
++        // through the mapped rows either way
++        static const bool devhits_helper = [] { const char* e = std::getenv("STRATA_DEVHITS_HELPER"); return e != nullptr && e[0] == '1'; }();
++        const bool nps_ok = fetch_off == nullptr ||
++                            (devhits_helper && d_res != nullptr && xcache.slots() > 0 && !o.spec_split && !multi_gpu &&
++                             stages.empty() && !peer.valid() && !remote_opt && !o.adapt_async && o.pipeline_windows <= 0 &&
++                             !adapt_overlap());
++        if (nps_ok && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
+             ver.set_no_pcie_share(true);
+             if (ver.device_hits_active())
+                 std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
+@@ -25316,7 +25324,12 @@ int main(int argc, char** argv) {
+         const char* fetch_off = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
+                               : multi_gpu ? "a layer split" : drive.d.peer != nullptr ? "a peer tier"
+                               : drive.d.remote_count > 0 ? "helper GPUs" : nullptr;
+-        if (fetch_off == nullptr && drive.d.pcie_num == 0 && drive.d.fs == nullptr && !ver.pcie_balance_on()) {
++        // lct: helper GPUs only stop the pool's fetches; the device can still plan its own VRAM hits (the helper's and
++        // the CPU's rows come back through the mapped rows either way)
++        static const bool devhits_helper = [] { const char* e = std::getenv("STRATA_DEVHITS_HELPER"); return e != nullptr && e[0] == '1'; }();
++        const bool nps_ok = fetch_off == nullptr || (devhits_helper && drive.d.remote_count > 0 && !multi_gpu && drive.d.peer == nullptr &&
++                                                    d_res != nullptr && xcache.slots() > 0 && !o.spec_split);
++        if (nps_ok && drive.d.pcie_num == 0 && drive.d.fs == nullptr && !ver.pcie_balance_on()) {
+             ver.set_no_pcie_share(true);
+             if (ver.device_hits_active())
+                 std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
+-- 
+2.56.0
+

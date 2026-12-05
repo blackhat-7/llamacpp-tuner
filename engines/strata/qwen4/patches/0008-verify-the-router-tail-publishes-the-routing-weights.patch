@@ -1,0 +1,89 @@
+From b2d1bef196a0611c3c40d53cf4f46fbe6b3c52ab Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 10:54:27 +0530
+Subject: [PATCH 8/9] verify: the router tail publishes the routing weights for
+ STRATA_NV_PSUM
+
+The fused router tail (STRATA_FFN_FUSE bit 1) was off with NV_PSUM because the helper needs the weights.
+The tail now writes them beside the ids. Bitwise equal to psum without the tail; -0.19 ms a round.
+---
+ engine/include/strata/kernels/router_top10.hpp | 1 +
+ engine/src/core/verify.cpp                     | 5 +++--
+ engine/src/kernels/cuda/hits_publish.cuh       | 6 ++++--
+ engine/src/kernels/cuda/router_top10.cu        | 2 +-
+ 4 files changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/engine/include/strata/kernels/router_top10.hpp b/engine/include/strata/kernels/router_top10.hpp
+index a4fad14..652821d 100644
+--- a/engine/include/strata/kernels/router_top10.hpp
++++ b/engine/include/strata/kernels/router_top10.hpp
+@@ -40,6 +40,7 @@ struct RouteTail {
+     long long blob;
+     int32_t* plan;
+     long long capx;
++    float* w_out;   // STRATA_NV_PSUM: the routing weights beside the ids (the helper sums with them); null: not
+ };
+ /// router_top10 with `tail` in the same launch.  False (nothing launched) unless it is HIP's fast kernel at 256 threads
+ /// (225..256 experts, k <= 32, n_tokens * k <= 256).
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 0903fb3..b21bde5 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -3039,7 +3039,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         // STRATA_FFN_FUSE bit 1: the doorbell and the hits plan below, made by the router top-k's last block instead
+         // (not when ids_ / w_ change in between: the route prior, route resident and tail renorm below)
+ #if defined(STRATA_USE_HIP)
+-        const bool route_tail_on = (g_ffn_fuse() & 2) && dev_hits && !g_doorbell_store && !nv_psum_ &&
++        const bool route_tail_on = (g_ffn_fuse() & 2) && dev_hits && !g_doorbell_store &&
+                                    hits_.d_res != nullptr && g_route_prior() <= 0.0f && route_resident_cfg().margin <= 0.0f &&
+                                    !(tail_renorm_env && strata::core::tail_skip_rank() > 0);
+ #else
+@@ -3049,7 +3049,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         if (route_tail_on)
+             route_tail = {hits_.d_res + l * g.n_expert, (int) g.n_expert, xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K,
+                           m_seq_, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+-                          plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K};
++                          plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
++                          nv_psum_ ? m_w_ + tb * K : nullptr};
+         bool plan_published = false;
+ #ifdef STRATA_Q4_OPT
+         bool plan_fused = false;
+diff --git a/engine/src/kernels/cuda/hits_publish.cuh b/engine/src/kernels/cuda/hits_publish.cuh
+index 1d62f6c..40d7a60 100644
+--- a/engine/src/kernels/cuda/hits_publish.cuh
++++ b/engine/src/kernels/cuda/hits_publish.cuh
+@@ -104,14 +104,16 @@ __device__ __forceinline__ void plan(const int32_t* __restrict__ ids, int n, int
+ }
+ 
+ // The ids[0, k) to ids_out, the activations x[0, n) to x_out when an id is not resident (d_res null: never), then the
+-// ring (seq + 1) after them.  blockDim.x >= k.
++// ring (seq + 1) after them; with w_out, the weights w[0, k) beside the ids.  blockDim.x >= k.
+ __device__ __forceinline__ void doorbell(const float* __restrict__ x, const int32_t* __restrict__ ids,
+                                          const int32_t* __restrict__ d_res, int n_expert, int n, int k, float* x_out,
+-                                         int32_t* ids_out, uint32_t* seq, int fence_after) {
++                                         int32_t* ids_out, uint32_t* seq, int fence_after,
++                                         const float* __restrict__ w = nullptr, float* w_out = nullptr) {
+     int any_miss = 0;
+     if ((int) threadIdx.x < k) {
+         const int32_t id = ids[threadIdx.x];
+         ids_out[threadIdx.x] = id;
++        if (w_out != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
+         if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
+     }
+     if (__syncthreads_or(any_miss)) {
+diff --git a/engine/src/kernels/cuda/router_top10.cu b/engine/src/kernels/cuda/router_top10.cu
+index 728705c..5fee6b6 100644
+--- a/engine/src/kernels/cuda/router_top10.cu
++++ b/engine/src/kernels/cuda/router_top10.cu
+@@ -400,7 +400,7 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
+         const int n = n_tokens * k;
+         // doorbell_publish_res first (its fence_after: 1 on HIP), so the host starts on the misses while the plan is made
+         hits_publish::doorbell(tail.x, ids, tail.res_layer, tail.n_expert, (int) tail.n_x, n, tail.x_out, tail.ids_out,
+-                               tail.seq, 1);
++                               tail.seq, 1, weights, tail.w_out);
+         hits_publish::plan<256>(ids, n, k, tail.res_layer, tail.n_expert, tail.cache_base, tail.slot_off, tail.blob,
+                                 tail.plan, tail.capx);
+     }
+-- 
+2.56.0
+

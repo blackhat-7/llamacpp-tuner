@@ -85,8 +85,9 @@ elif [[ $(git_src symbolic-ref -q --short HEAD || true) != lct ]]; then
   git_src checkout -q lct
 fi
 [[ $(git_src rev-parse 'HEAD^{tree}') == "$TREE" ]] || die "HEAD's tree is not the patches' tree $TREE"
-ID=${TREE:0:12}
-echo "source: $STRATA_SRC ($COMMIT + patches/, tree $ID)"
+# Outputs are named by the patched tree and the two launch-path sources (steps 3, 5b): a change to any gives new names.
+ID=$( (echo "$TREE"; cat "$HERE/selfacq.cpp" "$HERE/kmirror.cpp") | sha256sum | cut -c1-12)
+echo "source: $STRATA_SRC ($COMMIT + patches/, tree ${TREE:0:12}, outputs $ID)"
 
 # 2. The .venv that terminal/serve/server.py runs in, as upstream's setup makes it, plus ninja and cmake for the build.
 T=$STRATA_SRC/terminal
@@ -103,13 +104,23 @@ export PATH="$PATH:$VENV/bin"
 # Always configure: changed flags (HIP_ARCH, ROCM_PATH) must reach an existing build dir.
 configure() { cmake -G Ninja -S "$1" -B "$2" -DCMAKE_BUILD_TYPE=Release "${@:3}"; }
 
-# 3. The HIP engine for Qwen4's geometry (q4_lite: 40 layers, 256 experts, hidden 2048).
+# 3. The HIP engine for Qwen4's geometry (q4_lite: 40 layers, 256 experts, hidden 2048), compiled with the selfacq
+# pass (selfacq.cpp): every kernel invalidates its own caches, so kmirror (step 6) may drop the command processor's
+# acquire before it.  A pass plugin must match the compiler's LLVM, so ROCm's clang builds it.  Named by its source's
+# hash: a changed pass changes the HIP flags, and that rebuilds the engine.
 export HIP_PLATFORM=amd HIP_COMPILER=clang HIP_RUNTIME=rocclr HIP_PATH=$ROCM_PATH
+SELFACQ=$STRATA_SRC/build-lct-selfacq/libselfacq-$(sha256sum "$HERE/selfacq.cpp" | cut -c1-12).so
+if [[ ! -e $SELFACQ ]]; then
+  mkdir -p "${SELFACQ%/*}"
+  "$ROCM_PATH/llvm/bin/clang++" -O2 -std=c++17 -fPIC -shared -fno-rtti -I"$ROCM_PATH/llvm/include" \
+    -o "$SELFACQ.part" "$HERE/selfacq.cpp"
+  mv -T "$SELFACQ.part" "$SELFACQ"
+fi
 configure "$STRATA_SRC/engine" "$STRATA_SRC/build-lct-hip" \
   -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_BUILD_TESTS=OFF -DSTRATA_GEOMETRY=q4_lite \
   -DCMAKE_HIP_ARCHITECTURES="$HIP_ARCH" -DCMAKE_HIP_COMPILER="$ROCM_PATH/llvm/bin/clang++" \
   -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM_PATH" -DCMAKE_PREFIX_PATH="$ROCM_PATH" \
-  "-DCMAKE_HIP_FLAGS=--rocm-path=$ROCM_PATH --rocm-device-lib-path=$ROCM_PATH/amdgcn/bitcode"
+  "-DCMAKE_HIP_FLAGS=--rocm-path=$ROCM_PATH --rocm-device-lib-path=$ROCM_PATH/amdgcn/bitcode -fpass-plugin=$SELFACQ"
 cmake --build "$STRATA_SRC/build-lct-hip" --target strata -j "$JOBS"
 
 # 4. The image reader on the CPU (its own vision tower; the configs set "gpu": false).
@@ -127,14 +138,22 @@ configure "$STRATA_SRC/engine" "$STRATA_SRC/build-lct-cuda" \
   -DCMAKE_CUDA_HOST_COMPILER="$CUDAHOSTCXX" -DCMAKE_CXX_COMPILER="$CUDAHOSTCXX" -DCMAKE_C_COMPILER="$CUDAHOSTCC"
 cmake --build "$STRATA_SRC/build-lct-cuda" --target strata_nvhelper -j "$JOBS"
 
-# 6. Install, named by the patched tree so older builds stay beside new ones; the expert profile is kept in git.
+# 5b. kmirror (HSA_TOOLS_LIB, kmirror.cpp): kernels read their arguments from VRAM copies, since without a large BAR
+# HIP leaves them in host memory, and selfacq kernels skip the acquire.  Built against the installed ROCr's headers.
+mkdir -p "$STRATA_SRC/build-lct-kmirror"
+"$ROCM_PATH/llvm/bin/clang++" -O2 -std=c++17 -fPIC -shared -DAMD_INTERNAL_BUILD -I"$ROCM_PATH/include" \
+  -I"$ROCM_PATH/include/hsa" -o "$STRATA_SRC/build-lct-kmirror/libkmirror.so" "$HERE/kmirror.cpp"
+
+# 6. Install, named by $ID so older builds stay beside new ones; the expert profile is kept in git.
 ENGINES=$STRATA_DATA/engines
 export ENGINE=$ENGINES/strata-qwen4-$HIP_ARCH-$ID
 export VISION=$ENGINES/strata-vision-qwen4-$ID
 export NVHELPER=$ENGINES/libstrata_nvhelper-qwen4-$ID.so
+export KMIRROR=$ENGINES/libkmirror-qwen4-$ID.so
 install_file "$STRATA_SRC/build-lct-hip/strata" "$ENGINE" 755
 install_file "$STRATA_SRC/build-lct-vision/bin/strata-vision" "$VISION" 755
 install_file "$STRATA_SRC/build-lct-cuda/libstrata_nvhelper.so" "$NVHELPER" 755
+install_file "$STRATA_SRC/build-lct-kmirror/libkmirror.so" "$KMIRROR" 755
 install_file "$HERE/expert-profile-q6kxl.bin" "$DATA/expert-profile-q6kxl.bin" 644
 
 # 7. The model files, made once from the Hub file with upstream's tools.  Each goes to NAME.part first, so a cut

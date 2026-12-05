@@ -1,0 +1,267 @@
+From adb2dc0f23a67b0c9cad2bfb9c4b87380c1f134a Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 10:54:27 +0530
+Subject: [PATCH 7/9] nv helper: one-pass stage_in, the 4070's own expert
+ layout
+
+stage_in copies the meta and x in one launch (10.2 -> 7.9 us a layer: each chipset round trip is ~3 us).
+STRATA_NV_EXP_MODE / STRATA_NV_EXP_GU_SMALL pick the helper card's expert layout; mode 8 with gu_small 3
+(calls of <= 3 groups keep mode 0's gate/up) is bitwise equal to mode 0 and 43.4 -> 35.6 us on the 4070
+(native_expert_bench with BENCH_ROT=24, cold L2). The bench reads the compiled geometry.
+---
+ engine/include/strata/kernels/iq_kernels.hpp |  2 +
+ engine/src/core/nv_helper_plugin.cu          | 55 +++++++++++---------
+ engine/src/kernels/cuda/iq_kernels.cu        | 26 +++++----
+ engine/src/kernels/native_expert_bench.cpp   | 21 +++++---
+ 4 files changed, 63 insertions(+), 41 deletions(-)
+
+diff --git a/engine/include/strata/kernels/iq_kernels.hpp b/engine/include/strata/kernels/iq_kernels.hpp
+index e1e4f49..01df36a 100644
+--- a/engine/include/strata/kernels/iq_kernels.hpp
++++ b/engine/include/strata/kernels/iq_kernels.hpp
+@@ -151,6 +151,8 @@ bool native_expert_nib_variant_attr(int v, int gu_type, int* regs, int* local_by
+ /// The bench only: the AMD kernel layout (STRATA_EXP_MODE values; -1 = the environment's) and the phase
+ /// (0 all, 1 gate/up + SwiGLU + quantize, 2 down, 3 gate/up only).
+ void native_expert_set_mode(int mode, int phase);
++/// Calls of this many groups or fewer take the CUDA layout's gate/up whatever the mode (0: off).
++void native_expert_set_gu_small(int groups);
+ 
+ /// APR (prism.hadamard): y = H_block (signs * x) per block of `block` values of each of `rows` rows of `width`
+ /// (x == y allowed).  `signs`: a device vector of `width` signs, or nullptr (identity).  The same floats as the CPU's
+diff --git a/engine/src/core/nv_helper_plugin.cu b/engine/src/core/nv_helper_plugin.cu
+index d0d2789..311d9d6 100644
+--- a/engine/src/core/nv_helper_plugin.cu
++++ b/engine/src/core/nv_helper_plugin.cu
+@@ -32,20 +32,21 @@ struct State {
+     std::string err;
+ } S;
+ 
+-// A layer's inputs onto the card in one pass over the link: the metadata's used entries and the q8_1 rows.  The
+-// grouped kernels then read card memory; read in place, every block would cross the link again for them.
+-__global__ void stage_in(const Meta* __restrict__ hm, Meta* __restrict__ dm, const int4* __restrict__ hx,
+-                         int4* __restrict__ dx, int groups, int rows, int nx16) {
+-    const int t = blockIdx.x * blockDim.x + threadIdx.x, nt = gridDim.x * blockDim.x;
+-    for (int i = t; i < nx16; i += nt) dx[i] = hx[i];
+-    for (int i = t; i < groups; i += nt) dm->ptr[i] = hm->ptr[i];
+-    for (int i = t; i <= groups; i += nt) dm->start[i] = hm->start[i];
+-    for (int i = t; i < rows; i += nt) { dm->dst[i] = hm->dst[i]; dm->tok[i] = hm->tok[i]; dm->w[i] = hm->w[i]; }
+-    if (t == 0) dm->count = hm->count;
++// A layer's inputs onto the card: the whole metadata block and the q8_1 rows, one 16-byte load per thread, so every
++// load is in flight at once (each round trip over the chipset's x4 link costs ~1.5 us; copying the metadata's arrays
++// one after another took ~10 us a layer).  The grouped kernels then read card memory; read in place, every block
++// would cross the link again for them.
++constexpr int kMeta16 = (int) ((sizeof(Meta) + 15) / 16);
++__global__ void stage_in(const int4* __restrict__ hm, int4* __restrict__ dm, const int4* __restrict__ hx,
++                         int4* __restrict__ dx, int nx16) {
++    const int t = blockIdx.x * blockDim.x + threadIdx.x;
++    if (t < kMeta16) dm[t] = hm[t];
++    else if (t < kMeta16 + nx16) dx[t - kMeta16] = hx[t - kMeta16];
+ }
+ 
+ // STRATA_NV_PSUM: token t's rows summed with their routing weights, in row order (rounding-level vs the engine's own
+-// combine order); one block row per token, so the x4 link carries n_tok rows instead of one per routed expert.
++// combine order); one block row per token, so the x4 link carries n_tok rows instead of one per routed expert.  The
++// sums go straight to the pinned host rows in 16-byte stores (no copy kernel after it).
+ __global__ void psum_rows(const float4* __restrict__ rows, const Meta* __restrict__ m, float4* __restrict__ out, int n_rows,
+                           int n4) {
+     const int tk = blockIdx.y;
+@@ -136,15 +137,21 @@ int p_open(int device, uint64_t pool_bytes, int cap_rows, int h, int ff, uint64_
+         ok(cudaMalloc((void**) &S.pool, pool_bytes), "expert slots") &&
+         ok(cudaHostAlloc((void**) &S.h_x, (size_t) CAP * h * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging") &&
+         ok(cudaHostAlloc((void**) &S.h_out, (size_t) CAP * h * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging") &&
+-        ok(cudaHostAlloc(&S.h_meta, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "metadata staging") &&
++        ok(cudaHostAlloc(&S.h_meta, kMeta16 * 16, cudaHostAllocPortable | cudaHostAllocMapped), "metadata staging") &&
+         ok(cudaHostGetDevicePointer(&S.z_meta, S.h_meta, 0), "mapped metadata") &&
+-        ok(cudaMalloc(&S.d_meta, sizeof(Meta)), "group metadata") &&
++        ok(cudaMalloc(&S.d_meta, kMeta16 * 16), "group metadata") &&
+         ok(cudaHostGetDevicePointer((void**) &S.z_x, S.h_x, 0), "mapped input") &&
+         ok(cudaHostGetDevicePointer((void**) &S.z_out, S.h_out, 0), "mapped result") &&
+         ok(cudaMalloc((void**) &S.d_q8, (size_t) CAP * (h / 32) * 36), "activation") &&
+         ok(cudaMalloc((void**) &S.d_xr, (size_t) CAP * h * sizeof(float)), "rotated input") &&
+-        ok(cudaMalloc((void**) &S.d_out, (size_t) (CAP + strata::kernels::kWindowMaxT) * h * sizeof(float)), "result") &&
++        ok(cudaMalloc((void**) &S.d_out, (size_t) CAP * h * sizeof(float)), "result") &&
+         ok(cudaMalloc(&S.d_scratch, scratch), "scratch");
++    // STRATA_NV_EXP_MODE / STRATA_NV_EXP_GU_SMALL: this card's grouped-expert layout (STRATA_EXP_MODE's values) and the
++    // call size up to which gate/up keeps the CUDA layout; the plugin's own copy of the kernels, so the HIP engine's
++    // layout is untouched.  native_expert_bench, RTX 4070, Q6_K, bitwise equal: 5 groups x 1 token 44.7 -> 36.2 us
++    // (mode 8); 2 groups 23.0 (mode 0) vs 27.6 (mode 8), so small calls take mode 0's gate/up and mode 8's down.
++    if (const char* v = std::getenv("STRATA_NV_EXP_MODE")) strata::kernels::native_expert_set_mode(std::atoi(v), 0);
++    if (const char* v = std::getenv("STRATA_NV_EXP_GU_SMALL")) strata::kernels::native_expert_set_gu_small(std::atoi(v));
+     const char* tv = std::getenv("STRATA_NV_TIMING");
+     if (good && tv != nullptr && tv[0] == '1') {
+         cudaEventCreate(&S.t0);
+@@ -209,8 +216,8 @@ int p_launch(const SnvFmt* f, int n_tok, int groups, int rows, int x_q8, int psu
+     cudaSetDevice(S.dev);
+     if (S.t0) cudaEventRecord(S.t0, S.s);
+     const int nx16 = x_q8 ? n_tok * (S.h / 32) * 36 / 16 : 0;
+-    stage_in<<<8, 256, 0, S.s>>>((const Meta*) S.z_meta, (Meta*) S.d_meta, (const int4*) S.z_x, (int4*) S.d_q8,
+-                                 groups, rows, nx16);
++    stage_in<<<(kMeta16 + nx16 + 255) / 256, 256, 0, S.s>>>((const int4*) S.z_meta, (int4*) S.d_meta,
++                                                            (const int4*) S.z_x, (int4*) S.d_q8, nx16);
+     if (!x_q8) {   // floats from pinned host memory (zero-copy), quantized here
+         const float* xe = S.z_x;
+         if (f->had_gu) {
+@@ -228,18 +235,14 @@ int p_launch(const SnvFmt* f, int n_tok, int groups, int rows, int x_q8, int psu
+     auto* m = (Meta*) S.d_meta;
+     strata::kernels::native_expert_grouped(L, m->ptr, m->start, &m->count, m->dst, m->tok, groups, rows, S.d_q8,
+                                            S.d_scratch, S.d_out, S.s);
+-    const float* back = S.d_out;
+-    int back_rows = rows;
+-    if (psum) {   // the per-token sums go after the rows (d_out has room for a window's tokens there)
+-        float* sums = S.d_out + (size_t) CAP * S.h;
++    if (S.tg) cudaEventRecord(S.tg, S.s);
++    if (psum) {
+         psum_rows<<<dim3((unsigned) ((S.h / 4 + 255) / 256), (unsigned) n_tok), 256, 0, S.s>>>(
+-            (const float4*) S.d_out, (const Meta*) S.d_meta, (float4*) sums, rows, S.h / 4);
+-        back = sums;
+-        back_rows = n_tok;
++            (const float4*) S.d_out, (const Meta*) S.d_meta, (float4*) S.z_out, rows, S.h / 4);
++    } else {
++        const int n4 = rows * S.h / 4;
++        rows_to_host<<<std::min(64, (n4 + 255) / 256), 256, 0, S.s>>>((const float4*) S.d_out, (float4*) S.z_out, n4);
+     }
+-    if (S.tg) cudaEventRecord(S.tg, S.s);
+-    const int n4 = back_rows * S.h / 4;
+-    rows_to_host<<<std::min(64, (n4 + 255) / 256), 256, 0, S.s>>>((const float4*) back, (float4*) S.z_out, n4);
+     if (S.t1) cudaEventRecord(S.t1, S.s);
+     return ok(cudaGetLastError(), "expert launch") ? 0 : -1;
+ }
+diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
+index 4867a19..600b33c 100644
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -6762,6 +6762,7 @@ bool gfx1151_exp8(int dev) {
+ #endif
+ }
+ int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
++int g_exp_gu_small = 0;   // native_expert_set_gu_small
+ int exp_mode() {
+     static const int m = [] { const char* v = std::getenv("STRATA_EXP_MODE"); return v ? std::atoi(v) : -1; }();
+     if (g_exp_mode >= 0) return g_exp_mode;
+@@ -6820,6 +6821,8 @@ int sm75_down_em(int em0, int64_t cap_groups) {
+ int sm75_down_em(int em0, int64_t) { return em0; }
+ #endif
+ 
++void native_expert_set_gu_small(int groups) { g_exp_gu_small = groups; }
++
+ void native_expert_set_mode(int mode, int phase) {
+ #if STRATA_EXP_LAYOUTS
+     g_exp_mode = mode;
+@@ -7235,7 +7238,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+ #endif
+ #endif
+ #if STRATA_EXP_LAYOUTS
+-    const bool fused_gu = !nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
++    // native_expert_set_gu_small(n): a call of n or fewer groups takes the CUDA layout's gate/up and keeps this mode's
++    // down rows (bitwise the same values; RTX 4070, Q6_K, 2 groups: gate/up 13.2 us vs mode 8's 17.7)
++    const int emg = g_exp_gu_small > 0 && cap_groups <= g_exp_gu_small ? 0 : em0;
++#endif
++#if STRATA_EXP_LAYOUTS
++    const bool fused_gu = !nib_layout(L) && L.had_block == 0 && emg == 8 && L.n_embd <= 4096 &&
+                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 20 ||
+                            L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
+                            L.gu_type == 8 || L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 ||
+@@ -7273,7 +7281,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+     // 147-verify STRATA_GU_SWIGLU=1: gate/up + SwiGLU + q8_1 in one launch where the CUDA layout's 16-lane kernel would run
+     bool gs_done = false;
+ #if STRATA_EXP_LAYOUTS
+-    const bool gs_layout = !fused_gu && (em0 == 0 || (em0 >= 5 && kExpFallback == 0));
++    const bool gs_layout = !fused_gu && (emg == 0 || (emg >= 5 && kExpFallback == 0));
+ #else
+     const bool gs_layout = true;
+ #endif
+@@ -7300,19 +7308,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+     if (g_exp_phase != 2 && !gs_done) {
+ #endif
+ #if STRATA_EXP_LAYOUTS
+-    const bool lds_gu = !nib_layout(L) && (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
++    const bool lds_gu = !nib_layout(L) && (emg == 5 || emg == 6 || emg == 7 || emg == 8) && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
+     if (lds_gu) {
+         const dim3 gl((unsigned) ((2 * L.n_ff + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
+         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+         switch (L.gu_type) {
+-            case 16: if (em0 >= 7) native_gu_lds_kernel<16, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<16, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<16, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+-            case 18: if (em0 >= 7) native_gu_lds_kernel<18, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<18, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<18, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+-            case 21: if (em0 >= 7) native_gu_lds_kernel<21, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<21, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<21, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+-            case 23: if (em0 >= 7) native_gu_lds_kernel<23, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<23, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+-            default: if (em0 >= 7) native_gu_lds_kernel<22, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<22, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<22, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
++            case 16: if (emg >= 7) native_gu_lds_kernel<16, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (emg == 6) native_gu_lds_kernel<16, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<16, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
++            case 18: if (emg >= 7) native_gu_lds_kernel<18, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (emg == 6) native_gu_lds_kernel<18, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<18, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
++            case 21: if (emg >= 7) native_gu_lds_kernel<21, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (emg == 6) native_gu_lds_kernel<21, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<21, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
++            case 23: if (emg >= 7) native_gu_lds_kernel<23, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<23, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
++            default: if (emg >= 7) native_gu_lds_kernel<22, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (emg == 6) native_gu_lds_kernel<22, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<22, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+         }
+     } else {
+-    const int em = em0 >= 5 ? kExpFallback : em0;
++    const int em = emg >= 5 ? kExpFallback : emg;
+     const dim3 ggu_amd((unsigned) ((2 * L.n_ff + (em == 1 ? 3 : em == 4 ? 31 : 15)) / (em == 1 ? 4 : em == 4 ? 32 : 16)), (unsigned) cap_groups);
+ #define STRATA_GU_AMD(T) \
+     case T: if (em == 1) native_gu_amd_kernel<T, 1><<<ggu_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
+diff --git a/engine/src/kernels/native_expert_bench.cpp b/engine/src/kernels/native_expert_bench.cpp
+index e51bf77..0fc9f2f 100644
+--- a/engine/src/kernels/native_expert_bench.cpp
++++ b/engine/src/kernels/native_expert_bench.cpp
+@@ -17,6 +17,7 @@
+ // GP100's mode 8; 0 the CUDA layout); `--variant`: the 4-bit gate/up kernel (-1 per format, 0 S, 1 P).
+ #include "strata/artifact/gguf_reader.hpp"
+ #include "strata/core/expert_nibble.hpp"
++#include "strata/core/geometry.hpp"
+ #include "strata/kernels/cpu/native_expert.hpp"
+ #include "strata/kernels/iq_kernels.hpp"
+ 
+@@ -60,7 +61,7 @@ int main(int argc, char** argv) {
+     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
+     const int NTOK = 8;
+     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
+-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
++    const int64_t H = strata::core::kCompiledGeometry.n_embd, FF_FULL = strata::core::kCompiledGeometry.n_ff, FF = FF_FULL;
+     int failures = 0;
+     cudaStream_t s;
+     cudaStreamCreate(&s);
+@@ -109,12 +110,14 @@ int main(int argc, char** argv) {
+         float* dout;
+         unsigned long long* dptr;
+         int32_t *dstart, *dn, *ddst, *dtok;
+-        cudaMalloc((void**) &dblob, blobs.size());
++        // BENCH_ROT=n: n copies of the blobs, a different copy each call, so the weights come from VRAM, not a large L2
++        const int R = std::getenv("BENCH_ROT") ? std::max(1, std::atoi(std::getenv("BENCH_ROT"))) : 1;
++        cudaMalloc((void**) &dblob, blobs.size() * R);
+         cudaMalloc(&dx, x.size() * 4);
+         cudaMalloc(&dxq, (size_t) NTOK * H / 32 * 36);
+         cudaMalloc(&dscr, K::native_expert_scratch_bytes(CAPE, FF));
+         cudaMalloc((void**) &dout, (size_t) NE * H * 4);
+-        cudaMalloc((void**) &dptr, (size_t) G * 8);
++        cudaMalloc((void**) &dptr, (size_t) G * 8 * R);
+         cudaMalloc((void**) &dstart, (size_t) (G + 1) * 4);
+         cudaMalloc((void**) &dn, 4);
+         cudaMalloc((void**) &ddst, (size_t) NE * 4);
+@@ -128,17 +131,23 @@ int main(int argc, char** argv) {
+             }
+         }
+         start[G] = NE;
+-        cudaMemcpy(dblob, blobs.data(), blobs.size(), cudaMemcpyHostToDevice);
++        for (int r = 0; r < R; ++r) {
++            std::vector<unsigned long long> pr(G);
++            for (int g = 0; g < G; ++g) pr[g] = (unsigned long long) (dblob + (size_t) r * blobs.size() + (size_t) g * f.bytes);
++            cudaMemcpy(dblob + (size_t) r * blobs.size(), blobs.data(), blobs.size(), cudaMemcpyHostToDevice);
++            cudaMemcpy(dptr + (size_t) r * G, pr.data(), (size_t) G * 8, cudaMemcpyHostToDevice);
++        }
+         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+-        cudaMemcpy(dptr, ptr.data(), (size_t) G * 8, cudaMemcpyHostToDevice);
+         cudaMemcpy(dstart, start.data(), (size_t) (G + 1) * 4, cudaMemcpyHostToDevice);
+         cudaMemcpy(dn, &G, 4, cudaMemcpyHostToDevice);
+         cudaMemcpy(ddst, dst.data(), (size_t) NE * 4, cudaMemcpyHostToDevice);
+         cudaMemcpy(dtok, tok.data(), (size_t) NE * 4, cudaMemcpyHostToDevice);
+         K::quantize_q8_1_rows((const float*) dx, NTOK, H, dxq, s);
++        int rot = 0;
++        if (const char* v = std::getenv("BENCH_GU_SMALL")) K::native_expert_set_gu_small(std::atoi(v));
+         auto run = [&](int m, int phase) {
+             K::native_expert_set_mode(m, phase);
+-            K::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, CAP, CAPE, dxq, dscr, dout, s);
++            K::native_expert_grouped(L, dptr + (size_t) G * (size_t) (rot++ % R), dstart, dn, ddst, dtok, CAP, CAPE, dxq, dscr, dout, s);
+         };
+         std::vector<float> ref((size_t) NE * H), got((size_t) NE * H);
+         cudaMemsetAsync(dout, 0xff, got.size() * 4, s);
+-- 
+2.56.0
+

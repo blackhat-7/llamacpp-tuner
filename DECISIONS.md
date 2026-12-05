@@ -226,3 +226,19 @@ Patch 0001 now keeps a client's `high` at `xhigh`, as Strata's table sent it bef
 ## 2026-12-05: `qwen4` and `qwen4-1m` use the 4070 as Strata's expert helper; `qwen4-xtx` keeps the XTX alone
 Patch 0003 ports v0.2.9's helper (patches 23-33) to v0.2.26: the 4070 holds 3,917 experts the CPU ran. Server, 4 slots: code 139-170, prose 107-110 t/s (XTX alone 130-149 / 96-102). Replaying the greedy answer, 1 / 12 of 200 tokens differ (code / prose), as many as moving experts to the XTX (0 / 14): GPU vs CPU math.
 Kept off: `STRATA_NV_PSUM` (prose -8% in generate mode); `STRATA_NV_EARLY` not tried. `qwen4-xtx` frees the 4070 for games. `build.sh` now needs `nvcc`.
+
+## 2026-12-05: `qwen4` keeps kernel arguments in VRAM and drops the per-kernel cache flush (exact)
+This board has no large BAR, so HIP leaves kernel arguments in host RAM and each kernel's first loads cross PCIe. `qwen4/kmirror.cpp` (`HSA_TOOLS_LIB`, `KMIRROR=1`) copies them to VRAM once. `qwen4/selfacq.cpp`, an LLVM pass in the build, makes each kernel clear its own caches at entry, so `KMIRROR_NOACQ=1` drops the command processor's flush before it.
+Window hashes bitwise equal. Replayed prose 129 -> 148, server prose 122 -> 137 t/s.
+
+## 2026-12-05: Qwen4's drafter runs on its own hardware queue, never on the verifier's pipe
+The GPU puts each hardware queue on one of 4 command-processor pipes, by creation order. Two queues on one pipe that both feed chains of kernels run each kernel ~6x slower: in ~1 start of 3 the draft queue met the verifier's (prose -5%).
+Patches 0004 and 0009 (`STRATA_MTP_OWNQ=1`): the drafter gets its own queue; at start the engine times both queues together and moves the draft queue if they share a pipe. Slot drafters keep plain streams.
+
+## 2026-12-05: Qwen4's server runs cache hits in the device graph, with fewer launches (exact)
+Patch 0004 lets `--batch` servers use `STRATA_VERIFY_DEVICE_HITS=1` with the 4070 (`STRATA_DEVHITS_HELPER=1`, `--pcie-frac 0`); 0005 (`STRATA_FFN_FUSE=3`, `STRATA_VERIFY_QDEDUP=1`) and 0006 (`STRATA_GR_FUSED=1`) merge small kernels. Upstream's `STRATA_FUSE_WAIT/HITS/CONVAB` and `STRATA_ROUTE_WIN` are on too.
+All window-hash exact. Server prose 118 -> 122 for device hits; the merges ~+1-3%, within server noise.
+
+## 2026-12-05: The 4070 helper reads its input in one pass, uses its own expert layout and returns one sum a token
+Patch 0007: one-pass input copy and `STRATA_NV_EXP_MODE=8 STRATA_NV_EXP_GU_SMALL=3` (bitwise equal): exact, -0.35 ms a round. `STRATA_NV_PSUM=1` with patch 0008 (the router publishes the weights the sum needs): only the summation order changes, so it falls under the rounding rule.
+Greedy replay: the top token differs at 9 of 201 positions (helper on vs psum), 14 for helper vs CPU. -0.2 ms a round.
