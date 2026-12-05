@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -293,6 +294,33 @@ def test_a_server_leaves_the_callers_cgroup(monkeypatch):
         assert servers.alive(pid)
     finally:
         servers.interrupt(pid)
+
+
+def test_a_server_another_process_has_not_reaped_is_dead():
+    # The TUI starts servers, so a stopped one stays its zombie until it polls;
+    # `lct up` from a shell must still see the server as gone.
+    parent = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess, time; p = subprocess.Popen(['true']);"
+            " print(p.pid, flush=True); time.sleep(30)",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert parent.stdout
+        pid = int(parent.stdout.readline())
+        stat = Path(f"/proc/{pid}/stat")
+        deadline = time.monotonic() + 10
+        while ") Z " not in stat.read_text() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ") Z " in stat.read_text()
+        assert not servers.alive(pid)
+    finally:
+        parent.kill()
+        parent.wait()
 
 
 def test_up_rejects_unknown_names(monkeypatch, tmp_path):

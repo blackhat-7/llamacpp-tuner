@@ -35,11 +35,13 @@ def alive(pid: int) -> bool:
     # Reap a server this process started, or a finished one lingers as a zombie.
     with contextlib.suppress(ChildProcessError):
         os.waitpid(pid, os.WNOHANG)
+    # Only its parent can reap a zombie, and the TUI may not poll for a while; until
+    # then `lct up` from another process must not take the stopped server for running.
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
         return False
-    return True
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
 
 
 def interrupt(pid: int) -> None:
