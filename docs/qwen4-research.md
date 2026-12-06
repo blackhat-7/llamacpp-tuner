@@ -210,6 +210,15 @@ kernel) is the next big step, est. +5-10%.
 big ones run 15-25% slower on half the GPU: ~0); pinning the server to the P-cores (no gain; generate mode +3%);
 longer drafts (`--spec 5/6`, `--spec-min-p 0.3`: +9% tokens a round, but the 4070's work grows more: 158-159 vs 162).
 
+## Answer quality: Forseti's task board
+
+`npm start -- run --models local-qwen4-35b-a3b --tokens 32768` in `~/Documents/projects/forseti`: 25 tasks in three
+tiers, 2 tries each, graded by private verifiers. Fresh rerun 2026-12-06 on the sped-up engine (patches 0004-0009,
+2 slots, 8 GiB saved-chat cache; temperature 1 from the run config): **32/50 (64%)**, hard 9/20, standard 13/20,
+basic 10/10. The 12-05 board at the same harness version was 27/42 (64%): the lossless speed work moved no quality.
+Out of budget twice: `bucket-residency`, `sheet-eval`; 0/2: `service-web`, `duplicate-rule`, `reconcile-plan`.
+Strata's `answer_room` capped thinking at 24,576 of the 32,768 tokens in both runs (`PLAN.md`).
+
 ## Answer quality: Forseti's judgment interview
 
 `npm run interview` in `~/Documents/projects/forseti` (`docs/quick-eval-research.md`): 20 judgment probes in five
@@ -220,6 +229,7 @@ Code through `claude-local --offline` with its notes (claude-local's own `--effo
 | Model | Bare | With tools |
 |---|---|---|
 | **Qwen4-35B-A3B** (`qwen4`) | **74** (63-83) | **71** (63-79), 61 if the lost probe counts as 0; after the claude-local fix **71** (61-81) |
+| **Qwen4-35B-A3B**, rerun 2026-12-06 on the sped-up engine | **76** (71-81) | **68** (61-75), `cabin-expenses` again out of turns |
 | Flash-Next (`local-flash`) | 55 | 71 (62-80) |
 | Opus 5.5 / Haiku / Sonnet | 74 / 68 / 66 | 75 / 63 / 67 (an older harness, before 2026-12-01's fixes) |
 
