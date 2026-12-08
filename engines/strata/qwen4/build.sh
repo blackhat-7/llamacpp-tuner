@@ -35,6 +35,8 @@ NVCC=${NVCC:-$(command -v nvcc || true)}
 JOBS=${JOBS:-$(nproc)}
 PYTHON=${PYTHON:-python3}
 SHARD1=$LCT_HOME/models/unsloth%2FQwen4-35B-A3B-GGUF/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
+# Qwen's 2026-12-07 draft layer (the main weights did not change), as Unsloth's standalone Q8_0 file
+MTP7=$LCT_HOME/models/unsloth%2FQwen4-35B-A3B-GGUF/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
 DATA=$STRATA_DATA/qwen4
 MADE=()
 
@@ -159,6 +161,7 @@ install_file "$HERE/expert-profile-q6kxl.bin" "$DATA/expert-profile-q6kxl.bin" 6
 # 7. The model files, made once from the Hub file with upstream's tools.  Each goes to NAME.part first, so a cut
 # run never leaves a half-made NAME.
 [[ -f $SHARD1 ]] || die "missing $SHARD1; get it with: lct pull unsloth/Qwen4-35B-A3B-GGUF --file UD-Q6_K_XL/${SHARD1##*/}"
+[[ -f $MTP7 ]] || die "missing $MTP7; get it with: lct pull unsloth/Qwen4-35B-A3B-GGUF --file MTP/${MTP7##*/}"
 make_once() {
   local out=$1 tool=$2
   if [[ -e $out ]]; then
@@ -174,6 +177,7 @@ TRUNK=$DATA/qwen4-35b-a3b-q6kxl-trunk40.gguf
 make_once "$TRUNK" qwen4_split_gguf.py --gguf "$SHARD1"
 make_once "$DATA/pack-q6kxl" iq_pack.py --gguf "$TRUNK" --compat-bf16
 make_once "$DATA/mtp-lean" mtp_qwen4_rt.py --gguf "$SHARD1"
+make_once "$DATA/mtp-lean-dec7" mtp_qwen4_rt.py --gguf "$MTP7"
 
 # 8. The run configs.
 render_args=()

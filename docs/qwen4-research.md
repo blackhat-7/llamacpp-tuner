@@ -210,6 +210,47 @@ kernel) is the next big step, est. +5-10%.
 big ones run 15-25% slower on half the GPU: ~0); pinning the server to the P-cores (no gain; generate mode +3%);
 longer drafts (`--spec 5/6`, `--spec-min-p 0.3`: +9% tokens a round, but the 4070's work grows more: 158-159 vs 162).
 
+## Speed round 4 (2026-12-08/09): FP4 claims, Basalt, a new draft layer
+
+Goal (the user's): 2-3x, at least 400 t/s, after a LocalLLaMA post said Qwen4 was trained in FP4 and Basalt runs
+NVFP4 at 500-700 t/s. Adopted: Qwen's retrained draft layer, lossless. Server, 6 runs each, temperature 1: code
+median 227 -> 258 t/s (251-270), prose 152 -> 150 (flat).
+
+**The weights are not FP4.** A 16-value block of the BF16 weights holds ~15.8 distinct magnitudes; FP4 has 8
+(`tmp/scratch/fp4check/bin/fp4grid.py`, ranged reads of the Hub's safetensors). Only the KV cache was trained for
+NVFP4. Community NVFP4 files measure KL ~0.03 against BF16; Basalt's own NVFP4 measures 0.072. So 4-bit weights
+cost quality here, as for any model (the user rejected 4-bit on 2026-12-05).
+
+**What 4-bit would buy** (measured, not adopted): IQ4_XS experts (`llama-quantize` with Unsloth's imatrix, every
+other tensor bit-identical; 19.3 GiB, all on the XTX, no 4070). Replayed prose 161 -> 181 (+12%), code 227 -> 252;
+with the new draft layer 187 / 264. Each extra checked row costs ~0.9 ms instead of ~1.6, so longer drafts pay.
+
+| Replayed (generate mode, `run.sh`, 700 tokens) | prose t/s | code t/s |
+|---|---|---|
+| live: old draft layer, `--spec-min-p 0.5` | 159-161 | 227 |
+| old draft layer, 0.6 | - | 213 |
+| new draft layer, 0.5 / 0.6 / 0.7 | 160 / 168 / 165 | 237 / 237 / - |
+| new draft layer, 0.5, `--spec 3` | 166 | - |
+| 4-bit experts (0.5), old / new draft layer | 181 / 187 | 252 / 264 |
+
+**The new draft layer.** Qwen retrained `blk.40` on 2026-12-07; Unsloth ships it alone as
+`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (the main weights did not change). It drafts longer runs that match. On prose
+those longer windows cost more than they gain at cutoff 0.5; 0.6 stops the weak drafts. Drafting decides only how
+many tokens a round checks, never which token is sampled.
+
+**Where the time goes now.** A verify window is ~1,200-1,500 kernels of 41 kinds. At the 2.08 µs launch floor that
+is 2.5-3 ms of the XTX's 6.3 ms. Bytes are not the limit: a window reads ~2.6-2.9 GB of dense weights plus experts,
+~3 ms at the XTX's bandwidth. A persistent kernel that runs the window's op list with grid barriers would pay
+0.6-0.67 µs a step instead (measured, `tmp/scratch/mk/gbar.hip`, 48-192 blocks). Est. +15-20% for barriers alone,
+more with ops that overlap. 400 t/s prose is out of reach losslessly on this hardware; code near 400 needs the
+persistent kernel and 4-bit.
+
+**Basalt** (`tmp/scratch/basalt-src`, commit `4d6b7283`, read only): ~8 kernels a DeltaNet layer, one persistent
+kernel for the middle of each layer, a hyper-connection queue kernel, a persistent kernel on the second GPU that
+polls host rings with tagged rows (no launch per layer), the shared expert on a side branch, L2 prefetch of the
+next layer, and an adaptive draft window. Its speed comes from NVFP4 on Blackwell plus those launch cuts; the
+launch cuts apply here, the format does not.
+
 ## Answer quality: Forseti's task board
 
 `npm start -- run --models local-qwen4-35b-a3b --tokens 32768` in `~/Documents/projects/forseti`: 25 tasks in three

@@ -254,3 +254,7 @@ Each slot pins 5 GiB of RAM for a 256K chat at start. On 4 slots with 6 chats in
 ## 2026-12-05: `qwen4`'s saved-chat RAM tier is 8 GiB, not 16
 Reading a chat back from the SSD tier needs its size + 2,560 MiB of free RAM, and the engine does not move RAM chats out first. With 16 GiB of RAM chats ~4.4 GiB stayed free: 2 of 3 read-backs failed and those chats were read again in full (94-141 s).
 8 GiB leaves ~12 GiB free, so any 256K chat (~7 GiB) reads back (131K took 2.4 s). More chats wait on the SSD; same tokens. The user's call.
+
+## 2026-12-09: `qwen4` drafts with Qwen's 2026-12-07 draft layer at `--spec-min-p 0.6`
+Unsloth's `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (main weights unchanged) as `mtp-lean-dec7/` (`build.sh`). Server, 6 runs each, temperature 1: code median 227 -> 258 t/s, prose 152 -> 150 (flat). Drafting sets only how many tokens a round checks, never which is sampled.
+0.6, not 0.5: the new layer drafts longer and on prose each extra checked row costs ~1.6 ms; replayed prose 0.5 / 0.6 / 0.7 = 160 / 168 / 165, code the same at 0.5 and 0.6. Rollback: `mtp-lean` at 0.5.

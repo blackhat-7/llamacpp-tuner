@@ -221,10 +221,14 @@ Profiles and vocabulary:
 - **Model:** `lct pull unsloth/Qwen4-35B-A3B-GGUF --file UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf`
   (Hub revision `85a51187`; it also fetches shard 2 and `mmproj-F16.gguf`). sha256: shard 1 `078773c0…`, shard 2
   `537fac73…`, projector `3805de49…` (all match the Hub's LFS oids).
+- **Draft layer:** `lct pull unsloth/Qwen4-35B-A3B-GGUF --file MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.0 GB, sha256
+  `09ee7bbe…`, last changed in Hub commit `00b08184`). Qwen's 2026-12-07 retrain of the draft layer; the main
+  weights did not change. It drafts longer runs that match: code +14% on the server.
 - **Model files,** made once into `$STRATA_DATA/qwen4/` by upstream's tools (skipped when present):
   `qwen4-35b-a3b-q6kxl-trunk40.gguf` (29.5 GB, `qwen4_split_gguf.py`: the 40-layer trunk with the merged tensors
   split; byte slices, no requantizing), `pack-q6kxl/` (`iq_pack.py --compat-bf16`; 302 small tensors rounded to
-  BF16, max error 0.0078), `mtp-lean/` (0.92 GB, `mtp_qwen4_rt.py` with patch 0002: the drafter from `blk.40`).
+  BF16, max error 0.0078), `mtp-lean/` (0.92 GB, `mtp_qwen4_rt.py` with patch 0002: the old drafter from `blk.40`,
+  kept for rollback), `mtp-lean-dec7/` (0.92 GB, the same tool on the draft layer above; the configs use it).
 - **Expert profile** `qwen4/expert-profile-q6kxl.bin` (in git): which experts the cache prefers. Made from the
   routing of two 500-token generations at temperature 1 (a code and a prose prompt, `--dump-routing`) with
   `terminal/tools/make_profile.py --no-base --n-expert 256 --n-layer 40`.
@@ -233,7 +237,7 @@ Profiles and vocabulary:
   (1 slot x 1,048,576) and `strata-qwen4-xtx.json` (the 4-slot config without the 4070, for when a game needs it;
   stop `qwen4` first). The first two use the 4070: `--expert-cache-device1 auto`, `STRATA_NV_HELPER`,
   `STRATA_DISJOINT_ADAPT=1` (the XTX never also caches an expert the 4070 holds). All three: fp16 K/V in pinned RAM with 20,480
-  tokens a layer in VRAM, `--spec 4 --spec-min-p 0.5`, the draft head over the 40,525 tokens of
+  tokens a layer in VRAM, `--spec 4 --spec-min-p 0.6`, the draft head over the 40,525 tokens of
   `terminal/data/draft_vocab_en.bin` (`--mtp-draft-vocab`; only acceptance changes), images on the CPU. All turn
   off two gfx11 defaults: `STRATA_PF_GEMM=0` (long prompts give token 0 only) and `STRATA_HC_Q8=0` (8-bit
   hyper-connection weights: lossy).
