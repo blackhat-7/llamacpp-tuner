@@ -206,6 +206,8 @@ Profiles and vocabulary:
   `STRATA_NV_PSUM=1` needs (the 4070 returns one weighted sum a token: summation order only); `0009` at start, the
   engine moves the draft queue if it shares a command-processor pipe with the verifier's (in ~1 start of 3 it did:
   each small kernel then took ~6x longer).
+- **Patches** `0010`-`0011` (2026-12-09, exact): fewer launches in the attention half of a layer
+  (`STRATA_ATTN_FUSE=63`, HIP only): QSA layers 24+T -> 11 launches, GDN layers 6-7 -> 5. Replayed prose +4.9%.
 - **Launch path** (`qwen4/kmirror.cpp`, `qwen4/selfacq.cpp`): without large BAR, HIP keeps kernel arguments in host
   RAM. `libkmirror-qwen4-<id>.so`, loaded by ROCr as `HSA_TOOLS_LIB` (`KMIRROR=1`), copies them to VRAM once.
   `selfacq.cpp` is an LLVM pass (`-fpass-plugin`) that starts every engine kernel with its own cache invalidation and
@@ -217,7 +219,8 @@ Profiles and vocabulary:
   `terminal/`. It needs `nvcc` (`NVCC=~/cuda-13.4/opt/cuda/bin/nvcc` here) and the system `/usr/bin/g++`.
   Outputs in `$STRATA_DATA/engines/`, named by an id of the patched tree and the two hook sources, so older builds
   stay as rollback: `strata-qwen4-gfx1100-<id>`, `strata-vision-qwen4-<id>`, `libstrata_nvhelper-qwen4-<id>.so`,
-  `libkmirror-qwen4-<id>.so` (now `12cf0c83525e`; before 2026-12-05 the id was the tree's, `3ab8db26dd8f`).
+  `libkmirror-qwen4-<id>.so` (now `bd3cae5c19f6`; `12cf0c83525e` before 2026-12-09; before 2026-12-05 the id was
+  the tree's, `3ab8db26dd8f`).
 - **Model:** `lct pull unsloth/Qwen4-35B-A3B-GGUF --file UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf`
   (Hub revision `85a51187`; it also fetches shard 2 and `mmproj-F16.gguf`). sha256: shard 1 `078773c0…`, shard 2
   `537fac73…`, projector `3805de49…` (all match the Hub's LFS oids).
@@ -240,7 +243,9 @@ Profiles and vocabulary:
   tokens a layer in VRAM, `--spec 4 --spec-min-p 0.6`, the draft head over the 40,525 tokens of
   `terminal/data/draft_vocab_en.bin` (`--mtp-draft-vocab`; only acceptance changes), images on the CPU. All turn
   off two gfx11 defaults: `STRATA_PF_GEMM=0` (long prompts give token 0 only) and `STRATA_HC_Q8=0` (8-bit
-  hyper-connection weights: lossy).
+  hyper-connection weights: lossy). `strata-qwen4.json` reads the 20.3 GiB n-gram table into RAM at start
+  (`--ple-io ram`: ~38 s when the page cache is cold, not locked, so the kernel can still reclaim it); the other two
+  keep `--ple-io mmap`.
 - **Images:** up to 1,024 tokens a picture (`"max_tokens"` in the `vision` section; the reader's CPU default of 300
   shrinks an 832x480 photo). 5 s for a new picture on the CPU, ~1 s when the server has it cached.
 - **First build here** (8 jobs, nice 10): ~2 min from an empty folder (fetch, venv, 156 objects). The CUDA

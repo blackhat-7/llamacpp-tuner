@@ -258,3 +258,7 @@ Reading a chat back from the SSD tier needs its size + 2,560 MiB of free RAM, an
 ## 2026-12-09: `qwen4` drafts with Qwen's 2026-12-07 draft layer at `--spec-min-p 0.6`
 Unsloth's `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (main weights unchanged) as `mtp-lean-dec7/` (`build.sh`). Server, 6 runs each, temperature 1: code median 227 -> 258 t/s, prose 152 -> 150 (flat). Drafting sets only how many tokens a round checks, never which is sampled.
 0.6, not 0.5: the new layer drafts longer and on prose each extra checked row costs ~1.6 ms; replayed prose 0.5 / 0.6 / 0.7 = 160 / 168 / 165, code the same at 0.5 and 0.6. Rollback: `mtp-lean` at 0.5.
+
+## 2026-12-09: `qwen4` fuses attention-half launches (`STRATA_ATTN_FUSE=63`) and reads the n-gram table into RAM
+Patches 0010-0011 (engine `bd3cae5c19f6`): QSA layers 24+T -> 11 launches, GDN layers 6-7 -> 5; window hashes bitwise equal. Server, 6 runs each, temperature 1: code median 257 -> 266 t/s, prose 148 -> 152; replayed prose 166 -> 174.
+`--ple-io ram` reads the 20.3 GiB table in at start (~38 s cold; not locked, so reclaimable): sampled prose 154 -> 161 t/s on a cold page cache. The 2026-10-14 "mmap, not ram" was a stack with an 18 GB side model; `local-qwen4` is qwen4 + embed.

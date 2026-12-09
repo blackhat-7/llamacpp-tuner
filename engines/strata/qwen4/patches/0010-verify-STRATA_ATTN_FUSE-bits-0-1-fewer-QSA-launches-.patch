@@ -1,0 +1,703 @@
+From feb6b525a39bf380740868b72087ceff19a5e8ec Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 03:12:31 +0530
+Subject: [PATCH 10/11] verify: STRATA_ATTN_FUSE bits 0-1, fewer QSA launches
+ per layer (HIP, default off)
+
+Bit 0 (native_qsa_post_project): after the four projections, one launch does
+the K norm + RoPE + K/V append, the queries' split + norm + RoPE, the indexer
+query's norm + RoPE and the indexer's tail snapshot + key append. It replaces
+9 + T launches per QSA layer (T = window rows).
+
+Bit 1 (qsa_decode_attn_gate_q8): the attention merge also writes the gated
+output and its q8_1 blocks, replacing the gate and quantize launches.
+
+Each fused step calls the same device code as its own kernel (qsa_rows.cuh,
+merge_v2_value, q8_1_quantize_warp), so results stay bitwise equal: the window
+hashes of a 200-token greedy replay match the branch point with both bits on.
+---
+ .../strata/kernels/native_qsa_indexer.hpp     | 33 +++++++
+ engine/include/strata/kernels/q8_1_finite.hpp | 19 ++++
+ .../strata/kernels/qsa_decode_attn.hpp        |  7 ++
+ engine/src/core/verify.cpp                    | 75 +++++++++++++--
+ engine/src/kernels/cuda/native_mmvq.cu        |  8 +-
+ engine/src/kernels/cuda/native_qsa_indexer.cu | 71 ++++++++++++++
+ engine/src/kernels/cuda/native_rope.cu        | 56 +----------
+ engine/src/kernels/cuda/qsa.cu                | 14 +--
+ engine/src/kernels/cuda/qsa_decode_attn.cu    | 73 ++++++++++++--
+ engine/src/kernels/cuda/qsa_rows.cuh          | 94 +++++++++++++++++++
+ 10 files changed, 366 insertions(+), 84 deletions(-)
+ create mode 100644 engine/src/kernels/cuda/qsa_rows.cuh
+
+diff --git a/engine/include/strata/kernels/native_qsa_indexer.hpp b/engine/include/strata/kernels/native_qsa_indexer.hpp
+index be2ae65..635dd38 100644
+--- a/engine/include/strata/kernels/native_qsa_indexer.hpp
++++ b/engine/include/strata/kernels/native_qsa_indexer.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "strata/kernels/kv_stream.hpp"
+ #include "strata/kernels/qsa.hpp"
+ #include "strata/kernels/rope_scaling.hpp"
+ 
+@@ -66,4 +67,36 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
+                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& shapes,
+                                             int64_t max_cells, const RopeScaling& scaling, void* stream);
+ 
++// A QSA layer's steps between its projections and its block scores for a window's n rows, in one launch: each K head
++// row normed, rotated and appended to the FP16 K/V pools (and the host copy), each query head split out of its q|gate
++// row, normed and rotated, each indexer query head normed and rotated in place, and the indexer's tail snapshot
++// (when tail_snap is set) and key append.  Each step is the arithmetic of its own launch: native_qsa_rms_norm_rope,
++// kv_append_step and native_qsa_indexer_append_steps with pos_base 0 (positions from steps[t][kStepPos]).
++struct QsaPostProject {
++    int n = 0;
++    const int32_t* steps = nullptr;     // [n][kStepCount]
++    float* kcur = nullptr;              // [n][n_head_kv][head_dim], normed and rotated in place
++    const float* vcur = nullptr;        // [n][n_head_kv][head_dim]
++    const float* k_gamma = nullptr;
++    const int32_t* pos_k = nullptr;     // [n][n_head_kv]
++    uint16_t* k_pool = nullptr;
++    uint16_t* v_pool = nullptr;
++    const int32_t* page_table = nullptr;
++    KvHostPools host;
++    const float* q_full = nullptr;      // [n][n_head][2 head_dim], q then gate
++    float* qcur = nullptr;              // [n][n_head][head_dim]
++    const float* q_gamma = nullptr;
++    const int32_t* pos_q = nullptr;     // [n][n_head]
++    float* q_idx = nullptr;             // [n][idx_n_head][idx_dim], in place
++    const float* qi_gamma = nullptr;
++    const int32_t* pos_i = nullptr;     // [n][idx_n_head]
++    const float* idx_raw = nullptr;     // [n][idx_dim]
++    const float* ik_gamma = nullptr;
++    QsaIndexerBuffers ib;
++    float* tail_snap = nullptr;         // [(idx_block - 1) * idx_dim] or null
++    int64_t max_cells = 0;
++    float epsilon = 0.0f;
++};
++void native_qsa_post_project(const QsaPostProject& a, const QsaShapes& shapes, const RopeScaling& scaling, void* stream);
++
+ } // namespace strata::kernels
+diff --git a/engine/include/strata/kernels/q8_1_finite.hpp b/engine/include/strata/kernels/q8_1_finite.hpp
+index 81022bb..595bca1 100644
+--- a/engine/include/strata/kernels/q8_1_finite.hpp
++++ b/engine/include/strata/kernels/q8_1_finite.hpp
+@@ -47,4 +47,23 @@ __device__ __forceinline__ half2 q8_1_ds(const float d, const float sum) {
+     return make_half2(__float2half(q8_1_finite(d)), __float2half(q8_1_finite(sum)));
+ }
+ 
++// native_quantize_q8_1_kernel's lane: one q8_1 block of 32 values, one per lane of a warp (every lane calls it).  The
++// lane's code goes to qs[lane], the block's d and sum to *ds from lane 0.  xi is taken as a value read from memory: a
++// fused producer's last multiply is not contracted into the block sum, so the bytes are those of the separate launch.
++__device__ __forceinline__ void q8_1_quantize_warp(float xi, int lane, int8_t* qs, half2* ds) {
++#if defined(__HIP_DEVICE_COMPILE__)
++    asm volatile("" : "+v"(xi));
++#elif defined(__CUDA_ARCH__)
++    asm volatile("" : "+f"(xi));
++#endif
++    float amax = fabsf(xi), sum = xi;
++#pragma unroll
++    for (int offset = 16; offset > 0; offset >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset, 32));
++#pragma unroll
++    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, offset, 32);
++    const float d = q8_1_finite(amax / 127.0f);   // #606: the same bits for every finite block
++    qs[lane] = q8_1_quant(xi, d, amax);
++    if (lane == 0) *ds = q8_1_ds(d, sum);
++}
++
+ }  // namespace strata::kernels
+diff --git a/engine/include/strata/kernels/qsa_decode_attn.hpp b/engine/include/strata/kernels/qsa_decode_attn.hpp
+index 815d9a1..bf47269 100644
+--- a/engine/include/strata/kernels/qsa_decode_attn.hpp
++++ b/engine/include/strata/kernels/qsa_decode_attn.hpp
+@@ -66,6 +66,13 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
+ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+ 
++/// qsa_decode_attn_batch followed by native_qsa_gate_apply (gated = attn * sigmoid(gate), the gate being the second half
++/// of each head's q|gate row in q_full [n_q, n_head, 512]) and native_quantize_q8_1 of `gated` into xq, the merge, the
++/// gate and the quantization in one launch.  False, with nothing launched, when the merge is not attn_merge_v2_kernel.
++bool qsa_decode_attn_gate_q8(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
++                             int64_t cap, const QsaShapes& s, float* scratch, float* attn, const float* q_full,
++                             float* gated, void* xq, int64_t n_q, void* stream);
++
+ /// Up to this many queries of different slots in one qsa_decode_attn_slots call.
+ constexpr int kQsaAttnMaxSlots = 8;
+ 
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index b21bde5..8d8f53f 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -203,6 +203,18 @@ inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv
+ // launches it replaces.  Bit 0: STRATA_LFUSE's three there (the shared expert's gate row in the router GEMV, its sigmoid and
+ // scale in the hits combine, gate + up in one launch).  Bit 1: the doorbell and the hits plan in the router top-k's last block.
+ inline int g_ffn_fuse() { static const int v = [] { const char* e = std::getenv("STRATA_FFN_FUSE"); return e != nullptr ? std::atoi(e) : 0; }(); return v; }
++// STRATA_ATTN_FUSE (HIP, the solo window, FP16 KV): fewer launches in the attention halves, each bitwise the launches
++// it replaces (checked on gfx1100 only).  Bit 0: a QSA layer's K norm + RoPE + K/V append, query and indexer-query norm +
++// RoPE, indexer tail snapshot + key append in one launch (native_qsa_post_project).  Bit 1: the QSA attention's merge,
++// output gate and q8_1 quantization in one launch (qsa_decode_attn_gate_q8).
++inline int g_attn_fuse() {
++#if defined(STRATA_USE_HIP)
++    static const int v = [] { const char* e = std::getenv("STRATA_ATTN_FUSE"); return e != nullptr ? std::atoi(e) : 0; }();
++    return v;
++#else
++    return 0;
++#endif
++}
+ // S26 STRATA_QFUSE=1: activation q8_1 images written by their producers (the GDN output norm) - the same bytes
+ // fork F4 (Eddoursul): 2-4 token dense projections read an interleaved copy of the q8_1 activations (bitwise the same
+ // outputs); STRATA_MMVQ_IL=0 keeps native_mmvq's multi-column kernels
+@@ -2710,6 +2722,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     if (!branch(pfork_, cs, side2_, "fork") || !q_chain(side2_)) return false;
+                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the queries' branch could not join"; return false; }
+                 }
++                // STRATA_ATTN_FUSE bit 0: the four projections first, then one launch for the K norm + RoPE + K/V
++                // append, the indexer's tail snapshot + key append and the queries' norm + RoPE (native_qsa_post_project)
++                const bool post_fused = (g_attn_fuse() & 1) && !batch_rec_ && !sidem && !side_proj && !qbr && dec_batch &&
++                                        !g_no_batch_kv && native_qsa_enabled() && native_rope_enabled() && !st.kv_q4 &&
++                                        !st.kv_int8 && !st.kv_hybrid && !st.kv_rot
++#ifdef STRATA_WITH_LOOP
++                                        && !has_qsa_l
++#endif
++                    ;
+                 if (!sidem) idx_key(cs);
+                 stamp(l, 7, grp);
+                 mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+@@ -2722,7 +2743,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                                   LoopTarget::kQsaV, n, cs);
+                 }
+ #endif
+-                if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
++                if (post_fused) {
++                    mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
++                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID,
++                                              N, IQ * ID, n, cs);
++                } else if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
+                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
+                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
+                     fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+@@ -2731,10 +2756,36 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+                 }
+                 stamp(l, 8, grp);
+-                if (!sidem) idx_snap(cs);
++                if (!sidem && !post_fused) idx_snap(cs);
+                 // #783 PR-d (stuchapin909): the window's K/V cells in one launch per pool instead of one per token (a
+                 // batch's rows each have their own K/V, so that case keeps the loop)
+-                if (dec_batch && !g_no_batch_kv && !batch_rec_) {
++                if (post_fused) {
++                    QsaPostProject pp;
++                    pp.n = n;
++                    pp.steps = step_ + tb * kStepCount;
++                    pp.kcur = kcur_ + tb * NKV * HD;
++                    pp.vcur = vcur_ + tb * NKV * HD;
++                    pp.k_gamma = (const float*) wkn->data;
++                    pp.pos_k = pos_k + tb * NKV;
++                    pp.k_pool = st.k_pool;
++                    pp.v_pool = st.v_pool;
++                    pp.page_table = st.page_table;
++                    pp.host = st.host;
++                    pp.q_full = qfull_ + tb * NH * 2 * HD;
++                    pp.qcur = qcur_ + tb * NH * HD;
++                    pp.q_gamma = (const float*) wqn->data;
++                    pp.pos_q = pos_ + tb * NH;
++                    pp.q_idx = qidx_ + tb * IQ * ID;
++                    pp.qi_gamma = (const float*) wiqn->data;
++                    pp.pos_i = pos_i + tb * IQ;
++                    pp.idx_raw = idx_raw + tb * ID;
++                    pp.ik_gamma = (const float*) wikn->data;
++                    pp.ib = QsaIndexerBuffers{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
++                    pp.tail_snap = grp == 0 ? tail_snap_ + (size_t) qi * TS : nullptr;
++                    pp.max_cells = st.max_cells;
++                    pp.epsilon = EPS;
++                    native_qsa_post_project(pp, s, rope_scaling(), cs);
++                } else if (dec_batch && !g_no_batch_kv && !batch_rec_) {
+                     const int32_t* step_b = step_ + tb * kStepCount;
+                     const float* kc_b = kcur_ + tb * NKV * HD;
+                     const float* vc_b = vcur_ + tb * NKV * HD;
+@@ -2793,15 +2844,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     } else
+                         kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kc, vc, s, cs, &st.host);
+                 }
+-                if (!sidem) idx_append(cs);
++                if (!sidem && !post_fused) idx_append(cs);
+                 stamp(l, 9, grp);
+                 if (qbr) {
+                     join(1);   // the indexer query, for the block scores
+-                } else {
++                } else if (!post_fused) {
+                     if (!side_proj && !q_chain(cs)) return false;
+                     if (!sidem) idx_query(cs);
+                 }
+                 stamp(l, 10, grp);
++                bool gated = false;   // attn32_ holds the gated output and xq_ its q8_1 image
+                 if (stream_opt_ok) {
+                     if (!sidem) idx_select(cs);
+                     else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+@@ -2970,11 +3022,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                                                           (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
+                 {
+                 strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
++                // STRATA_ATTN_FUSE bit 1: the merge also writes the gated output and its q8_1 image (the gate and the
++                // quantization below)
++                gated = (g_attn_fuse() & 2) && native_qsa_enabled() && !st.kv_rot && !st.kv_hybrid &&
++                        qsa_decode_attn_gate_q8(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
++                                                step_ + tb * kStepCount, cap_, s,
++                                                attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD,
++                                                qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD, xq_, n, cs);
++                if (!gated)
+                 qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
+                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                 }
+                 }
+                 stamp(l, 13, grp);
++                if (!gated) {
+                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+                 if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
+                                               (int) (n * NH), (int) HD, cs);
+@@ -2986,8 +3047,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     else
+                         qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
+                 }
++                }
+                 stamp(l, 14, grp);
+-                quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
++                if (gated) il_ready = false;
++                else quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
+ #ifdef STRATA_WITH_LOOP
+                 if (has_qsa_l)
+diff --git a/engine/src/kernels/cuda/native_mmvq.cu b/engine/src/kernels/cuda/native_mmvq.cu
+index 476ffaf..ea0b073 100644
+--- a/engine/src/kernels/cuda/native_mmvq.cu
++++ b/engine/src/kernels/cuda/native_mmvq.cu
+@@ -171,13 +171,7 @@ __global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n
+     pdl_wait();
+     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
+-    const float xi = x[i];
+-    const float amax = warp_max(fabsf(xi));
+-    const float sum = warp_sum(xi);
+-    const float d = q8_1_finite(amax / 127.0f);   // #606: q8_1_finite.hpp - the same bits for every finite block
+-    const int8_t q = q8_1_quant(xi, d, amax);
+-    y[i / Q8K].qs[i % Q8K] = q;
+-    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
++    q8_1_quantize_warp(x[i], i % Q8K, y[i / Q8K].qs, &y[i / Q8K].ds);
+ }
+ 
+ __launch_bounds__(QUANT_THREADS, 1)
+diff --git a/engine/src/kernels/cuda/native_qsa_indexer.cu b/engine/src/kernels/cuda/native_qsa_indexer.cu
+index 1ec1993..d55ace1 100644
+--- a/engine/src/kernels/cuda/native_qsa_indexer.cu
++++ b/engine/src/kernels/cuda/native_qsa_indexer.cu
+@@ -22,6 +22,7 @@
+ #include "strata/core/geometry.hpp"
+ #include "strata/kernels/mrope.hpp"
+ #include "strata/kernels/qsa_batch_check.hpp"
++#include "qsa_rows.cuh"
+ #include <cuda_runtime.h>
+ #include <cuda_fp16.h>
+ #include <atomic>
+@@ -146,6 +147,51 @@ __global__ void append_layers(const float* __restrict__ raw0, long long raw_stri
+                      L.dead[i], L.pooled[i], L.block_pos[i], max_cells, theta_scale, freq_scale, corr_low, corr_high,
+                      ext_factor, mscale, mtab, rt);
+ }
++// native_qsa_post_project: block 0 is the indexer (the tail snapshot, then the key append), then one block per K head
++// row, query head row and indexer query head row, in that order.
++template <bool TAB>
++__global__ void __launch_bounds__(THREADS) post_project(QsaPostProject a, int head_dim, int kv_heads, int n_head,
++                                                        int page_size, float theta_scale, float freq_scale,
++                                                        float corr_low, float corr_high, float ext_factor, float mscale,
++                                                        const int32_t* __restrict__ mtab, RopeTab rt) {
++    int b = (int) blockIdx.x;
++    if (b == 0) {
++        if (a.tail_snap != nullptr) {
++            for (int j = threadIdx.x; j < (R - 1) * D; j += THREADS) a.tail_snap[j] = a.ib.tail[j];
++            __syncthreads();
++        }
++        append_body<TAB>(a.idx_raw, a.steps + kStepPos, kStepCount, a.n, 0, a.ik_gamma, a.epsilon, a.ib.tail, a.ib.dead,
++                         a.ib.pooled, a.ib.block_pos, (int) a.max_cells, theta_scale, freq_scale, corr_low, corr_high,
++                         ext_factor, mscale, mtab, rt);
++        return;
++    }
++    b -= 1;
++    if (b < a.n * kv_heads) {
++        const int t = b / kv_heads, h = b - t * kv_heads;
++        float* k = a.kcur + (std::size_t) b * head_dim;
++        const float* v = a.vcur + (std::size_t) b * head_dim;
++        const long long pos = (long long) a.steps[t * kStepCount + kStepPos];
++        qsa_rows::norm_rope_row<TAB>(k, a.k_gamma, head_dim, ROT, a.epsilon, theta_scale, freq_scale, corr_low,
++                                     corr_high, ext_factor, mscale, a.pos_k[b], mtab, rt, [&](int col, float x) {
++                                         k[col] = x;
++                                         qsa_rows::kv_append_value(a.k_pool, a.v_pool, a.page_table, pos, h, col, x,
++                                                                   v[col], kv_heads, head_dim, page_size, a.host);
++                                     });
++        return;
++    }
++    b -= a.n * kv_heads;
++    if (b < a.n * n_head) {
++        float* q = a.qcur + (std::size_t) b * head_dim;
++        qsa_rows::norm_rope_row<TAB>(a.q_full + (std::size_t) b * 2 * head_dim, a.q_gamma, head_dim, ROT, a.epsilon,
++                                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, a.pos_q[b], mtab,
++                                     rt, [&](int col, float x) { q[col] = x; });
++        return;
++    }
++    b -= a.n * n_head;
++    float* qi = a.q_idx + (std::size_t) b * D;
++    qsa_rows::norm_rope_row<TAB>(qi, a.qi_gamma, D, ROT, a.epsilon, theta_scale, freq_scale, corr_low, corr_high,
++                                 ext_factor, mscale, a.pos_i[b], mtab, rt, [&](int col, float x) { qi[col] = x; });
++}
+ // ---- C-2: the batched append.  The pooled key of a completed block b (its last cell pos = 4b+3), computed with
+ // the single append's arithmetic: keys rounded through F16, summed tail[0]+tail[1]+tail[2]+incoming in that order,
+ // the RMS norm, gamma, the rotation at pos_base + 4b.  `k(j)` is the key of the block's cell j: a row of this batch
+@@ -338,6 +384,31 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
+                                const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream) {
+     native_qsa_indexer_append_steps(raw, relative_pos_device, 0, 1, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream);
+ }
++void native_qsa_post_project(const QsaPostProject& a, const QsaShapes& s, const RopeScaling& scaling, void* stream) {
++    if (a.n <= 0) return;
++    if (!stream || (s.head_dim != 128 && s.head_dim != 256) || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT ||
++        s.idx_n_head < 1 || s.n_head_kv < 1 || s.page_size < 1 || a.max_cells < 1 || a.max_cells > INT32_MAX ||
++        !std::isfinite(a.epsilon) || a.epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr ||
++        !a.steps || !a.kcur || !a.vcur || !a.k_gamma || !a.pos_k || !a.k_pool || !a.v_pool || !a.page_table ||
++        !a.q_full || !a.qcur || !a.q_gamma || !a.pos_q || !a.q_idx || !a.qi_gamma || !a.pos_i || !a.idx_raw ||
++        !a.ik_gamma || !a.ib.tail || !a.ib.dead || !a.ib.pooled || !a.ib.block_pos)
++        throw std::invalid_argument("native_qsa_post_project: unsupported geometry or missing buffers");
++    const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
++    const RopeKernelArgs k = scaling.kernel_args(ROT);
++    const RopeTab rt = rope_table_for(scaling);
++    const unsigned grid = unsigned(1 + a.n * (s.n_head_kv + s.n_head + s.idx_n_head));
++    const cudaStream_t st = static_cast<cudaStream_t>(stream);
++    if (rt.cos != nullptr)
++        post_project<true><<<grid, THREADS, 0, st>>>(a, (int) s.head_dim, (int) s.n_head_kv, (int) s.n_head,
++            (int) s.page_size, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
++            k.attn_factor, mrope_table(), rt);
++    else
++        post_project<false><<<grid, THREADS, 0, st>>>(a, (int) s.head_dim, (int) s.n_head_kv, (int) s.n_head,
++            (int) s.page_size, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
++            k.attn_factor, mrope_table(), rt);
++    const auto error = cudaGetLastError();
++    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
++}
+ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
+                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
+                                      const RopeScaling& scaling, void* stream) {
+diff --git a/engine/src/kernels/cuda/native_rope.cu b/engine/src/kernels/cuda/native_rope.cu
+index 000a3e1..e4b2ce0 100644
+--- a/engine/src/kernels/cuda/native_rope.cu
++++ b/engine/src/kernels/cuda/native_rope.cu
+@@ -24,6 +24,7 @@
+ // SOFTWARE.
+ #include "strata/kernels/native_rope.hpp"
+ #include "strata/kernels/mrope.hpp"
++#include "qsa_rows.cuh"
+ #include <cuda_runtime.h>
+ #include <atomic>
+ #include <cmath>
+@@ -73,60 +74,11 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
+                                  float freq_scale, float corr_low, float corr_high,
+                                  float ext_factor, float mscale, const int* positions,
+                                  const int32_t* mtab, RopeTab rt) {
+-    const int tid = threadIdx.x;
+     const int row = blockIdx.x;
+-    const float* in_row = x + size_t(row) * in_stride;
+     float* out_row = out + size_t(row) * n_cols;
+-    float partial = 0.0f;
+-    for (size_t col = tid; col < size_t(n_cols); col += 256) {
+-        const float xv = in_row[col];
+-        partial += xv * xv;
+-    }
+-    const int half_rot = n_rot / 2;
+-    const float x_tid = tid < n_cols ? in_row[tid] : 0.0f;
+-    const float x_hi  = tid < half_rot ? in_row[tid + half_rot] : 0.0f;
+-    __shared__ float sums[32];
+-#pragma unroll
+-    for (int offset = 16; offset; offset >>= 1)
+-        partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
+-    const int lane = tid % 32;
+-    if (lane == 0) sums[tid / 32] = partial;
+-    __syncthreads();
+-    partial = lane < 256 / 32 ? sums[lane] : 0.0f;
+-#pragma unroll
+-    for (int offset = 16; offset; offset >>= 1)
+-        partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
+-    const float mean = partial / n_cols;
+-    const float scale = rsqrtf(mean + epsilon);
+-    if (tid >= n_rot && tid < n_cols) {
+-        out_row[tid] = (scale * x_tid) * gamma[tid];
+-    } else if (tid < half_rot) {
+-        const int pair = tid;
+-        float a = (scale * x_tid) * gamma[pair];
+-        float b = (scale * x_hi) * gamma[pair + half_rot];
+-#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+-        asm volatile("mov.f32 %0, %1;" : "=f"(a) : "f"(a));
+-        asm volatile("mov.f32 %0, %1;" : "=f"(b) : "f"(b));
+-#endif
+-        float c, s;
+-        if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, positions[row], pair), pair, c, s))) {
+-            const float theta_extrap = mrope_pos(mtab, positions[row], pair) * powf(theta_scale, float(pair));
+-            rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
+-        }
+-        float bs = b * s;
+-        float bc = b * c;
+-#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+-        asm volatile("mov.f32 %0, %1;" : "=f"(bs) : "f"(bs));
+-        asm volatile("mov.f32 %0, %1;" : "=f"(bc) : "f"(bc));
+-#endif
+-        out_row[pair] = fmaf(a, c, -bs);
+-#if defined(__HIP_DEVICE_COMPILE__)
+-        // HIP contracts apply's `a * s + b * c` as fma(b, c, a * s); match it (rope_parity check 6)
+-        out_row[pair + half_rot] = fmaf(b, c, a * s);
+-#else
+-        out_row[pair + half_rot] = fmaf(a, s, bc);
+-#endif
+-    }
++    qsa_rows::norm_rope_row<TAB>(x + size_t(row) * in_stride, gamma, n_cols, n_rot, epsilon, theta_scale, freq_scale,
++                                 corr_low, corr_high, ext_factor, mscale, positions[row], mtab, rt,
++                                 [&](int col, float v) { out_row[col] = v; });
+ }
+ }
+ // one table per device (a layer split runs the rope kernels on several): set and read for the current device
+diff --git a/engine/src/kernels/cuda/qsa.cu b/engine/src/kernels/cuda/qsa.cu
+index a635e81..2145d62 100644
+--- a/engine/src/kernels/cuda/qsa.cu
++++ b/engine/src/kernels/cuda/qsa.cu
+@@ -47,6 +47,7 @@
+ #include "strata/kernels/kv_stream.hpp"
+ #include "strata/kernels/rope.hpp"
+ #include "strata/kernels/mrope.hpp"
++#include "qsa_rows.cuh"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -127,19 +128,8 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= kv_heads * head_dim) return;
+     const int h = i / head_dim, d = i - h * head_dim;
+-    // `[page][kv_head][page_size][head_dim]`: one head's consecutive cells are contiguous inside a page.
+     // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident.
+-    const long long page = (long long) table[pos / page_size];
+-    if (page >= 0) {
+-        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+-        k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
+-        v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+-    }
+-    if (host.k_pool != nullptr) {
+-        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+-        host.k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
+-        host.v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+-    }
++    qsa_rows::kv_append_value(k_pool, v_pool, table, pos, h, d, kcur[i], vcur[i], kv_heads, head_dim, page_size, host);
+ }
+ 
+ // ================= 2. indexer_key_append =================
+diff --git a/engine/src/kernels/cuda/qsa_decode_attn.cu b/engine/src/kernels/cuda/qsa_decode_attn.cu
+index 2b9a314..d377e85 100644
+--- a/engine/src/kernels/cuda/qsa_decode_attn.cu
++++ b/engine/src/kernels/cuda/qsa_decode_attn.cu
+@@ -5,6 +5,7 @@
+ #include "strata/core/geometry.hpp"
+ #include "strata/kernels/kv_q8.hpp"
+ #include "strata/kernels/kv_q4.hpp"
++#include "strata/kernels/q8_1_finite.hpp"
+ #if defined(STRATA_HIP_GFX906)
+ #include "strata/kernels/gfx_arch.hpp"
+ #endif
+@@ -847,16 +848,14 @@ __device__ __forceinline__ void merge_sum_block(const float* __restrict__ pm, co
+     }
+ }
+ 
++// attn_merge_v2_kernel's output: channel d = threadIdx.x of query head h = blockIdx.x of query row blockIdx.y
+ template <int U>
+-__global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* __restrict__ part_acc,
+-                                                           const float* __restrict__ part_m,
+-                                                           const float* __restrict__ part_l, int n_chunks,
+-                                                           const int32_t* __restrict__ steps,
+-                                                           float* __restrict__ attn, long long scratch_stride = 0) {
++__device__ __forceinline__ float merge_v2_value(const float* __restrict__ part_acc, const float* __restrict__ part_m,
++                                                const float* __restrict__ part_l, int n_chunks,
++                                                const int32_t* __restrict__ steps, long long scratch_stride) {
+     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
+     part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
+     part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
+-    attn += (size_t) blockIdx.y * (size_t) gridDim.x * HD;
+     // the step record the chunk kernel read for this query (attn_chunk_kernel: step + blockIdx.z * kStepCount)
+     const int width = __ldg(steps + (size_t) blockIdx.y * kStepCount + kStepWidth);
+     const int n_act = width > 0 ? min(n_chunks, (width - 1) / CHUNK + 1) : 0;
+@@ -875,7 +874,41 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* __restri
+     float L = 0.0f, acc = 0.0f;
+     for (int c0 = 0; c0 < n_full; c0 += U) merge_sum_block<U, false>(pm, pl, pa, c0, n_act, M, L, acc);
+     if (n_full < n_act) merge_sum_block<U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
+-    attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
++    return L > 0.0f ? acc / L : 0.0f;
++}
++
++template <int U>
++__global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* __restrict__ part_acc,
++                                                           const float* __restrict__ part_m,
++                                                           const float* __restrict__ part_l, int n_chunks,
++                                                           const int32_t* __restrict__ steps,
++                                                           float* __restrict__ attn, long long scratch_stride = 0) {
++    attn[((size_t) blockIdx.y * gridDim.x + blockIdx.x) * HD + threadIdx.x] =
++        merge_v2_value<U>(part_acc, part_m, part_l, n_chunks, steps, scratch_stride);
++}
++
++struct Q81 {   // block_q8_1
++    half2 ds;
++    int8_t qs[32];
++};
++
++// attn_merge_v2_kernel, then the same element's native_qsa_gate_apply (attn * sigmoid(gate), the gate being the second
++// half of the query's q|gate row) into `gated` and its native_quantize_q8_1_kernel lane into `xq`: one launch for three
++template <int U>
++__global__ void __launch_bounds__(HD) attn_merge_gate_q8_kernel(const float* __restrict__ part_acc,
++                                                                const float* __restrict__ part_m,
++                                                                const float* __restrict__ part_l, int n_chunks,
++                                                                const int32_t* __restrict__ steps, long long scratch_stride,
++                                                                float* __restrict__ attn, const float* __restrict__ q_full,
++                                                                float* __restrict__ gated, Q81* __restrict__ xq) {
++    const float value = merge_v2_value<U>(part_acc, part_m, part_l, n_chunks, steps, scratch_stride);
++    const size_t head = (size_t) blockIdx.y * gridDim.x + blockIdx.x, i = head * HD + threadIdx.x;
++    attn[i] = value;
++    const float raw = q_full[head * 2 * HD + HD + threadIdx.x];
++    const float sigmoid = 1.0f / (1.0f + expf(-raw));
++    const float g = value * sigmoid;
++    gated[i] = g;
++    q8_1_quantize_warp(g, (int) (i % 32), xq[i / 32].qs, &xq[i / 32].ds);
+ }
+ 
+ #if defined(STRATA_HIP_GFX906)
+@@ -1160,6 +1193,32 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
+     }
+ }
+ 
++bool qsa_decode_attn_gate_q8(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
++                             int64_t cap, const QsaShapes& s, float* scratch, float* attn, const float* q_full,
++                             float* gated, void* xq, int64_t n_q, void* stream) {
++    if (n_q <= 0) return true;
++    if (attn_merge_v2() != 1) return false;
++    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
++        !pools.page_table || !q_full || !gated || !xq || n_q > 65535) {
++        std::fprintf(stderr, "qsa_decode_attn_gate_q8: unsupported geometry or missing buffers\n");
++        std::exit(1);
++    }
++    cudaStream_t st = (cudaStream_t) stream;
++    launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
++    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
++    const float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
++    const float* part_l = part_m + (size_t) n_chunks * s.n_head;
++    attn_merge_gate_q8_kernel<kMergeU><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(
++        scratch, part_m, part_l, n_chunks, steps, (long long) qsa_decode_attn_scratch_floats(cap, s), attn, q_full, gated,
++        static_cast<Q81*>(xq));
++    const cudaError_t e = cudaGetLastError();
++    if (e != cudaSuccess) {
++        std::fprintf(stderr, "qsa_decode_attn_gate_q8: %s\n", cudaGetErrorString(e));
++        std::exit(1);
++    }
++    return true;
++}
++
+ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+     if (n_q <= 0) return true;
+diff --git a/engine/src/kernels/cuda/qsa_rows.cuh b/engine/src/kernels/cuda/qsa_rows.cuh
+new file mode 100644
+index 0000000..6a2364e
+--- /dev/null
++++ b/engine/src/kernels/cuda/qsa_rows.cuh
+@@ -0,0 +1,94 @@
++// Per-row bodies of the QSA layer's small kernels, shared by those kernels and by the fused post-projection launch
++// (native_qsa_indexer.cu, qsa_post_project): one source, so the fused launch computes what the separate ones do.
++#pragma once
++
++#include <cuda_runtime.h>
++#include <cstdint>
++
++#include "strata/kernels/f16_bits.hpp"
++#include "strata/kernels/kv_stream.hpp"
++#include "strata/kernels/mrope.hpp"
++
++namespace strata::kernels::qsa_rows {
++
++// native_qsa_rms_norm_rope's row (256 threads): the RMS norm with gamma, then the NeoX RoPE of the first n_rot columns.
++// `store(col, value)` writes the outputs: thread c column c for c >= n_rot, thread p < n_rot / 2 columns p and
++// p + n_rot / 2.  All reads of `in_row` precede the block barrier, so the output may alias the input.
++template <bool TAB, class Store>
++__device__ __forceinline__ void norm_rope_row(const float* in_row, const float* __restrict__ gamma, int n_cols, int n_rot,
++                                              float epsilon, float theta_scale, float freq_scale, float corr_low,
++                                              float corr_high, float ext_factor, float mscale, int position,
++                                              const int32_t* mtab, const RopeTab& rt, Store store) {
++    const int tid = threadIdx.x;
++    float partial = 0.0f;
++    for (size_t col = tid; col < size_t(n_cols); col += 256) {
++        const float xv = in_row[col];
++        partial += xv * xv;
++    }
++    const int half_rot = n_rot / 2;
++    const float x_tid = tid < n_cols ? in_row[tid] : 0.0f;
++    const float x_hi  = tid < half_rot ? in_row[tid + half_rot] : 0.0f;
++    __shared__ float sums[32];
++#pragma unroll
++    for (int offset = 16; offset; offset >>= 1)
++        partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
++    const int lane = tid % 32;
++    if (lane == 0) sums[tid / 32] = partial;
++    __syncthreads();
++    partial = lane < 256 / 32 ? sums[lane] : 0.0f;
++#pragma unroll
++    for (int offset = 16; offset; offset >>= 1)
++        partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
++    const float mean = partial / n_cols;
++    const float scale = rsqrtf(mean + epsilon);
++    if (tid >= n_rot && tid < n_cols) {
++        store(tid, (scale * x_tid) * gamma[tid]);
++    } else if (tid < half_rot) {
++        const int pair = tid;
++        float a = (scale * x_tid) * gamma[pair];
++        float b = (scale * x_hi) * gamma[pair + half_rot];
++#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
++        asm volatile("mov.f32 %0, %1;" : "=f"(a) : "f"(a));
++        asm volatile("mov.f32 %0, %1;" : "=f"(b) : "f"(b));
++#endif
++        float c, s;
++        if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, position, pair), pair, c, s))) {
++            const float theta_extrap = mrope_pos(mtab, position, pair) * powf(theta_scale, float(pair));
++            rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
++        }
++        float bs = b * s;
++        float bc = b * c;
++#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
++        asm volatile("mov.f32 %0, %1;" : "=f"(bs) : "f"(bs));
++        asm volatile("mov.f32 %0, %1;" : "=f"(bc) : "f"(bc));
++#endif
++        store(pair, fmaf(a, c, -bs));
++#if defined(__HIP_DEVICE_COMPILE__)
++        // HIP contracts apply's `a * s + b * c` as fma(b, c, a * s); match it (rope_parity check 6)
++        store(pair + half_rot, fmaf(b, c, a * s));
++#else
++        store(pair + half_rot, fmaf(a, s, bc));
++#endif
++    }
++}
++
++// kv_append_kernel's element: dim d of K/V head h of the cell at `pos`, as FP16, into the paged pools
++// `[page][kv_head][page_size][head_dim]` if its block is resident, and into the host copy (identity layout) if any.
++__device__ __forceinline__ void kv_append_value(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
++                                                const int32_t* __restrict__ table, long long pos, int h, int d, float k,
++                                                float v, int kv_heads, int head_dim, int page_size,
++                                                const KvHostPools& host) {
++    const long long page = (long long) table[pos / page_size];
++    if (page >= 0) {
++        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
++        k_pool[row * head_dim + d] = f16_from_f32(k);
++        v_pool[row * head_dim + d] = f16_from_f32(v);
++    }
++    if (host.k_pool != nullptr) {
++        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
++        host.k_pool[row * head_dim + d] = f16_from_f32(k);
++        host.v_pool[row * head_dim + d] = f16_from_f32(v);
++    }
++}
++
++}  // namespace strata::kernels::qsa_rows
+-- 
+2.56.0
+

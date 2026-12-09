@@ -1,0 +1,693 @@
+From 24a0a3391ce953d77ef1c2e667e039e3fa31d344 Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 03:26:07 +0530
+Subject: [PATCH 11/11] verify: STRATA_ATTN_FUSE bits 2-5, one projection
+ launch per mixer (HIP, default off)
+
+Bit 2: the GDN qkv and z projections run as one packed Q8_0 launch
+(native_q8_0_mmvq_segs: rows of up to 3 weights in one persistent grid).
+Bit 3 (with bit 0): the QSA q, k and v projections run as one segs launch.
+Bit 4 (with bit 0): the indexer's q and k bf16 projections run as one launch
+(bf16_gemv_fp32_mmvf_multi2; the k rows ride the rows kernel's aux slot).
+Bit 5: the split GDN recurrence does the output norm, gate and q8_1 store in
+the last-finishing block of each head (gdn_cnt_ counters, reset by that
+block), so the separate gdn_out_norm launch goes away for every T.
+
+Each segment and the norm tail call the same row code as the kernels they
+replace (q8_0_packed_row, the mmvf row loops, gdn_out_norm_value), so the
+window hashes of a 200-token greedy replay stay bitwise equal to the branch
+point with STRATA_ATTN_FUSE=63, and with the switch off.
+---
+ engine/include/strata/core/verify.hpp         |   1 +
+ engine/include/strata/kernels/bf16_gemv.hpp   |   7 +
+ engine/include/strata/kernels/native_mmvq.hpp |  11 ++
+ .../include/strata/kernels/verify_kernels.hpp |   5 +-
+ engine/src/core/verify.cpp                    |  60 ++++--
+ engine/src/kernels/cuda/native_bf16.cu        |  84 ++++++--
+ engine/src/kernels/cuda/native_mmvq.cu        | 181 +++++++++++++-----
+ engine/src/kernels/cuda/verify_kernels.cu     |  64 +++++--
+ 8 files changed, 329 insertions(+), 84 deletions(-)
+
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index d8b2952..212adec 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -882,6 +882,7 @@ private:
+     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns
+     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
+     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
++    unsigned* gdn_cnt_ = nullptr;   // per GDN layer, h_v zeroed counters (STRATA_ATTN_FUSE bit 5)
+     float *z_ = nullptr, *y_ = nullptr, *y_dummy_ = nullptr;
+     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
+     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
+diff --git a/engine/include/strata/kernels/bf16_gemv.hpp b/engine/include/strata/kernels/bf16_gemv.hpp
+index 19c4207..a4e1e11 100644
+--- a/engine/include/strata/kernels/bf16_gemv.hpp
++++ b/engine/include/strata/kernels/bf16_gemv.hpp
+@@ -66,5 +66,12 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
+ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
+                                    int64_t ldy_aux, void* stream);
++/// STRATA_ATTN_FUSE: bf16_gemv_fp32_mmvf_multi of two matrices that read the same rows x, (w, y, ldy, n_out) and
++/// (w2, y2, ldy2, n_out2), in one launch, every output bitwise the two calls'.  Returns false (nothing launched) where
++/// a call would take another kernel than the one-row kernel (1 row) or the rows kernel (2-8 rows, STRATA_MMVF_ROWS=1,
++/// n_out and n_out2 >= 64).
++bool bf16_gemv_fp32_mmvf_multi2(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_out,
++                                const uint16_t* w2, float* y2, int64_t ldy2, int64_t n_out2, int64_t n_in, int n_tok,
++                                void* stream);
+ 
+ }  // namespace strata::kernels
+diff --git a/engine/include/strata/kernels/native_mmvq.hpp b/engine/include/strata/kernels/native_mmvq.hpp
+index a5a47c9..b2e398d 100644
+--- a/engine/include/strata/kernels/native_mmvq.hpp
++++ b/engine/include/strata/kernels/native_mmvq.hpp
+@@ -115,6 +115,17 @@ bool native_q8_0_inplace_enabled();
+ bool native_q8_0_inplace_eligible(int n_in, int n_out);
+ bool native_q8_0_packed_lookup(const void* gguf_weights, const int8_t** qs, const void** d_half,
+                                int* n_in, int* n_out);
++/// The native_q8_0_mmvq calls of up to kQ8Segs Q8_0 matrices that read the same q8_1 input, as one launch of the
++/// packed kernel's rows (STRATA_ATTN_FUSE): a registered matrix's rows read its planes, any other's its GGUF blocks with
++/// the same per-row code, so every output is bitwise its own call's.  False, with nothing launched, where some call
++/// would take another kernel (packing off, an n_in the packed kernel does not take, 8+ columns).
++struct Q8MmvqSeg {
++    const void* weights;   // the GGUF-layout device pointer native_q8_0_mmvq takes
++    float* y;              // [ncols][n_out]
++    int n_out;
++};
++constexpr int kQ8Segs = 3;
++bool native_q8_0_mmvq_segs(const Q8MmvqSeg* segs, int n_segs, const void* x_q8_1, int n_in, int ncols, void* stream);
+ /// STRATA_Q8_SM60=1 (opt-in, Pascal GP100): every Q8_0 dense matrix is packed as above whatever its shape, and the
+ /// Q8_0 decode GEMVs run a kernel written for compute capability 6.0 (q8_sm60.cuh; not bitwise the exact kernels).
+ /// native_q8_0_sm60_pack packs a device matrix here (the head) and owns the copy until native_q8_0_sm60_release;
+diff --git a/engine/include/strata/kernels/verify_kernels.hpp b/engine/include/strata/kernels/verify_kernels.hpp
+index 3a42b6c..6da8e62 100644
+--- a/engine/include/strata/kernels/verify_kernels.hpp
++++ b/engine/include/strata/kernels/verify_kernels.hpp
+@@ -62,9 +62,12 @@ struct GdnGroups {
+ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
+                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
+                           void* stream);
++/// norm_cnt (STRATA_ATTN_FUSE, h_v zeroed words this call may use, left zeroed): where the window takes the split
++/// recurrence with outputs (STRATA_GDN_SPLIT, 2+ output rows), its output norm runs in the recurrence's launch.
+ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+-                         const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
++                         const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr,
++                         unsigned* norm_cnt = nullptr);
+ /// The commit of `n_layers` GDN layers in two launches (engine-latency): layer i's conv history is
+ /// `state + i * state_stride + conv_off` and its qkv rows `qkv + i * qkv_stride`, as gdn_conv_commit; its recurrence
+ /// state `state + i * state_stride` over the first *n_keep rows of `h + i * h_stride` / `gate|beta + i * gb_stride`, as
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 8d8f53f..6005969 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -206,7 +206,10 @@ inline int g_ffn_fuse() { static const int v = [] { const char* e = std::getenv(
+ // STRATA_ATTN_FUSE (HIP, the solo window, FP16 KV): fewer launches in the attention halves, each bitwise the launches
+ // it replaces (checked on gfx1100 only).  Bit 0: a QSA layer's K norm + RoPE + K/V append, query and indexer-query norm +
+ // RoPE, indexer tail snapshot + key append in one launch (native_qsa_post_project).  Bit 1: the QSA attention's merge,
+-// output gate and q8_1 quantization in one launch (qsa_decode_attn_gate_q8).
++// output gate and q8_1 quantization in one launch (qsa_decode_attn_gate_q8).  Bit 2: a GDN layer's qkv and gate
++// projections in one launch (native_q8_0_mmvq_segs).  With bit 0, bit 3: the QSA q, k and v projections in one launch;
++// bit 4: the two indexer projections in one launch (bf16_gemv_fp32_mmvf_multi2).  Bit 5: a GDN layer's output norm in
++// its split recurrence's launch (gdn_step_norm_multi's norm_cnt).
+ inline int g_attn_fuse() {
+ #if defined(STRATA_USE_HIP)
+     static const int v = [] { const char* e = std::getenv("STRATA_ATTN_FUSE"); return e != nullptr ? std::atoi(e) : 0; }();
+@@ -1322,6 +1325,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+         xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, std::max(4, qcols)));   // 147-verify: 5-8 columns too
+         qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
+         gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
++        gdn_cnt_ = b.take<unsigned>(nG * HV);
+         z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); y_dummy_ = b.take<float>(T * ZV);
+         qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
+         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
+@@ -2264,11 +2268,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) sidem, (long) side_proj, (long) br);
+ #endif
+                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
++                // STRATA_ATTN_FUSE bit 2: the gate projection z beside qkv, in its launch (z is read only by the recurrence)
+ #ifdef STRATA_WITH_LOOP
+-                if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
++                const bool qkvz_on = (g_attn_fuse() & 4) && !gdn_side_proj && !gdn_br && !has_gdn_l;
++#else
++                const bool qkvz_on = (g_attn_fuse() & 4) && !side_proj && !br;
++#endif
++                bool qkvz = false;
++                if (qkvz_on && wqkv->native_type == 8 && wg->native_type == 8) {
++                    const strata::kernels::Q8MmvqSeg sg[2] = {{wqkv->native_data, qkv + (size_t) tb * C, (int) C},
++                                                              {wg->native_data, z_ + (size_t) tb * ZV, (int) ZV}};
++                    qkvz = strata::kernels::native_q8_0_mmvq_segs(sg, 2, xq_, (int) N, n, cs);
++                }
++#ifdef STRATA_WITH_LOOP
++                if (!gdn_side_proj && !qkvz) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
+ #else
+-                if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
++                if (!side_proj && !qkvz) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+ #endif
+                 stamp(l, 2, grp);
+                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
+@@ -2319,10 +2335,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                              n, cs);
+                 stamp(l, 4, grp);
+ #ifdef STRATA_WITH_LOOP
+-                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
++                if (!gdn_side_proj && !qkvz) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                 if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
+ #else
+-                if (!side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
++                if (!side_proj && !qkvz) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+ #endif
+                 stamp(l, 5, grp);
+ #ifdef STRATA_WITH_LOOP
+@@ -2371,7 +2387,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     }
+                 } else
+                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
++                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr,
++                                    (g_attn_fuse() & 32) ? gdn_cnt_ + (size_t) gi * HV : nullptr);
+                 stamp(l, 6, grp);
+                 // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
+                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
+@@ -2731,10 +2748,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                                         && !has_qsa_l
+ #endif
+                     ;
+-                if (!sidem) idx_key(cs);
++                // with bit 0: bit 3, the q, k and v projections in one launch; bit 4, the indexer's two in one
++                const bool idx_pair = post_fused && (g_attn_fuse() & 16);
++                bool qkv_one = false;
++                if (!sidem && !idx_pair) idx_key(cs);
+                 stamp(l, 7, grp);
+-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
++                if (post_fused && (g_attn_fuse() & 8) && wq->native_type == 8 && wk->native_type == 8 &&
++                    wv->native_type == 8) {
++                    const strata::kernels::Q8MmvqSeg sg[3] = {
++                        {wq->native_data, qfull_ + tb * NH * 2 * HD, (int) (NH * 2 * HD)},
++                        {wk->native_data, kcur_ + tb * NKV * HD, (int) (NKV * HD)},
++                        {wv->native_data, vcur_ + tb * NKV * HD, (int) (NKV * HD)}};
++                    qkv_one = strata::kernels::native_q8_0_mmvq_segs(sg, 3, xq_, (int) N, n, cs);
++                }
++                if (!qkv_one) {
++                    mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
++                    mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
++                }
+ #ifdef STRATA_WITH_LOOP
+                 if (has_qsa_l) {
+                     loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
+@@ -2744,9 +2774,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 }
+ #endif
+                 if (post_fused) {
+-                    mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+-                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID,
+-                                              N, IQ * ID, n, cs);
++                    if (!qkv_one) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
++                    if (!(idx_pair && bf16_gemv_fp32_mmvf_multi2(mixed_ + tb * N, N, (const uint16_t*) wiq->data,
++                                                                 qidx_ + tb * IQ * ID, IQ * ID, IQ * ID,
++                                                                 (const uint16_t*) wik->data, idx_raw + tb * ID, ID, ID,
++                                                                 N, n, cs))) {
++                        if (idx_pair) idx_key(cs);
++                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
++                                                  IQ * ID, N, IQ * ID, n, cs);
++                    }
+                 } else if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
+                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
+                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
+diff --git a/engine/src/kernels/cuda/native_bf16.cu b/engine/src/kernels/cuda/native_bf16.cu
+index c635acf..7eb1269 100644
+--- a/engine/src/kernels/cuda/native_bf16.cu
++++ b/engine/src/kernels/cuda/native_bf16.cu
+@@ -59,11 +59,17 @@ __device__ __forceinline__ void mmvf_chk_note(float a, float b, int blk, int t,
+     }
+ }
+ 
+-template <int BLOCK_SIZE>
++// SEG2 (bf16_gemv_fp32_mmvf_multi2): blocks from n1 on compute row blockIdx.x - n1 of w2 into y2
++template <int BLOCK_SIZE, bool SEG2 = false>
+ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+-                                    float* __restrict__ y, int n_in, int fast) {
++                                    float* __restrict__ y, int n_in, int fast, const uint16_t* __restrict__ w2 = nullptr,
++                                    float* __restrict__ y2 = nullptr, int n1 = 0) {
+     const int t = threadIdx.x;
+-    const uint16_t* row = w + (size_t) blockIdx.x * n_in;
++    int o = blockIdx.x;
++    if constexpr (SEG2) {
++        if (o >= n1) { w = w2; y = y2; o -= n1; }
++    }
++    const uint16_t* row = w + (size_t) o * n_in;
+     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
+     const float2* inputs2 = reinterpret_cast<const float2*>(x);
+     __shared__ float partials[32];
+@@ -104,7 +110,7 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
+                 acc2 = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc2);
+                 acc2 = __fmaf_rn(f32_from_bf16((uint16_t) (weight >> 16)), input.y, acc2);
+             }
+-            mmvf_chk_note(acc, acc2, (int) blockIdx.x, t, n_in);
++            mmvf_chk_note(acc, acc2, o, t, n_in);
+         }
+     } else
+     for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+@@ -121,7 +127,7 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
+         __syncthreads();
+         if (t < 32) acc = mmvf_warp_sum(partials[t]);
+     }
+-    if (t == 0) y[blockIdx.x] = acc;
++    if (t == 0) y[o] = acc;
+ }
+ 
+ // the same kernel for up to 8 activation rows - the weight row is read ONCE and every
+@@ -256,17 +262,19 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
+ // rows again (n_out blocks x T x n_in floats through L2 - the part that grew with T); here a block reads the
+ // activations once for RPB rows. Per output, thread t still walks pairs t, t + BLOCK_SIZE, ... with the same two
+ // ordered FMAs and the same warp and block reductions: bit-identical to bf16_f32_mmvf_multi_kernel.
+-// S26 STRATA_LFUSE=1 (AUX): one more block computes row 0 of w_aux into y_aux[k * ldy_aux] - the same per-output
+-// code, so each aux output is bitwise what its own bf16_f32_mmvf_multi_kernel launch gave (the shared expert's gate)
++// S26 STRATA_LFUSE=1 (AUX): blocks after w's compute the n_aux rows of w_aux into y_aux[k * ldy_aux] - the same
++// per-output code, so each aux output is bitwise what its own bf16_f32_mmvf_multi_kernel launch gave (one row: the
++// shared expert's gate)
+ template <int BLOCK_SIZE, int NT, int RPB, bool TS = false, bool AUX = false>
+ __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+                                           float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok,
+                                           const uint16_t* __restrict__ w_aux = nullptr, float* __restrict__ y_aux = nullptr,
+-                                          int64_t ldy_aux = 0) {
++                                          int64_t ldy_aux = 0, int n_aux = 1) {
+     const int t = threadIdx.x;
+     int o0 = blockIdx.x * RPB;
+     if constexpr (AUX) {
+-        if (blockIdx.x == gridDim.x - 1) { w = w_aux; y = y_aux; ldy = ldy_aux; n_out = 1; o0 = 0; }
++        const int nb = (n_out + RPB - 1) / RPB;
++        if ((int) blockIdx.x >= nb) { w = w_aux; y = y_aux; ldy = ldy_aux; n_out = n_aux; o0 = ((int) blockIdx.x - nb) * RPB; }
+     }
+     __shared__ float partials[RPB][NT][32];
+     if constexpr (BLOCK_SIZE > 32) {
+@@ -349,14 +357,16 @@ __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t l
+ 
+ template <int B>
+ void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out, int n_tok,
+-                 cudaStream_t st, const uint16_t* w_aux = nullptr, float* y_aux = nullptr, int64_t ldy_aux = 0) {
++                 cudaStream_t st, const uint16_t* w_aux = nullptr, float* y_aux = nullptr, int64_t ldy_aux = 0,
++                 int n_aux = 1) {
+     constexpr int RPB = 4;
+     const unsigned nb = (unsigned) ((n_out + RPB - 1) / RPB);
+     static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
+-    if (w_aux != nullptr) {   // S26 STRATA_LFUSE: + one aux row block
++    if (w_aux != nullptr) {   // S26 STRATA_LFUSE: + the aux rows' blocks
++        const unsigned na = (unsigned) ((n_aux + RPB - 1) / RPB);
+ #define S26_AUX(TSV) \
+-        if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, RPB, TSV, true><<<nb + 1, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); \
+-        else bf16_f32_mmvf_rows_kernel<B, 8, RPB, TSV, true><<<nb + 1, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux);
++        if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, RPB, TSV, true><<<nb + na, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux, n_aux); \
++        else bf16_f32_mmvf_rows_kernel<B, 8, RPB, TSV, true><<<nb + na, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux, n_aux);
+         if (ts) { S26_AUX(true) } else { S26_AUX(false) }
+ #undef S26_AUX
+         return;
+@@ -665,6 +675,54 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
+         throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));
+ }
+ 
++bool bf16_gemv_fp32_mmvf_multi2(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_out,
++                                const uint16_t* w2, float* y2, int64_t ldy2, int64_t n_out2, int64_t n_in, int n_tok,
++                                void* stream) {
++    if (n_in <= 0 || (n_in & 1) != 0 || n_in > std::numeric_limits<int>::max() || n_out <= 0 || n_out2 <= 0 ||
++        n_out + n_out2 > std::numeric_limits<int>::max() || x == nullptr || w == nullptr || y == nullptr ||
++        w2 == nullptr || y2 == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 ||
++        (reinterpret_cast<uintptr_t>(w) & 3u) != 0 || (reinterpret_cast<uintptr_t>(w2) & 3u) != 0)
++        return false;
++    const cudaStream_t st = (cudaStream_t) stream;
++    const int ni = (int) n_in, no = (int) n_out, no2 = (int) n_out2;
++    if (n_tok == 1) {   // bf16_gemv_fp32_mmvf_multi's one-row case: bf16_gemv_fp32_mmvf, one block per output
++        if (ldy < n_out || ldy2 < n_out2) return false;
++        const unsigned grid = (unsigned) (no + no2);
++        const int f = mmvf_fast();
++#define STRATA_MMVF2_CASE(N) case N: \
++        bf16_f32_mmvf_kernel<N, true><<<grid, N, 0, st>>>(x, w, y, ni, f, w2, y2, no); break
++        switch (mmvf_block_size(n_in)) {
++            STRATA_MMVF2_CASE(32);
++            STRATA_MMVF2_CASE(64);
++            STRATA_MMVF2_CASE(96);
++            STRATA_MMVF2_CASE(128);
++            STRATA_MMVF2_CASE(160);
++            STRATA_MMVF2_CASE(192);
++            STRATA_MMVF2_CASE(224);
++            STRATA_MMVF2_CASE(256);
++        }
++#undef STRATA_MMVF2_CASE
++    } else {
++        // the rows path bf16_gemv_fp32_mmvf_multi takes for both matrices, w2's rows as the aux rows
++        static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
++        if (!rows || n_out < 64 || n_out2 < 64 || n_tok < 2 || n_tok > 8 || (ldx & 1) != 0) return false;
++        switch (mmvf_block_size(n_in)) {
++            case 32: launch_rows<32>(x, ldx, w, y, ldy, ni, no, n_tok, st, w2, y2, ldy2, no2); break;
++            case 64: launch_rows<64>(x, ldx, w, y, ldy, ni, no, n_tok, st, w2, y2, ldy2, no2); break;
++            case 96: launch_rows<96>(x, ldx, w, y, ldy, ni, no, n_tok, st, w2, y2, ldy2, no2); break;
++            case 128: launch_rows<128>(x, ldx, w, y, ldy, ni, no, n_tok, st, w2, y2, ldy2, no2); break;
++            case 160: launch_rows<160>(x, ldx, w, y, ldy, ni, no, n_tok, st, w2, y2, ldy2, no2); break;
++            case 192: launch_rows<192>(x, ldx, w, y, ldy, ni, no, n_tok, st, w2, y2, ldy2, no2); break;
++            case 224: launch_rows<224>(x, ldx, w, y, ldy, ni, no, n_tok, st, w2, y2, ldy2, no2); break;
++            default: launch_rows<256>(x, ldx, w, y, ldy, ni, no, n_tok, st, w2, y2, ldy2, no2); break;
++        }
++    }
++    const cudaError_t result = cudaGetLastError();
++    if (result != cudaSuccess)
++        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi2 launch: ") + cudaGetErrorString(result));
++    return true;
++}
++
+ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
+                          int64_t n_in, int64_t n_out, void* stream) {
+     if (n_in <= 0 || (n_in & 1) != 0 || n_in > std::numeric_limits<int>::max() ||
+diff --git a/engine/src/kernels/cuda/native_mmvq.cu b/engine/src/kernels/cuda/native_mmvq.cu
+index ea0b073..232d0e8 100644
+--- a/engine/src/kernels/cuda/native_mmvq.cu
++++ b/engine/src/kernels/cuda/native_mmvq.cu
+@@ -2675,66 +2675,105 @@ int q8_inplace_min_out() {
+ constexpr int Q8P_PERSIST_GRID = 640;
+ constexpr int Q8P_PERSIST_MAX_IN = 4096;
+ 
+-template<int NCOLS, bool TS = false>
+-__launch_bounds__(WARPS * WARP, 1)
+-__global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const half* __restrict__ dpl,
+-                                          const Q81Block* __restrict__ x, float* __restrict__ y,
+-                                          int n_in, int n_out, int row_step) {
++// one output row of native_q8_0_packed_kernel, every column.  G: the row's blocks in the GGUF layout (two 16-bit loads
++// per int, as native_small_mmvq_kernel reads them) instead of the planes - the same bytes, so the same sums
++template<int NCOLS, bool TS, bool G>
++__device__ __forceinline__ void q8_0_packed_row(const void* __restrict__ w, const half* __restrict__ dpl,
++                                                const Q81Block* __restrict__ x, float* __restrict__ y, int nb, int n_out,
++                                                int row, float (&partial)[WARPS - 1][NCOLS][WARP]) {
+     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+-    const int nb = n_in / 32;
+     const int kqs = 2 * (tid % 4);
+-    __shared__ float partial[2][WARPS - 1][NCOLS][WARP];
+-    int buf = 0;
+-    for (int row = int(blockIdx.x); row < n_out; row += row_step, buf ^= 1) {
+-        float tmp[NCOLS] = {};
+-        for (int kbx = tid / 4; kbx < nb; kbx += 2 * WARPS * WARP / 8) {
+-            const std::size_t block = std::size_t(row) * nb + kbx;
+-            const int* p = reinterpret_cast<const int*>(qs + block * 32) + kqs;
+-            const int v0 = STRATA_Q8P_LOAD(p);
+-            const int v1 = STRATA_Q8P_LOAD(p + 1);
+-            const float d0 = dpl[block];
+-#pragma unroll
+-            for (int j = 0; j < NCOLS; ++j) {
+-                const Q81Block* xb = x + std::size_t(j) * nb + kbx;
+-                const int* u = reinterpret_cast<const int*>(xb->qs);
+-                int sumi = 0;
+-                sumi = STRATA_DP4A(v0, u[kqs], sumi);
+-                sumi = STRATA_DP4A(v1, u[kqs + 1], sumi);
+-                const float d1 = __low2float(xb->ds);
+-                tmp[j] += d0 * d1 * float(sumi);
+-            }
++    float tmp[NCOLS] = {};
++    for (int kbx = tid / 4; kbx < nb; kbx += 2 * WARPS * WARP / 8) {
++        const std::size_t block = std::size_t(row) * nb + kbx;
++        int v0, v1;
++        float d0;
++        if constexpr (G) {
++            const Q80Block* b = static_cast<const Q80Block*>(w) + block;
++            v0 = load_int_b2(b->qs, kqs);
++            v1 = load_int_b2(b->qs, kqs + 1);
++            d0 = b->d;
++        } else {
++            const int* p = reinterpret_cast<const int*>(static_cast<const int8_t*>(w) + block * 32) + kqs;
++            v0 = STRATA_Q8P_LOAD(p);
++            v1 = STRATA_Q8P_LOAD(p + 1);
++            d0 = dpl[block];
+         }
+-        if (threadIdx.y > 0) {
+ #pragma unroll
+-            for (int j = 0; j < NCOLS; ++j) partial[buf][threadIdx.y - 1][j][threadIdx.x] = tmp[j];
++        for (int j = 0; j < NCOLS; ++j) {
++            const Q81Block* xb = x + std::size_t(j) * nb + kbx;
++            const int* u = reinterpret_cast<const int*>(xb->qs);
++            int sumi = 0;
++            sumi = STRATA_DP4A(v0, u[kqs], sumi);
++            sumi = STRATA_DP4A(v1, u[kqs + 1], sumi);
++            const float d1 = __low2float(xb->ds);
++            tmp[j] += d0 * d1 * float(sumi);
+         }
+-        __syncthreads();
+-        if (TS && threadIdx.y == 0) {   // S26 STRATA_TSUM=1: one transposed butterfly, bitwise the same sums
+-            constexpr int P = s26ts::pow2_ceil(NCOLS);
+-            float v[P];
++    }
++    if (threadIdx.y > 0) {
+ #pragma unroll
+-            for (int j = 0; j < NCOLS; ++j) {
++        for (int j = 0; j < NCOLS; ++j) partial[threadIdx.y - 1][j][threadIdx.x] = tmp[j];
++    }
++    __syncthreads();
++    if (TS && threadIdx.y == 0) {   // S26 STRATA_TSUM=1: one transposed butterfly, bitwise the same sums
++        constexpr int P = s26ts::pow2_ceil(NCOLS);
++        float v[P];
+ #pragma unroll
+-                for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[buf][l][j][threadIdx.x];
+-                v[j] = tmp[j];
+-            }
++        for (int j = 0; j < NCOLS; ++j) {
+ #pragma unroll
+-            for (int j = NCOLS; j < P; ++j) v[j] = 0.0f;
+-            const float sum = s26ts::tsum<P>(v, int(threadIdx.x));
+-            const int j = s26ts::tsum_token<P>(int(threadIdx.x));
+-            if (int(threadIdx.x) == s26ts::tsum_lane<P>(j) && j < NCOLS) y[std::size_t(j) * n_out + row] = sum;
+-        } else if (threadIdx.y == 0) {
++            for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[l][j][threadIdx.x];
++            v[j] = tmp[j];
++        }
+ #pragma unroll
+-            for (int j = 0; j < NCOLS; ++j) {
++        for (int j = NCOLS; j < P; ++j) v[j] = 0.0f;
++        const float sum = s26ts::tsum<P>(v, int(threadIdx.x));
++        const int j = s26ts::tsum_token<P>(int(threadIdx.x));
++        if (int(threadIdx.x) == s26ts::tsum_lane<P>(j) && j < NCOLS) y[std::size_t(j) * n_out + row] = sum;
++    } else if (threadIdx.y == 0) {
+ #pragma unroll
+-                for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[buf][l][j][threadIdx.x];
+-                tmp[j] = warp_sum(tmp[j]);
+-                if (threadIdx.x == 0) y[std::size_t(j) * n_out + row] = tmp[j];
+-            }
++        for (int j = 0; j < NCOLS; ++j) {
++#pragma unroll
++            for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[l][j][threadIdx.x];
++            tmp[j] = warp_sum(tmp[j]);
++            if (threadIdx.x == 0) y[std::size_t(j) * n_out + row] = tmp[j];
+         }
+     }
+ }
+ 
++// (two partial buffers, alternating by row: a row's partials are written while warp 0 may still read the last row's)
++template<int NCOLS, bool TS = false>
++__launch_bounds__(WARPS * WARP, 1)
++__global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const half* __restrict__ dpl,
++                                          const Q81Block* __restrict__ x, float* __restrict__ y,
++                                          int n_in, int n_out, int row_step) {
++    __shared__ float partial[2][WARPS - 1][NCOLS][WARP];
++    int buf = 0;
++    for (int row = int(blockIdx.x); row < n_out; row += row_step, buf ^= 1)
++        q8_0_packed_row<NCOLS, TS, false>(qs, dpl, x, y, n_in / 32, n_out, row, partial[buf]);
++}
++
++// native_q8_0_mmvq_segs: the rows of up to kQ8Segs matrices, segment i's after segment i-1's, over one persistent
++// grid; a segment with d == null is read in the GGUF layout
++struct Q8SegsArgs {
++    const void* w[kQ8Segs];
++    const half* d[kQ8Segs];
++    float* y[kQ8Segs];
++    int n_out[kQ8Segs];
++};
++template<int NCOLS, bool TS>
++__launch_bounds__(WARPS * WARP, 1)
++__global__ void native_q8_0_segs_kernel(Q8SegsArgs a, const Q81Block* __restrict__ x, int n_in, int n_rows,
++                                        int row_step) {
++    __shared__ float partial[2][WARPS - 1][NCOLS][WARP];
++    int buf = 0;
++    for (int r = int(blockIdx.x); r < n_rows; r += row_step, buf ^= 1) {
++        int i = 0, row = r;
++        while (row >= a.n_out[i]) row -= a.n_out[i++];
++        if (a.d[i]) q8_0_packed_row<NCOLS, TS, false>(a.w[i], a.d[i], x, a.y[i], n_in / 32, a.n_out[i], row, partial[buf]);
++        else q8_0_packed_row<NCOLS, TS, true>(a.w[i], nullptr, x, a.y[i], n_in / 32, a.n_out[i], row, partial[buf]);
++    }
++}
++
+ struct Q8Packed { const int8_t* qs; const half* d; int n_in, n_out; };
+ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
+     static std::unordered_map<const void*, Q8Packed> registry;
+@@ -2753,6 +2792,13 @@ void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream
+                                                                                     persist ? grid : w.n_out);
+ }
+ 
++template<int NCOLS>
++void q8_segs_launch(const Q8SegsArgs& a, const Q81Block* x, int n_in, int n_rows, cudaStream_t s) {
++    const int grid = (std::min)(n_rows, Q8P_PERSIST_GRID);
++    if (s26_tsum_on()) native_q8_0_segs_kernel<NCOLS, true><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(a, x, n_in, n_rows, grid);
++    else native_q8_0_segs_kernel<NCOLS, false><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(a, x, n_in, n_rows, grid);
++}
++
+ bool q8_packed_shape(int n_in, int n_out) {   // the shapes native_q8_0_packed_kernel was measured on
+     return n_in > 0 && n_in % 32 == 0 && n_in / 32 >= 2 * WARPS * WARP / 8 && n_in <= Q8P_PERSIST_MAX_IN &&
+            n_out >= 2048;
+@@ -2974,6 +3020,49 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
+ }
+ } // namespace
+ 
++bool native_q8_0_mmvq_segs(const Q8MmvqSeg* segs, int n_segs, const void* x_q8_1, int n_in, int ncols, void* stream) {
++    const auto& registry = q8_packed_registry();
++    // (a GGUF matrix's own call takes rdna_q80_wmma_mmvq from 8 columns; the Pascal / in-place layouts and the int8
++    // tensor-core path take other kernels)
++    if (n_segs < 1 || n_segs > kQ8Segs || registry.empty() || ncols < 1 || ncols >= 8 || (ncols > 1 && !g_multi_exact) ||
++        q8_sm60_on() || q8_inplace_on() || dense_i8_tc_decode_enabled() || !q8_packed_shape(n_in, 2048))
++        return false;
++    Q8SegsArgs a{};
++    int n_rows = 0;
++    for (int i = 0; i < n_segs; ++i) {
++        const Q8MmvqSeg& g = segs[i];
++        if (g.n_out <= 0) return false;
++        const auto found = registry.find(g.weights);
++        if (found != registry.end()) {
++            if (found->second.n_in != n_in || found->second.n_out != g.n_out) return false;
++            a.w[i] = found->second.qs;
++            a.d[i] = found->second.d;
++        } else {
++            a.w[i] = g.weights;
++        }
++        validate_pointer(g.weights);
++        validate_pointer(g.y);
++        a.y[i] = g.y;
++        a.n_out[i] = g.n_out;
++        n_rows += g.n_out;
++    }
++    validate_pointer(x_q8_1);
++    validate_stream(stream);
++    const auto* x = static_cast<const Q81Block*>(x_q8_1);
++    const auto s = static_cast<cudaStream_t>(stream);
++    switch (ncols) {
++        case 1: q8_segs_launch<1>(a, x, n_in, n_rows, s); break;
++        case 2: q8_segs_launch<2>(a, x, n_in, n_rows, s); break;
++        case 3: q8_segs_launch<3>(a, x, n_in, n_rows, s); break;
++        case 4: q8_segs_launch<4>(a, x, n_in, n_rows, s); break;
++        case 5: q8_segs_launch<5>(a, x, n_in, n_rows, s); break;
++        case 6: q8_segs_launch<6>(a, x, n_in, n_rows, s); break;
++        default: q8_segs_launch<7>(a, x, n_in, n_rows, s); break;
++    }
++    launch_check();
++    return true;
++}
++
+ bool native_q8_0_packed_enabled() {
+     static const bool enabled = [] {
+         const char* v = std::getenv("STRATA_Q8_PACKED");
+diff --git a/engine/src/kernels/cuda/verify_kernels.cu b/engine/src/kernels/cuda/verify_kernels.cu
+index 95c275f..f2bae4b 100644
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -454,14 +454,24 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
+ // norm kernel below has the old kernel's code shape (S x RG threads, rg 0 holding oc), which makes it bitwise equal -
+ // the 128-thread version differed from the old kernel by 1 ulp in ~7% of the outputs.
+ constexpr int GS_COLS = 32;
+-template<bool OUT>
++// gdn_out_norm_kernel's output for one column, given the head's sum of squares ss
++__device__ __forceinline__ float gdn_out_norm_value(float oc, float ss, float eps, float gam, float zz) {
++    const float scale = rsqrtf(ss / (float) S + eps);
++    return oc * scale * gam * (1.0f / (1.0f + __expf(-zz)));
++}
++// NORM (STRATA_ATTN_FUSE bit 5, outputs only): the last of a head's blocks to finish - counted in cnt[head], which it
++// leaves at 0 for the next launch - then runs gdn_out_norm_kernel<Q>'s rows of that head, one launch for both
++template<bool OUT, bool NORM = false, bool Q = false>
+ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __restrict__ state,
+                                                                       const float* __restrict__ hbuf, int C,
+                                                                       const float* __restrict__ gate,
+                                                                       const float* __restrict__ beta,
+                                                                       float* __restrict__ y, int h_k, int h_v, int T,
+                                                                       const int32_t* __restrict__ n_keep,
+-                                                                      int t_out_begin) {
++                                                                      int t_out_begin, const float* __restrict__ z = nullptr,
++                                                                      const float* __restrict__ gamma = nullptr,
++                                                                      float eps = 0.0f, GdnQ81* __restrict__ xq = nullptr,
++                                                                      unsigned* __restrict__ cnt = nullptr) {
+     __shared__ float sk[S], sq[S];
+     __shared__ float red[RG][GS_COLS];
+     const int head = blockIdx.x;
+@@ -510,6 +520,37 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
+ #pragma unroll
+         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+     }
++    if constexpr (NORM) {
++        __shared__ bool last;
++        __threadfence();   // this block's outputs before its count
++        __syncthreads();
++        if (tid == 0) {
++            last = atomicAdd(cnt + head, 1u) == gridDim.y - 1;
++            if (last) cnt[head] = 0;
++        }
++        __syncthreads();
++        if (!last) return;
++        __threadfence();   // the other blocks' outputs
++        // gdn_out_norm_kernel's warps: thread tid holds column tid, warp rg columns 32 rg .. 32 rg + 31
++        for (int t = t_out_begin; t < n; ++t) {
++            const size_t i = (size_t) t * value_dim + head * S + tid;
++            const float oc = y[i];
++            float sq_part = oc * oc;
++            // as there, where the square is made in a branch: not contracted into the first sum
++#if defined(__HIP_DEVICE_COMPILE__)
++            asm volatile("" : "+v"(sq_part));
++#elif defined(__CUDA_ARCH__)
++            asm volatile("" : "+f"(sq_part));
++#endif
++            for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
++            if (lc == 0) red[rg][0] = sq_part;
++            __syncthreads();
++            const float yv = gdn_out_norm_value(oc, red[0][0] + red[1][0] + red[2][0] + red[3][0], eps, gamma[tid], z[i]);
++            y[i] = yv;
++            if constexpr (Q) gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + tid, yv);
++            __syncthreads();   // red, for the next row
++        }
++    }
+ }
+ 
+ 
+@@ -604,15 +645,9 @@ __global__ void __launch_bounds__(S * RG) gdn_out_norm_kernel(const float* __res
+     __syncthreads();
+     if (rg == 0) {
+         const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+-        const float scale = rsqrtf(ss / (float) S + eps);
+-        const float zz = z[(size_t) t * value_dim + head * S + col];
+-        if constexpr (Q) {
+-            const float yv = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+-            y[(size_t) t * value_dim + head * S + col] = yv;
+-            gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
+-        } else {
+-            y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+-        }
++        const float yv = gdn_out_norm_value(oc, ss, eps, gamma[col], z[(size_t) t * value_dim + head * S + col]);
++        y[(size_t) t * value_dim + head * S + col] = yv;
++        if constexpr (Q) gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
+     }
+ }
+ 
+@@ -1348,7 +1383,7 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
+ 
+ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+-                         const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out) {
++                         const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out, unsigned* norm_cnt) {
+     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);   // S26: non-null = also the outputs' q8_1 (STRATA_QFUSE)
+     // n_tok: up to kVerifyLongT (a long window's second token group replays the state from its first token); the
+     // default kernels loop over the tokens, the STRATA_GDN_SPLIT ones hold kVerifyMaxT per thread
+@@ -1369,6 +1404,11 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const
+             else
+                 gdn_state_replay_kernel<kVerifyNarrowT><<<grid, block, 0, (cudaStream_t) stream>>>(
+                     state, h, conv_channels, gate, beta, h_k, h_v, n_tok, n_keep);
++        } else if (norm_cnt != nullptr) {   // the output norm in the step's launch
++            if (xq) gdn_step_split_kernel<true, true, true><<<grid, block, 0, (cudaStream_t) stream>>>(
++                state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin, z, gamma, eps, xq, norm_cnt);
++            else gdn_step_split_kernel<true, true, false><<<grid, block, 0, (cudaStream_t) stream>>>(
++                state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin, z, gamma, eps, nullptr, norm_cnt);
+         } else {
+             gdn_step_split_kernel<true><<<grid, block, 0, (cudaStream_t) stream>>>(
+                 state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+-- 
+2.56.0
+

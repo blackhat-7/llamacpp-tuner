@@ -251,6 +251,35 @@ polls host rings with tagged rows (no launch per layer), the shared expert on a 
 next layer, and an adaptive draft window. Its speed comes from NVFP4 on Blackwell plus those launch cuts; the
 launch cuts apply here, the format does not.
 
+## Speed round 5 (2026-12-09): toward 2x prose, lossless
+
+Goal (the user's): prose at least 2x (server ~150 -> 300 t/s) with no noticeable quality loss, at temperature 1.
+Adopted so far: patches 0010-0011 (`STRATA_ATTN_FUSE=63`) and `--ple-io ram` (engine `bd3cae5c19f6`). Server, 6 runs
+each, temperature 1: code median 257 -> 266 t/s, prose 148 -> 152.
+
+**4-bit fails the bar.** llama.cpp b12974 KL against our UD-Q6_K_XL (`tmp/scratch/q4kl`): Unsloth's UD-IQ4_XS on
+mixed text KL 0.044 (same top token 92.6%, perplexity x1.015), on wikitext KL 0.069 (89.6%). Not "very close to Q6".
+
+**Lossless levers on sampled prose** (`tmp/scratch/q4speed/run4s.sh`, real temperature-1 generations, seeds 2-5, mean):
+
+| Lever | t/s | Note |
+|---|---|---|
+| base: exact-match acceptance, `--spec-min-p 0.6`, cold page cache | 153.6 | host 0.9 ms a round |
+| `--ple-io ram` (n-gram table read into RAM at start) | 161.0 | +4.8%, host 0.05 ms |
+| rejection sampling `STRATA_SPEC_PROB=1` (top gate), min-p 0.3 / 0.1 | 129.9 / 145.9 | longer windows, few kept |
+| coupled drafts `STRATA_SPEC_COUPLED=1`, min-p 0.6 / 0.3 (warm base 156.0) | 144.2 / 140.6 | more 1-row rounds |
+| cost-aware window `STRATA_SPEC_COST=1`, `--spec` 4 / 6 (warm base 156.0) | 155.3 / 158.7 | noise |
+
+The draft layer's distribution is too far from the target's for rejection sampling or coupling to beat its argmax.
+Upstream's megakernel (`STRATA_MEGAKERNEL=1`) measured -10% (its GEMVs read raw Q8_0 blocks); `STRATA_HC_Q8=1`
+(the file's own 8-bit hyper-connection weights) -1..-4% as built.
+
+**Launch cuts.** Patches 0010-0011 (exact): QSA layers 24+T -> 11 launches, GDN layers 6-7 -> 5; replayed prose
+165.9 -> 174.1 (+4.9%). Drafter fusion (branch `mtpfuse`, exact): a draft step 49 -> 36 kernels, the commit graph
+63 -> 5, but no gain (the commit runs beside the draft); not adopted. The 4070 handoff without the host thread
+(in progress) cut the wait for the 4070 from 2.6 to 1.1 ms a round, but the XTX's own expert work then takes its
+place (+0.8% so far): the shared expert and the XTX's cached experts are the next cut.
+
 ## Answer quality: Forseti's task board
 
 `npm start -- run --models local-qwen4-35b-a3b --tokens 32768` in `~/Documents/projects/forseti`: 25 tasks in three
