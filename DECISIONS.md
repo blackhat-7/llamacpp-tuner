@@ -274,3 +274,7 @@ Server, 5 runs, temperature 1, ReBAR: prose 168.8 -> 187.7, code 271.0 -> 302.3,
 ## 2026-12-10: `qwen4` reads prompts ~2.5x faster (patches 0018-0019, a hipBLASLt table)
 Q6_K experts on the FP16 matrix-core kernel, fp16-KV prompt attention (`STRATA_PA_F16KV=1`), Qwen4-shape GEMM table (engine `40c5b4700d3d`): 4K 1,766 -> 4,400, 64K 1,876 -> 4,982 tok/s; decode 188 / 304 / 387.
 Rounding-level: teacher-forced 5,000 tokens after 4K prompts, PPL within 1 SE of an FP16-expert reference; the live engine's own path and placement changes move it as much (`tmp/scratch/qwen4-prefill/results.txt`).
+
+## 2026-12-10: `qwen4` reads prompts in 16K chunks
+`--prefill 16384` (was 4096): reads 4K 4,400 -> 5,000, 64K 4,982 -> 5,760, 197K in 38 s; each request still borrows only the slots its own prompt needs.
+Decode the same over 2+2 fresh servers (prose 185-191, code 298-305, edit 375-383 t/s either way), 876 MiB VRAM left at a 197K read. The live prompt path is bitwise chunk-invariant.

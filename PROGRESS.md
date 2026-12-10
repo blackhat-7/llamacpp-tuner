@@ -2,7 +2,7 @@
 
 Handoff note. Rewritten at the end of every session, never appended to. Cap 40 lines. Next task: `PLAN.md`. Rules: `AGENTS.md`.
 
-**Last session:** 2026-12-10 overnight (**Qwen4 ReBAR round**, state in `tmp/scratch/qwen4-deep/CAMPAIGN-REBAR.md`: ReBAR on (32 GiB BAR); `vm.compaction_proactiveness=0` set at runtime only (compaction moved GPU-mapped pages: GPU paused seconds at a time); kmirror fixed for ReBAR; patches 0012-0017 adopted, engine `27ea011c5477`: server prose 187.7 / code 302.3 / edit 387.0 at temperature 1; prefill: patches 0018-0019 + hipBLASLt table adopted, engine `40c5b4700d3d`: prompt reads 4K 1,766 -> ~4,400, 16K 1,872 -> ~5,070, 64K 1,876 -> 4,982 tok/s, decode 188 / 304 / 387; agents on kernels and prefill). Before: 2026-12-09 (round 5).
+**Last session:** 2026-12-10 overnight (**Qwen4 ReBAR round**, state in `tmp/scratch/qwen4-deep/CAMPAIGN-REBAR.md`: ReBAR on (32 GiB BAR); `vm.compaction_proactiveness=0` set at runtime only (compaction moved GPU-mapped pages: GPU paused seconds at a time); kmirror fixed for ReBAR; patches 0012-0017 adopted, engine `27ea011c5477`: server prose 187.7 / code 302.3 / edit 387.0 at temperature 1; prefill: patches 0018-0019 + hipBLASLt table adopted, engine `40c5b4700d3d`: prompt reads 4K 1,766 -> ~5,000, 16K 1,872 -> ~5,500, 64K 1,876 -> 5,760 tok/s (`--prefill 16384`), decode 188 / 304 / 387; agents on kernels and prefill). Before: 2026-12-09 (round 5).
 
 ## State
 
