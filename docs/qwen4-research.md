@@ -291,6 +291,12 @@ basic 10/10. The 12-05 board at the same harness version was 27/42 (64%): the lo
 Out of budget twice: `bucket-residency`, `sheet-eval`; 0/2: `service-web`, `duplicate-rule`, `reconcile-plan`.
 Strata's `answer_room` capped thinking at 24,576 of the 32,768 tokens in both runs (`PLAN.md`).
 
+Rerun 2026-12-10 on engine `40c5b4700d3d` (ReBAR, patches 0012-0019: HC weights as the file's Q8_0, faster
+prompt path, `--prefill 16384`; same 2 slots, temperature 1, `--fresh`): **39/50 tries, 80% of tasks fully solved (±7)**,
+basic 90%, standard 90%, hard 60%. Typical solve 1.7 min, 46K tokens per correct result. Out of turns 5 times
+(`bucket-residency` x2, `sheet-eval` x2, lockfile x1); 0/2: `sheet-eval`, `bucket-residency`, `subscription-repair`,
+`backfill-safety`. Report `~/Documents/projects/forseti/reports/comparison-2026-12-10T06-32-37-761Z.md`.
+
 ## Answer quality: Forseti's judgment interview
 
 `npm run interview` in `~/Documents/projects/forseti` (`docs/quick-eval-research.md`): 20 judgment probes in five
