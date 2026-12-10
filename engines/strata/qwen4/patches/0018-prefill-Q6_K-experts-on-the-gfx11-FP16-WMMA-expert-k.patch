@@ -1,0 +1,65 @@
+From fd6fc803fc394b069f4b4a6a18234b0cb2707c04 Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 08:36:35 +0530
+Subject: [PATCH 18/19] prefill: Q6_K experts on the gfx11 FP16 WMMA expert
+ kernel (h11p)
+
+UD-Q6_K_XL's experts are Q6_K gate/up with a Q6_K down. On gfx11 with
+STRATA_PF_F16=2 (the gfx11 matrix-core default) native_h11p_kernel
+already decodes Q6_K blocks (load_unit/convert<T_Q6_K>), but gu_covered,
+native_supported and h11p_takes_pair left Q6_K out, so every prompt chunk
+ran the int8 dp4a kernels (q8_1 activations and H).
+
+The h11p kernel keeps activations and H in FP16 with FP32 accumulation:
+no lower precision than the int8 path it replaces. RX 7900 XTX, Qwen4
+35B-A3B UD-Q6_K_XL, generate mode, one 4,095-token chunk with a tuned
+hipBLASLt table: 1,227 -> 1,139 ms (expert GEMMs 394 -> 217 ms).
+---
+ engine/src/prefill/moe_fused_iq.cu | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/prefill/moe_fused_iq.cu b/engine/src/prefill/moe_fused_iq.cu
+index e42f751..03e9476 100644
+--- a/engine/src/prefill/moe_fused_iq.cu
++++ b/engine/src/prefill/moe_fused_iq.cu
+@@ -3109,6 +3109,7 @@ bool gu_covered(int t) {
+            || (t == T_Q8_0 && dev_info().w12 && q8gu_hip_requested())   // STRATA_PF_FUSED_Q8GU=1 on gfx12
+            || (t == T_Q6_K && dev_info().w12 && q6k_hip_requested())    // STRATA_PF_FUSED_Q6K=1 on gfx12
+            || (t == T_NVFP4 && dev_info().g11_wmma && !dev_info().w12 && h11p_wanted())   // gfx11 WMMA (STRATA_PF_F16=2): native_h11p_kernel<T_NVFP4>
++           || (t == T_Q6_K && dev_info().g11_wmma && !dev_info().w12 && h11p_wanted())    // gfx11 WMMA (STRATA_PF_F16=2): native_h11p_kernel<T_Q6_K>
+ #endif
+         ;
+ }
+@@ -3582,9 +3583,11 @@ bool native_supported(int gu_type, int d_type) {
+         return d_type == T_Q8_0 && d.ok && d.w12 && q8gu_hip_requested();
+     }
+     // A Q6_K gate/up on gfx12 (opt-in STRATA_PF_FUSED_Q6K=1; gu_covered checked it above): with a Q8_0 down only.
++    // On gfx11 WMMA (STRATA_PF_F16=2): the pairs native_h11p_kernel takes (UD-Q6_K_XL's Q6_K / Q6_K experts).
+     if (gu_type == T_Q6_K) {
+         const DevInfo& d = dev_info();
+-        return d_type == T_Q8_0 && d.ok && d.w12 && q6k_hip_requested();
++        if (!d.w12) return d.ok && h11p_takes_pair(gu_type, d_type) && d_covered_on(d_type, d);
++        return d_type == T_Q8_0 && d.ok && q6k_hip_requested();
+     }
+     // NVFP4 / NVFP4 pair on gfx11 WMMA (STRATA_PF_F16=2): native_h11p_kernel<T_NVFP4> (applies per-expert s_gate/s_up/s_down tail in FP32 epilogue).
+     if (gu_type == T_NVFP4 || d_type == T_NVFP4) {
+@@ -3679,7 +3682,7 @@ bool h11p_takes_pair(int gu_type, int d_type) {
+     if (gu_type == T_NVFP4 && d_type == T_NVFP4) return true;
+     const bool gu_ok = gu_type == T_IQ2_XXS || gu_type == T_IQ2_XS || gu_type == T_IQ2_S ||
+                        gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS ||
+-                       gu_type == T_Q2_0 || gu_type == T_Q4_K || gu_type == T_Q5_K;
++                       gu_type == T_Q2_0 || gu_type == T_Q4_K || gu_type == T_Q5_K || gu_type == T_Q6_K;
+     const bool d_ok = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0 ||
+                       ((d_type == T_Q5_K || d_type == T_Q6_K) && D_ROWS_K % 256 == 0);
+     return gu_ok && d_ok;
+@@ -3768,6 +3771,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
+                 case T_Q2_0: STRATA_NH_GU(T_Q2_0); break;
+                 case T_Q4_K: STRATA_NH_GU(T_Q4_K); break;
+                 case T_Q5_K: STRATA_NH_GU(T_Q5_K); break;
++                case T_Q6_K: STRATA_NH_GU(T_Q6_K); break;
+                 case T_NVFP4: STRATA_NH_GU(T_NVFP4); break;
+                 default: STRATA_NH_GU(T_IQ4_XS); break;
+             }
+-- 
+2.56.0
+

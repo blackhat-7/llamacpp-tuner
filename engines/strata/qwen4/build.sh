@@ -158,6 +158,7 @@ install_file "$STRATA_SRC/build-lct-vision/bin/strata-vision" "$VISION" 755
 install_file "$STRATA_SRC/build-lct-cuda/libstrata_nvhelper.so" "$NVHELPER" 755
 install_file "$STRATA_SRC/build-lct-kmirror/libkmirror.so" "$KMIRROR" 755
 install_file "$HERE/expert-profile-q6kxl.bin" "$DATA/expert-profile-q6kxl.bin" 644
+install_file "$HERE/gfx1100-hipblaslt-100202.txt" "$DATA/gfx1100-hipblaslt-100202.txt" 644
 
 # 7. The model files, made once from the Hub file with upstream's tools.  Each goes to NAME.part first, so a cut
 # run never leaves a half-made NAME.

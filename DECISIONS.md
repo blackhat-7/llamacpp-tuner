@@ -270,3 +270,7 @@ Window hashes bitwise equal to the pre-ReBAR build. An AQL ring in VRAM (`HSA_AL
 ## 2026-12-10: `qwen4` hands the 4070 its layers without the host and reads HC weights as the file's Q8_0
 Patches 0012-0017 (engine `27ea011c5477`): `STRATA_NV_DIRECT=1`, `STRATA_FFNX=7` (bitwise equal); `STRATA_HC_Q8=1 STRATA_HC_Q8_FUSED=1` reads the GGUF's own Q8_0 HC blocks (the 12-05 "lossy" label was wrong: the pack's BF16 copy is their rounding).
 Server, 5 runs, temperature 1, ReBAR: prose 168.8 -> 187.7, code 271.0 -> 302.3, edit 361.6 -> 387.0 t/s.
+
+## 2026-12-10: `qwen4` reads prompts ~2.5x faster (patches 0018-0019, a hipBLASLt table)
+Q6_K experts on the FP16 matrix-core kernel, fp16-KV prompt attention (`STRATA_PA_F16KV=1`), Qwen4-shape GEMM table (engine `40c5b4700d3d`): 4K 1,766 -> 4,400, 64K 1,876 -> 4,982 tok/s; decode 188 / 304 / 387.
+Rounding-level: teacher-forced 5,000 tokens after 4K prompts, PPL within 1 SE of an FP16-expert reference; the live engine's own path and placement changes move it as much (`tmp/scratch/qwen4-prefill/results.txt`).
