@@ -282,3 +282,7 @@ Decode the same over 2+2 fresh servers (prose 185-191, code 298-305, edit 375-38
 ## 2026-12-10: `qwen4` picks experts and samples with fewer launches (patches 0020-0021)
 `STRATA_ROUTER_E256=1` (one-block 256-expert top-k), `STRATA_ARGMAX_ROWS=1` and `STRATA_EARLY_SAMPLE=1`, engine `37338da048cd`: window hashes bitwise equal to `40c5b4700d3d`.
 Replayed prose 196.8 -> 198.6 / 200.2 t/s; server A/B of the two sampling switches: prose +1.7%, code and edit within noise.
+
+## 2026-12-11: `local-qwen4-abl` serves SC117's abliterated UD-Q6_K_XL instead of stock Qwen4
+The user asked for an uncensored Qwen4 of the same quality. SC117 edits only 78 tensors of our exact Unsloth file (ΔPPL +0.24%, refusals 97-99% -> 5-10% soft, maker's numbers); most-downloaded abliterated build, good r/LocalLLaMA reports.
+Rejected: Unbound v1.2 (a fine-tune, reported weaker at coding), Heretic V2 (GPQA -4 pp), plain-Q6_K builds (not our quant). Stock `qwen4` kept as the fallback.
