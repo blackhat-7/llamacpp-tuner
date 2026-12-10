@@ -140,8 +140,9 @@ configure "$STRATA_SRC/engine" "$STRATA_SRC/build-lct-cuda" \
   -DCMAKE_CUDA_HOST_COMPILER="$CUDAHOSTCXX" -DCMAKE_CXX_COMPILER="$CUDAHOSTCXX" -DCMAKE_C_COMPILER="$CUDAHOSTCC"
 cmake --build "$STRATA_SRC/build-lct-cuda" --target strata_nvhelper -j "$JOBS"
 
-# 5b. kmirror (HSA_TOOLS_LIB, kmirror.cpp): kernels read their arguments from VRAM copies, since without a large BAR
-# HIP leaves them in host memory, and selfacq kernels skip the acquire.  Built against the installed ROCr's headers.
+# 5b. kmirror (HSA_TOOLS_LIB, kmirror.cpp): kernels read their arguments from VRAM (HIP's own graph kernargs with a
+# large BAR, else VRAM copies of host ones), and selfacq kernels skip the acquire.  Built against the installed ROCr's
+# headers.
 mkdir -p "$STRATA_SRC/build-lct-kmirror"
 "$ROCM_PATH/llvm/bin/clang++" -O2 -std=c++17 -fPIC -shared -DAMD_INTERNAL_BUILD -I"$ROCM_PATH/include" \
   -I"$ROCM_PATH/include/hsa" -o "$STRATA_SRC/build-lct-kmirror/libkmirror.so" "$HERE/kmirror.cpp"

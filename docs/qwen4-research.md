@@ -107,6 +107,8 @@ tokens): 5.0 s for a new picture with a 30-token answer, 0.8-1.4 s once cached. 
 
 **A lossy default was on.** gfx11 turns on `STRATA_HC_Q8` by default: the hyper-connection weights read as 8-bit.
 The 12-04 config ran with it. Off (`STRATA_HC_Q8=0` in both configs), the old engine gave code 130-133, prose 86-96.
+(Corrected 2026-12-10: not lossy for Qwen4. The GGUF stores these weights as Q8_0, so `STRATA_HC_Q8=1` reads the
+file's own values and the pack's BF16 copy is their rounding. On since 2026-12-10 with `STRATA_HC_Q8_FUSED=1`.)
 
 | Server, 4 slots | Code | Prose |
 |---|---|---|

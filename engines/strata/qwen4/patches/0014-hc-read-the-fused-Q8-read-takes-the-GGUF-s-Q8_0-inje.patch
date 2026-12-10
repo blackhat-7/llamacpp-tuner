@@ -1,0 +1,187 @@
+From 69442367c548483862d3c5b7464fcd0591f20140 Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 08:02:02 +0530
+Subject: [PATCH 14/17] hc read: the fused Q8 read takes the GGUF's Q8_0 inject
+ rows
+
+The Qwen4 GGUF stores hc_*_inject.weight as Q8_0, so with STRATA_HC_Q8=1
+every layer's read has q8_inject set. The fused read declined those reads
+without a word and the S23 kernels ran: the earlier A/B and exactness runs
+measured the S23 path, not this one.
+
+The inject block now reads its 4 rows from q8_inject like the down rows
+(one weight format, so the per-format template is gone). It declines only
+when the inject rows are BF16 with no Q8_0 copy, and says so once.
+
+hcbench (Q8_0 inject rows, and the head's read with none) matches an fp64
+reference to 5e-5. In-graph (KT trace) per read, T = 1..4:
+  BF16 fused (live) 14.2 / 16.5 / 18.3 / 20.6 us
+  S23 two kernels   15.5 / 17.3 / 19.1 / 21.4 us
+  fused Q8          9.0 / 10.4 / 12.2 / 13.9 us
+exact.sh: 11 of 200 positions differ (S23 Q8 path 13, live build 17).
+Replay A/B, tok/s: BF16 fused 166.3 / 166.7 / 166.0, S23 163.7,
+fused Q8 175.3 / 172.1 / 173.7.
+---
+ engine/src/kernels/cuda/rdna_gr.cu | 71 ++++++++++++------------------
+ 1 file changed, 27 insertions(+), 44 deletions(-)
+
+diff --git a/engine/src/kernels/cuda/rdna_gr.cu b/engine/src/kernels/cuda/rdna_gr.cu
+index f2ba6d7..081b68f 100644
+--- a/engine/src/kernels/cuda/rdna_gr.cu
++++ b/engine/src/kernels/cuda/rdna_gr.cu
+@@ -638,8 +638,8 @@ unsigned* gr_bar_for(int dev, cudaStream_t st) {
+ // fp32; activations, products and sums stay fp32: the file's values, in another summation order than launch_q8's.
+ // A lane reads one pair of blocks (68 bytes, dword aligned: 64 columns) of two rows and dots both with the same
+ // activations.  One launch of QF_DOWN + QF_UP blocks of 8 waves:
+-//   down block (rg, s): rows 32 rg .. 32 rg + 31 (rg = LR / 32: the HC inject rows, BF16) of slice s (stream s / 2,
+-//     half s % 2), a wave 4 rows: stages R' * w_norm in LDS, writes the slice's partial dot per row (rg 0 also the
++//   down block (rg, s): rows 32 rg .. 32 rg + 31 (rg = LR / 32: the HC inject rows, q8_inject) of slice s (stream
++//     s / 2, half s % 2), a wave 4 rows: stages R' * w_norm in LDS, writes the slice's partial dot per row (rg 0 also the
+ //     slice's sum of squares), arrives at the grid barrier and leaves.
+ //   up block u: columns 32 u .. 32 u + 31 of every stream (128 up rows, a wave 16 of one stream).  Its weights, R' and
+ //     w_norm load while the down blocks run; after the barrier: rs, lo, the up dots, R_out, mixed and its q8_1 image
+@@ -684,16 +684,6 @@ __device__ __forceinline__ void q8_pair_dequant(const uint32_t (&v)[QPW], float
+     }
+ }
+ 
+-__device__ __forceinline__ void bf16_64(const uint4 (&v)[8], float (&w)[64]) {
+-#pragma unroll
+-    for (int j = 0; j < 8; ++j) {
+-        w[8 * j + 0] = __uint_as_float(v[j].x << 16); w[8 * j + 1] = __uint_as_float(v[j].x & 0xffff0000u);
+-        w[8 * j + 2] = __uint_as_float(v[j].y << 16); w[8 * j + 3] = __uint_as_float(v[j].y & 0xffff0000u);
+-        w[8 * j + 4] = __uint_as_float(v[j].z << 16); w[8 * j + 5] = __uint_as_float(v[j].z & 0xffff0000u);
+-        w[8 * j + 6] = __uint_as_float(v[j].w << 16); w[8 * j + 7] = __uint_as_float(v[j].w & 0xffff0000u);
+-    }
+-}
+-
+ // a0[k] = w0 . x_k and a1[k] = w1 . x_k over 64 LDS values x_k = xp[k S .. k S + 63], each sum in column order.  Every
+ // token's next 4 values are read before this step's sums: 2 T reads in flight.  The empty asm (on the sums, and
+ // ordering memory) keeps it so: left alone the compiler hoists all 16 T reads ahead of the sums and spills.
+@@ -726,16 +716,17 @@ __device__ __forceinline__ void q8f_dot(const float (&w0)[64], const float (&w1)
+     }
+ }
+ 
+-// INJ: the inject block, its 4 BF16 rows in wave 0 (an instantiation of its own: the Q8_0 and BF16 rows' registers
+-// would otherwise both stay live across the staging)
+-template <int T, bool INJ>
++// The inject block (rg = QF_RG - 1) has 4 rows, all in wave 0; the head's read has none.
++template <int T>
+ __device__ __forceinline__ void q8f_down(const RdnaGr& m, const int rg, const int s, float* sm) {
+     float* xs = sm;                 // [T][QF_XH]: R' * w_norm of the slice
+     float* sq = sm + T * QF_XH;     // [QF_W][T]: the waves' sums of squares
+     const int t = threadIdx.x, lane = t & 31, wv = t >> 5, p = lane & 15;
+     const int c = s >> 1, h = s & 1, e0 = c * N + h * H;
+-    const int row = (INJ ? 0 : 32 * rg) + 4 * wv + 2 * (lane >> 4);   // this lane's rows: row and row + 1
+-    const bool act = !INJ || (wv == 0 && m.a[0].w_inject != nullptr);
++    const bool inj = rg == QF_RG - 1;
++    const int row = (inj ? 0 : 32 * rg) + 4 * wv + 2 * (lane >> 4);   // this lane's rows: row and row + 1
++    const uint8_t* wq = inj ? m.a[0].q8_inject : m.a[0].q8_down;
++    const bool act = !inj || (wv == 0 && wq != nullptr);
+     // every activation load is issued before the weights: a wait for one is then never a wait for the weights
+     const float4 g = *reinterpret_cast<const float4*>(m.a[0].w_norm + e0 + 4 * t);
+     float4 rr[T], bb[T];
+@@ -749,20 +740,12 @@ __device__ __forceinline__ void q8f_down(const RdnaGr& m, const int rg, const in
+         }
+     }
+     uint32_t v[2][QPW];
+-    uint4 wb[2][8];
+-    if (!INJ) {
+-        const uint32_t* w = reinterpret_cast<const uint32_t*>(m.a[0].q8_down + (size_t) row * (D / 32 * QB) +
+-                                                              (size_t) (e0 / 32) * QB + QP * p);
++    if (act) {
++        const uint32_t* w = reinterpret_cast<const uint32_t*>(wq + (size_t) row * (D / 32 * QB) + (size_t) (e0 / 32) * QB + QP * p);
+ #pragma unroll
+         for (int r = 0; r < 2; ++r)
+ #pragma unroll
+             for (int j = 0; j < QPW; ++j) v[r][j] = __builtin_nontemporal_load(w + r * (D / 32 * QB / 4) + j);
+-    } else if (act) {
+-        const uint4* w = reinterpret_cast<const uint4*>(m.a[0].w_inject + (size_t) row * D + e0 + 64 * p);
+-#pragma unroll
+-        for (int r = 0; r < 2; ++r)
+-#pragma unroll
+-            for (int j = 0; j < 8; ++j) wb[r][j] = ntload(w + r * (D / 8) + j);
+     }
+     float ssp[T];
+ #pragma unroll
+@@ -775,7 +758,7 @@ __device__ __forceinline__ void q8f_down(const RdnaGr& m, const int rg, const in
+         *reinterpret_cast<float4*>(&xs[k * QF_XH + qf_pad<128>(4 * t)]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+         ssp[k] = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, r.x * r.x)));
+     }
+-    if (!INJ && rg == 0) {
++    if (rg == 0) {
+ #pragma unroll
+         for (int k = 0; k < T; ++k) {
+             const float x = wsum(ssp[k]);
+@@ -783,23 +766,18 @@ __device__ __forceinline__ void q8f_down(const RdnaGr& m, const int rg, const in
+         }
+     }
+     __syncthreads();
+-    if (!INJ && rg == 0 && t < T) {
++    if (rg == 0 && t < T) {
+         float x = 0.0f;
+         for (int w = 0; w < QF_W; ++w) x += sq[w * T + t];
+         m.ss[t * 2 * HC + s] = x;
+     }
+     if (!act) return;
+     float w0[64], w1[64];
+-    if (!INJ) {
+-        q8_pair_dequant(v[0], w0);
+-        q8_pair_dequant(v[1], w1);
+-    } else {
+-        bf16_64(wb[0], w0);
+-        bf16_64(wb[1], w1);
+-    }
++    q8_pair_dequant(v[0], w0);
++    q8_pair_dequant(v[1], w1);
+     float a0[T], a1[T];
+     q8f_dot<T, QF_XH>(w0, w1, xs + qf_pad<128>(64 * p), a0, a1);
+-    const int prow = (INJ ? LR : 0) + row;
++    const int prow = (inj ? LR : 0) + row;
+ #pragma unroll
+     for (int k = 0; k < T; ++k) {
+         const float y0 = wsum16(a0[k]), y1 = wsum16(a1[k]);
+@@ -852,7 +830,7 @@ __device__ __forceinline__ void q8f_up(const RdnaGr& m, const int u, float* sm,
+     for (int k = 0; k < T; ++k)
+ #pragma unroll
+         for (int j = 0; j < 2 * HC; ++j) pp[k][j] = m.part[((size_t) k * 2 * HC + j) * PR + t];
+-    const bool inj = u == 0 && m.a[0].w_inject != nullptr;
++    const bool inj = u == 0 && m.a[0].q8_inject != nullptr;
+     const int kk = t / HC, cs = t - kk * HC;
+     float r = 0.0f, pi[2 * HC];
+     if (t < T * HC) {
+@@ -942,9 +920,7 @@ __global__ void __launch_bounds__(QF_T) rdna_gr_q8f(RdnaGr m) {
+     const uint64_t t0 = (uint64_t) wall_clock64();
+     const int b = (int) blockIdx.x;
+     if (b < QF_DOWN) {
+-        const int rg = b / (2 * HC), s = b % (2 * HC);
+-        if (rg == QF_RG - 1) q8f_down<T, true>(m, rg, s, sm);
+-        else q8f_down<T, false>(m, rg, s, sm);
++        q8f_down<T>(m, b / (2 * HC), b % (2 * HC), sm);
+         grid_arrive(m.bar, gridDim.x);
+     } else {
+         q8f_up<T>(m, b - QF_DOWN, sm, t0);
+@@ -1043,11 +1019,18 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
+     }
+ }
+ 
+-// STRATA_HC_Q8_FUSED=1: the Q8_0 read (a[0].q8_down / q8_up, BF16 inject rows) in one launch.  false: not run here
+-// (the switch is off, the shape or the window does not fit, the barrier word is missing), the caller's read runs.
++// STRATA_HC_Q8_FUSED=1: the Q8_0 read (a[0].q8_down / q8_up / q8_inject) in one launch.  false: not run here (the
++// switch is off, the inject rows have no Q8_0 copy, the shape or the window does not fit, the barrier word is
++// missing), the caller's read runs.
+ bool rdna_gr_q8_read(const FusedGrArgs* a, int n_tok, float* scratch, void* stream, unsigned long long* sb, int si) {
+     if constexpr (!kQ8fShapeOk) return false;
+-    if (!q8f_requested() || a[0].q8_inject != nullptr || n_tok < 1 || n_tok > kFusedGrMaxT) return false;
++    if (!q8f_requested() || n_tok < 1 || n_tok > kFusedGrMaxT) return false;
++    if (a[0].w_inject != nullptr && a[0].q8_inject == nullptr) {
++        static bool said = false;
++        if (!said) std::fprintf(stderr, "strata hc: STRATA_HC_Q8_FUSED=1: the HC inject rows have no Q8_0 copy (STRATA_HC_Q8_INJECT=1 makes one): the two-kernel read runs\n");
++        said = true;
++        return false;
++    }
+     for (int t = 1; t < n_tok; ++t)
+         if (a[t].eps != a[0].eps) return false;   // the kernel reads token 0's
+     int dev = 0;
+-- 
+2.56.0
+

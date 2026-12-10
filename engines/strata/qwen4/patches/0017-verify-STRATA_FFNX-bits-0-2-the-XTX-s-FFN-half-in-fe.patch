@@ -1,0 +1,396 @@
+From fc3da47b5ad11f748125daca06f296a46e409c70 Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 08:36:01 +0530
+Subject: [PATCH 17/17] verify: STRATA_FFNX bits 0-2, the XTX's FFN half in
+ fewer, earlier launches (HIP, default off)
+
+Bit 0: the router tail rings sooner. Each token's top-k block copies its
+row of x to the mapped doorbell buffer as it starts (fenced at system
+scope before the last-block count), so the doorbell copies none
+(RouteTail::x_copied; the ring value is the previous patch's).
+Bit 1: no copy of the mapped rows. The hits combine waits for the host's
+and the helper card's flags and reads the rows from the mapped buffer
+itself (native_moe_combine_multi_hits_mapped).
+Bit 2: the one-token window takes STRATA_FFN_FUSE bit 0's fusions too: the
+shared gate row in the router launch (the single-row kernel's SEG2 block),
+gate + up in one launch (native_small_mmvq_kernel PAIR), the gate's sigmoid
+and the hits in the combine.
+
+Prose window hashes (109 windows, T1-T4) bitwise equal with STRATA_FFNX=7
+and unset. Replay prose with STRATA_NV_DIRECT=1: 173.7/175.1 -> 182.7/180.4
+tok/s, wait for rings 8.06 -> 7.67 ms/round.
+---
+ engine/include/strata/kernels/native_moe.hpp  |  7 +++
+ .../include/strata/kernels/router_top10.hpp   |  3 ++
+ engine/src/core/layer.cpp                     |  4 ++
+ engine/src/core/verify.cpp                    | 33 +++++++++---
+ engine/src/kernels/cuda/hits_publish.cuh      |  8 ++-
+ engine/src/kernels/cuda/native_mmvq.cu        | 34 +++++++++++--
+ engine/src/kernels/cuda/native_moe.cu         | 50 ++++++++++++++++---
+ engine/src/kernels/cuda/router_top10.cu       | 13 ++++-
+ 8 files changed, 133 insertions(+), 19 deletions(-)
+
+diff --git a/engine/include/strata/kernels/native_moe.hpp b/engine/include/strata/kernels/native_moe.hpp
+index c3f695c..64a2ef1 100644
+--- a/engine/include/strata/kernels/native_moe.hpp
++++ b/engine/include/strata/kernels/native_moe.hpp
+@@ -24,6 +24,13 @@ bool native_moe_combine_hits_supported(const float* parts, const float* shared,
+ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
+                                          const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
+                                          int n_tok, void* stream, const float* shared_gate = nullptr);
++/// STRATA_FFNX bit 1: the same as native_moe_combine_multi_hits_added after copy_rows_from_mapped_after, in one launch:
++/// `mapped` is the host-mapped rows that copy read (its +0.0 for the rows in dst), read here once wait_flag (and
++/// wait_flag2, if not null) reach wait_value.  Bitwise the two launches.
++void native_moe_combine_multi_hits_mapped(const float* mapped, const float* hits, const int32_t* dst, const int32_t* count,
++                                          const float* weights, const float* shared, float* output, int64_t n_embd,
++                                          int64_t k, int n_tok, void* stream, const float* shared_gate,
++                                          const uint32_t* wait_flag, const uint32_t* wait_flag2, uint32_t wait_value);
+ void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
+                               int64_t n_embd, int64_t k, int n_tok, void* stream);
+ /// STRATA_VERIFY_RESIDENT: the same, reading every part as `0.0f + hit[i]` - bitwise what a zeroed part row plus
+diff --git a/engine/include/strata/kernels/router_top10.hpp b/engine/include/strata/kernels/router_top10.hpp
+index bbf3570..1bb0651 100644
+--- a/engine/include/strata/kernels/router_top10.hpp
++++ b/engine/include/strata/kernels/router_top10.hpp
+@@ -43,6 +43,9 @@ struct RouteTail {
+     float* w_out;   // STRATA_NV_PSUM: the routing weights beside the ids (the helper sums with them); null: not
+     int32_t* hit_out;   // STRATA_NV_DIRECT: per id, whether this card computes it (hits_publish::doorbell); null: not
+     uint32_t ring;      // nonzero: the step's ring, stored as the doorbell (no read of the host's word over PCIe); 0: seq + 1
++    // STRATA_FFNX bit 0: each token's block copies its own row of x to x_out as it starts (system-fenced before the
++    // last-block count, so before the ring), and the doorbell copies none.  false: as before.
++    bool x_copied = false;
+ };
+ /// router_top10 with `tail` in the same launch.  False (nothing launched) unless it is HIP's fast kernel at 256 threads
+ /// (225..256 experts, k <= 32, n_tokens * k <= 256).
+diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
+index 94ad4b6..061668f 100644
+--- a/engine/src/core/layer.cpp
++++ b/engine/src/core/layer.cpp
+@@ -477,6 +477,10 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
+              bf16_gemv_fp32_mmvf_multi_aux(x, g.n_embd, (const uint16_t*) w_router->data, logits, g.n_expert, g.n_embd,
+                                            g.n_expert, n, fuse->w_aux, fuse->y_aux, 1, stream))
+         fuse->aux_done = true;
++    else if (fuse != nullptr && fuse->w_aux != nullptr && n == 1 &&   // one row: the single-row kernel, + the aux row's block
++             bf16_gemv_fp32_mmvf_multi2(x, g.n_embd, (const uint16_t*) w_router->data, logits, g.n_expert, g.n_expert,
++                                        fuse->w_aux, fuse->y_aux, 1, 1, g.n_embd, 1, stream))
++        fuse->aux_done = true;
+     else
+         bf16_gemv_fp32_mmvf_cols(x, (const uint16_t*) w_router->data, logits, g.n_embd, g.n_expert, n, stream);
+ #if defined(STRATA_USE_HIP)
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 998ed12..6a20a0a 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -205,6 +205,13 @@ inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv
+ // launches it replaces.  Bit 0: STRATA_LFUSE's three there (the shared expert's gate row in the router GEMV, its sigmoid and
+ // scale in the hits combine, gate + up in one launch).  Bit 1: the doorbell and the hits plan in the router top-k's last block.
+ inline int g_ffn_fuse() { static const int v = [] { const char* e = std::getenv("STRATA_FFN_FUSE"); return e != nullptr ? std::atoi(e) : 0; }(); return v; }
++// STRATA_FFNX (HIP, the solo device-hits window with STRATA_FFN_FUSE bit 1; each bit bitwise the launches it changes).
++// Bit 0: the router tail rings sooner - each token's top-k block copies its row of x out as it starts, and the ring is
++// stored, not read-modify-written over PCIe (RouteTail::ring).  Bit 1: no copy of the mapped rows - the hits combine
++// waits for them and reads them itself (native_moe_combine_multi_hits_mapped).  Bit 2: the one-token window takes
++// STRATA_FFN_FUSE bit 0's fusions too (the shared gate row in the router launch, its sigmoid in the hits combine, gate
++// + up in one launch) and the hits in the combine.
++inline int g_ffnx() { static const int v = [] { const char* e = std::getenv("STRATA_FFNX"); return e != nullptr ? std::atoi(e) : 0; }(); return v; }
+ // STRATA_ATTN_FUSE (HIP, the solo window, FP16 KV): fewer launches in the attention halves, each bitwise the launches
+ // it replaces (checked on gfx1100 only).  Bit 0: a QSA layer's K norm + RoPE + K/V append, query and indexer-query norm +
+ // RoPE, indexer tail snapshot + key append in one launch (native_qsa_post_project).  Bit 1: the QSA attention's merge,
+@@ -1808,7 +1815,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+     // STRATA_FFN_FUSE bit 0: lfuse_on's fusions in the device-hits window, where the hits combine applies the gate (post)
+     auto dh_lfuse = [&](int tb, int n) {
+ #if defined(STRATA_USE_HIP)
+-        return (g_ffn_fuse() & 1) && dev_hits && native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 &&
++        return (g_ffn_fuse() & 1) && dev_hits && native_moe_combine_enabled() && dec_batch &&
++               (n > 1 || (n == 1 && (g_ffnx() & 4))) && n <= 8 &&
+                shared_expert_native_bf16_enabled() && fuse_hits_on() && !prof_on_ && !remote_opt_ &&
+                native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+ #else
+@@ -3205,6 +3213,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #else
+                           peer_autonomous_ ? 0u : (uint32_t) ((l - lb_) * G + grp + 1)};
+ #endif
++        route_tail.x_copied = route_tail_on && (g_ffnx() & 1) && G == 1 && N % 4 == 0 && ((uintptr_t) xm & 15u) == 0 &&
++                              ((uintptr_t) (m_x_ + tb * N) & 15u) == 0;
+         bool plan_published = false;
+ #ifdef STRATA_Q4_OPT
+         bool plan_fused = false;
+@@ -3488,7 +3498,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                                       hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs, n);   // (a group holds <= n entries)
+             }
+         };
+-        bool hits_in_combine = false;
++        bool hits_in_combine = false, rows_in_combine = false;
+         if (ar_on()) {
+             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
+             stamp(l, 19, grp);
+@@ -3509,10 +3519,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 cudaEventRecord(ev_join_, sh_cs_);
+             }
+             const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
++            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && dec_batch &&   // (sg_gated_: dh_lfuse, this)
++                              (n > 1 || (g_ffnx() & 4)) &&
++                              native_moe_combine_enabled() && n <= 8 &&
++                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
++            // STRATA_FFNX bit 1: no copy - the combine waits for the rows and reads them from the mapped buffer itself
++            rows_in_combine = (g_ffnx() & 2) && fuse_rows && hits_in_combine &&
++                              native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+             if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
+             if (!fuse_rows && nvd) wait_flag_ge(m_nflag_, ring, cs);   // STRATA_NV_DIRECT: the helper card's rows too
+             stamp(l, 23, grp);
+-            if (fuse_rows)
++            if (rows_in_combine) {
++            } else if (fuse_rows)
+                 copy_rows_from_mapped_after(m_flag_, nvd ? m_nflag_ : nullptr, ring, parts_out,
+                                             m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N, p_dst, p_counts + 1, cs);
+             else if (dec_batch)
+@@ -3520,9 +3538,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                                       p_dst, p_counts + 1, cs);
+             else
+                 copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
+-            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && dec_batch && n > 1 &&   // (sg_gated_: dh_lfuse, this)
+-                              native_moe_combine_enabled() && n <= 8 &&
+-                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+         } else {
+             strata::dispatch::notef("experts layer: partial residency, plan from %ld (1 = device plan, 0 = host pool), pcie_mode=%ld, remote_opt=%ld", (long) device_plan_, (long) sink_.pcie_mode, (long) (remote_opt_ != nullptr));
+@@ -3621,6 +3636,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
+         if (hits_in_combine) {   // (sg_gated_: STRATA_FFN_FUSE bit 0, the shared expert's gate applied here as well)
+             try {
++                if (rows_in_combine)
++                    native_moe_combine_multi_hits_mapped(m_ymiss_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1,
++                                                         w_ + tb * K, shared_ + tb * N, bo_ + tb * N, N, K, n, cs,
++                                                         sg_gated_[grp] ? sh_g_ + tb : nullptr, m_flag_,
++                                                         nvd ? m_nflag_ : nullptr, ring);
++                else
+                 native_moe_combine_multi_hits_added(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
+                                                     shared_ + tb * N, bo_ + tb * N, N, K, n, cs, sg_gated_[grp] ? sh_g_ + tb : nullptr);
+             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+diff --git a/engine/src/kernels/cuda/hits_publish.cuh b/engine/src/kernels/cuda/hits_publish.cuh
+index 0e2e8d8..aeb7a3f 100644
+--- a/engine/src/kernels/cuda/hits_publish.cuh
++++ b/engine/src/kernels/cuda/hits_publish.cuh
+@@ -107,11 +107,13 @@ __device__ __forceinline__ void plan(const int32_t* __restrict__ ids, int n, int
+ // ring after them: `ring` where it is nonzero (the step's own, stored: no read of the host's word over PCIe), else
+ // seq + 1; with w_out, the weights w[0, k) beside the ids; with hit_out, per id 1 where it is resident (the plan below
+ // computes it here), else 0 (STRATA_NV_DIRECT: the NVIDIA helper takes the others it holds).  blockDim.x >= k.
++// x_copied (STRATA_FFNX bit 0): x is already in x_out (router_top10_tail's blocks copied it and fenced it).
+ __device__ __forceinline__ void doorbell(const float* __restrict__ x, const int32_t* __restrict__ ids,
+                                          const int32_t* __restrict__ d_res, int n_expert, int n, int k, float* x_out,
+                                          int32_t* ids_out, uint32_t* seq, int fence_after,
+                                          const float* __restrict__ w = nullptr, float* w_out = nullptr,
+-                                         int32_t* hit_out = nullptr, uint32_t ring = 0) {
++                                         int32_t* hit_out = nullptr, uint32_t ring = 0,
++                                         bool x_copied = false) {
+     int any_miss = 0;
+     if ((int) threadIdx.x < k) {
+         const int32_t id = ids[threadIdx.x];
+@@ -120,7 +122,9 @@ __device__ __forceinline__ void doorbell(const float* __restrict__ x, const int3
+         if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
+         if (hit_out != nullptr) hit_out[threadIdx.x] = any_miss ? 0 : 1;
+     }
+-    if (__syncthreads_or(any_miss)) {
++    if (x_copied) {
++        if ((int) threadIdx.x < k) __threadfence_system();
++    } else if (__syncthreads_or(any_miss)) {
+         if ((n & 3) == 0 && (((uintptr_t) x | (uintptr_t) x_out) & 15) == 0)   // 16-byte stores over the link
+             for (int i = threadIdx.x; i < n / 4; i += blockDim.x) ((float4*) x_out)[i] = ((const float4*) x)[i];
+         else
+diff --git a/engine/src/kernels/cuda/native_mmvq.cu b/engine/src/kernels/cuda/native_mmvq.cu
+index 232d0e8..841f394 100644
+--- a/engine/src/kernels/cuda/native_mmvq.cu
++++ b/engine/src/kernels/cuda/native_mmvq.cu
+@@ -854,15 +854,23 @@ __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
+ 
+ // QI=4 for Q4_0/Q5_0/IQ4_NL and QI=8 for Q8_0. With VDR=2 this preserves
+ // the pinned 64/32-block iteration and 2048/1024-element small-K thresholds.
+-template<typename Weight, int Qi, bool SmallK>
++// PAIR (native_mmvq_pair's one-column case, STRATA_FFNX bit 2): blocks from n_out on compute row blockIdx.x - n_out of
++// w2 into y2 - each block exactly a block of the plain launch for its matrix.
++template<typename Weight, int Qi, bool SmallK, bool PAIR = false>
+ __launch_bounds__(WARPS * WARP, 1)
+ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
+                                          const Q81Block* __restrict__ x,
+-                                         float* __restrict__ y, int n_in, int n_out) {
++                                         float* __restrict__ y, int n_in, int n_out,
++                                         const Weight* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
+     constexpr int ROWS = SmallK ? WARPS : 1;
+     constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
+     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+-    const int row0 = ROWS * int(blockIdx.x);
++    int bx = int(blockIdx.x);
++    if constexpr (PAIR) {
++        const int nb = SmallK ? (n_out + WARPS - 1) / WARPS : n_out;
++        if (bx >= nb) { w = w2; y = y2; bx -= nb; }
++    }
++    const int row0 = ROWS * bx;
+     const int blocks_per_row = n_in / 32;
+     float tmp[ROWS] = {};
+     for (int kbx = tid / (Qi / 2); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
+@@ -1238,6 +1246,11 @@ struct SmallTraits<IQ4NLBlock, 4> {
+ // llama.cpp's generic multi-column table (ncols 2-4: 4 warps; 5-8: 2 warps; always 2 rows per block): faster,
+ // equal to ncols = 1 only to float rounding (the cross-warp reduction groups partial sums differently).
+ bool g_multi_exact = true;   // until the upstream layout is timed on an idle GPU (plan rule: default only what is measured)
++// STRATA_FFNX bit 2 (the verify window's one-token FFN half): native_mmvq_pair takes one column too
++bool pair_one_col_on() {
++    static const bool on = [] { const char* e = std::getenv("STRATA_FFNX"); return e != nullptr && (std::atoi(e) & 4) != 0; }();
++    return on;
++}
+ // B6 STRATA_B6_MMVQ_ROWS (lab, default 0 = off): see native_mmvq_set_b6_rows
+ // read at first use (not at load): a per-architecture default set at start (nv_defaults.hpp) must be seen
+ int g_b6_rows = -1;
+@@ -3756,6 +3769,21 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
+ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
+                       int n_in, int n_out, int ncols, void* stream) {
+     using F = SmallTraits<Q80Block, 8>;
++#if !defined(STRATA_HIP_GFX906)
++    // one column (STRATA_FFNX bit 2): where both calls would run native_small_mmvq_kernel<Q80Block, 8, false> (not
++    // packed, not the WMMA path), both in one launch of it
++    if (ncols == 1 && ggml_type == 8 && pair_one_col_on() && n_out > 0 && n_in > 0 && n_in % 32 == 0 &&
++        n_in / 32 >= 2 * WARPS * WARP / 8 && w1 && w2 && x_q8_1 && y1 && y2 && stream) {
++        const auto& reg1 = q8_packed_registry();
++        if (reg1.count(w1) || reg1.count(w2)) return false;
++        const dim3 threads(WARP, WARPS);
++        native_small_mmvq_kernel<Q80Block, 8, false, true><<<unsigned(2 * n_out), threads, 0, static_cast<cudaStream_t>(stream)>>>(
++            static_cast<const Q80Block*>(w1), static_cast<const Q81Block*>(x_q8_1), y1, n_in, n_out,
++            static_cast<const Q80Block*>(w2), y2);
++        launch_check();
++        return true;
++    }
++#endif
+     // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
+     if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
+         n_in / F::DIV < F::BPI || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
+diff --git a/engine/src/kernels/cuda/native_moe.cu b/engine/src/kernels/cuda/native_moe.cu
+index 7e76d2e..a44a16f 100644
+--- a/engine/src/kernels/cuda/native_moe.cu
++++ b/engine/src/kernels/cuda/native_moe.cu
+@@ -22,6 +22,7 @@
+ // SOFTWARE.
+ #include "strata/kernels/native_moe.hpp"
+ #include "strata/kernels/verify_kernels.hpp"
++#include "strata/kernels/dp4a.hpp"
+ #include "strata/core/geometry.hpp"
+ #include <cuda_runtime.h>
+ #include <atomic>
+@@ -106,15 +107,27 @@ __global__ void combine_k10_vec4(const float4* __restrict__ parts4, const float*
+     output4[c4] = sum;
+ }
+ // GATED (STRATA_FFN_FUSE): `shared4` unscaled and sg the raw gate logit per token, scaled here as
+-// sigmoid_scale_rows_vec4_kernel did (its expression, each product rounded on its own) before the add
+-template<bool GATED = false>
++// sigmoid_scale_rows_vec4_kernel did (its expression, each product rounded on its own) before the add.
++// MAPPED (STRATA_FFNX bit 1): parts4 is the host-mapped rows copy_rows_from_mapped_kernel copied, read here once
++// wait_flag (and wait_flag2) reach wait_value, as that kernel waits; a hit row's part is its +0.0 (the copy's zeros)
++template<bool GATED = false, bool MAPPED = false>
+ __global__ void combine_k10_vec4_hits(const float4* __restrict__ parts4, const float4* __restrict__ hits4,
+                                       const int32_t* __restrict__ dst, const int32_t* __restrict__ count,
+                                       const float* __restrict__ weights, const float4* __restrict__ shared4,
+-                                      float4* __restrict__ output4, int64_t n4, const float* __restrict__ sg = nullptr) {
++                                      float4* __restrict__ output4, int64_t n4, const float* __restrict__ sg = nullptr,
++                                      const volatile uint32_t* wait_flag = nullptr,
++                                      const volatile uint32_t* wait_flag2 = nullptr, uint32_t wait_value = 0) {
+     const int64_t tk = blockIdx.y;
+     __shared__ int hit_mask;
+-    if (threadIdx.x == 0) hit_mask = 0;
++    if (threadIdx.x == 0) {
++        hit_mask = 0;
++        if constexpr (MAPPED) {
++            while (*wait_flag < wait_value) strata_spin_pause();
++            if (wait_flag2 != nullptr)
++                while (*wait_flag2 < wait_value) strata_spin_pause();
++            __threadfence_system();
++        }
++    }
+     __syncthreads();
+     const int nh = *count;
+     for (int h = threadIdx.x; h < nh; h += blockDim.x) {
+@@ -131,13 +144,13 @@ __global__ void combine_k10_vec4_hits(const float4* __restrict__ parts4, const f
+     const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+     if (c4 >= n4) return;
+     const float w0 = __ldg(weights + 0);
+-    float4 p0 = parts4[c4];
++    float4 p0 = MAPPED && (mask & 1) ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : parts4[c4];
+     if (mask & 1) { const float4 hh = hits4[c4]; p0.x += hh.x; p0.y += hh.y; p0.z += hh.z; p0.w += hh.w; }
+     float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
+ #pragma unroll
+     for (int expert = 1; expert < KU; ++expert) {
+         const float w = __ldg(weights + expert);
+-        float4 p = parts4[int64_t(expert) * n4 + c4];
++        float4 p = MAPPED && ((mask >> expert) & 1) ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : parts4[int64_t(expert) * n4 + c4];
+         if ((mask >> expert) & 1) { const float4 hh = hits4[int64_t(expert) * n4 + c4]; p.x += hh.x; p.y += hh.y; p.z += hh.z; p.w += hh.w; }
+         sum.x = fmaf(p.x, w, sum.x);
+         sum.y = fmaf(p.y, w, sum.y);
+@@ -228,6 +241,31 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits,
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
++void native_moe_combine_multi_hits_mapped(const float* mapped, const float* hits, const int32_t* dst, const int32_t* count,
++                                          const float* weights, const float* shared, float* output, int64_t n_embd,
++                                          int64_t k, int n_tok, void* stream, const float* shared_gate,
++                                          const uint32_t* wait_flag, const uint32_t* wait_flag2, uint32_t wait_value) {
++    if (!stream || wait_flag == nullptr || !native_moe_combine_hits_supported(mapped, shared, output, n_embd, k, n_tok) ||
++        ((uintptr_t) hits & 15u) != 0)
++        throw std::invalid_argument("native MoE combine (mapped rows) requires k = 10, aligned spans, a flag, 1..8 tokens");
++    const int64_t n4 = n_embd >> 2;
++    const dim3 grid(unsigned((n4 + 127) / 128), (unsigned) n_tok);
++    const auto s = static_cast<cudaStream_t>(stream);
++    const auto* p4 = reinterpret_cast<const float4*>(mapped);
++    const auto* h4 = reinterpret_cast<const float4*>(hits);
++    const auto* s4 = reinterpret_cast<const float4*>(shared);
++    auto* o4 = reinterpret_cast<float4*>(output);
++    const auto* f1 = (const volatile uint32_t*) wait_flag;
++    const auto* f2 = (const volatile uint32_t*) wait_flag2;
++    if (shared_gate != nullptr)
++        combine_k10_vec4_hits<true, true><<<grid, 128, 0, s>>>(p4, h4, dst, count, weights, s4, o4, n4, shared_gate, f1, f2,
++                                                              wait_value);
++    else
++        combine_k10_vec4_hits<false, true><<<grid, 128, 0, s>>>(p4, h4, dst, count, weights, s4, o4, n4, nullptr, f1, f2,
++                                                               wait_value);
++    const auto error = cudaGetLastError();
++    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
++}
+ void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
+                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
+     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
+diff --git a/engine/src/kernels/cuda/router_top10.cu b/engine/src/kernels/cuda/router_top10.cu
+index 30ddfb4..d4c6a89 100644
+--- a/engine/src/kernels/cuda/router_top10.cu
++++ b/engine/src/kernels/cuda/router_top10.cu
+@@ -298,6 +298,14 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
+     if (t >= n_tokens) return;
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+     const int nt = blockDim.x, nw = (nt + 31) >> 5;
++    if constexpr (TAIL) {
++        if (tail.x_copied) {   // STRATA_FFNX bit 0: this token's row of x out first (posted writes, fenced before the count)
++            const int64_t row4 = tail.n_x / n_tokens / 4;
++            const float4* src = reinterpret_cast<const float4*>(tail.x) + (int64_t) t * row4;
++            float4* dst = reinterpret_cast<float4*>(tail.x_out) + (int64_t) t * row4;
++            for (int64_t i = tid; i < row4; i += nt) dst[i] = src[i];
++        }
++    }
+     const float* l = logits + (size_t) t * n_expert;
+     // the max: as router_top10_kernel (exact, order-independent)
+     float mx = -INFINITY;
+@@ -390,7 +398,8 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
+     }
+     if constexpr (TAIL) {
+         __shared__ bool s_last;
+-        __threadfence();   // this block's ids before its count
++        if (tail.x_copied) __threadfence_system();   // (STRATA_FFNX bit 0) this block's x row too, at system scope
++        else __threadfence();   // this block's ids before its count
+         __syncthreads();
+         if (tid == 0) s_last = atomicAdd(&g_route_tail_done, 1u) == gridDim.x - 1;
+         __syncthreads();
+@@ -402,7 +411,7 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
+         // made.  (The fence after the ring stays: the verifier's mapped words are not coherent by default, and without
+         // it the XTX held the ring back - the 4070's copy wait grew 9.6 us a layer.)
+         hits_publish::doorbell(tail.x, ids, tail.res_layer, tail.n_expert, (int) tail.n_x, n, tail.x_out, tail.ids_out,
+-                               tail.seq, 1, weights, tail.w_out, tail.hit_out, tail.ring);
++                               tail.seq, 1, weights, tail.w_out, tail.hit_out, tail.ring, tail.x_copied);
+         hits_publish::plan<256>(ids, n, k, tail.res_layer, tail.n_expert, tail.cache_base, tail.slot_off, tail.blob,
+                                 tail.plan, tail.capx);
+     }
+-- 
+2.56.0
+

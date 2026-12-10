@@ -5,6 +5,12 @@
 // KMIRROR_NOACQ=1: a packet that runs from a copy and whose kernel invalidates its own caches at entry (a code object built
 // with the selfacq compiler pass exports __strata_selfacq) skips the command processor's agent-scope acquire. Its kernarg
 // loads may then precede the kernel's invalidation, which is safe only because a copy never changes.
+// With a large BAR (Resizable BAR), HIP puts graph kernargs in VRAM itself. The CPU reads VRAM through the BAR uncached
+// (~1 us a read: comparing them at every doorbell halved decode), so those bytes are never read or copied. HIP writes a
+// graph kernarg slot once (an update takes a new slot) and frees it only with its pool, so they too never change: the
+// first packet from such an address keeps its acquire, later ones skip it, and freeing the pool forgets its addresses.
+// HIP_FORCE_DEV_KERNARG=1 can put plain launches' kernargs in VRAM too, in slots HIP rewrites: then every VRAM packet
+// keeps its acquire.
 #include <hsa/hsa.h>
 #include <hsa/hsa_api_trace.h>
 #include <hsa/hsa_ext_amd.h>
@@ -32,12 +38,14 @@ std::unordered_map<uintptr_t, Copy>* copies;
 std::unordered_map<uint64_t, uint32_t>* ksizes;
 std::unordered_map<uint64_t, Arena>* arenas;
 std::unordered_set<uint64_t>* selfacq;  // kernel objects that invalidate their own caches
+std::unordered_map<uintptr_t, uint64_t>* vram_seen;  // VRAM kernarg address -> the kernel object that ran from it
+std::vector<std::pair<uintptr_t, uintptr_t>>* vram_pools;  // the VRAM allocations those addresses lie in
 hsa_ven_amd_loader_1_00_pfn_t loader;
 int loader_state = 0;  // 0 unknown, 1 ok, -1 unavailable
 char* staging = nullptr;
 const size_t kStaging = 1 << 20, kArena = 64u << 20, kAlign = 64, kBatchAlign = 256;
-int enabled = 1, noacq = 0;
-uint64_t n_kernel = 0, n_mirrored = 0, n_uploads = 0, n_upload_bytes = 0, n_changed = 0, n_noacq = 0;
+int enabled = 1, noacq = 0, vram_noacq = 1;
+uint64_t n_kernel = 0, n_mirrored = 0, n_uploads = 0, n_upload_bytes = 0, n_changed = 0, n_noacq = 0, n_vram = 0;
 
 void drop_acquire(hsa_kernel_dispatch_packet_t* p) {
   const uint16_t hdr = p->header;
@@ -64,6 +72,21 @@ uint32_t kernarg_size(uint64_t kobj) {
     memcpy(&sz, (const char*) host + 8, 4);
   (*ksizes)[kobj] = sz;
   return sz;
+}
+
+bool in_vram(uintptr_t a) {
+  for (const auto& [b, e] : *vram_pools)
+    if (a >= b && a < e) return true;
+  hsa_amd_pointer_info_t info{};
+  info.size = sizeof info;
+  hsa_device_type_t t;
+  if (amdx.hsa_amd_pointer_info_fn((void*) a, &info, nullptr, nullptr, nullptr) != HSA_STATUS_SUCCESS ||
+      info.type != HSA_EXT_POINTER_TYPE_HSA ||
+      core.hsa_agent_get_info_fn(info.agentOwner, HSA_AGENT_INFO_DEVICE, &t) != HSA_STATUS_SUCCESS || t != HSA_DEVICE_TYPE_GPU)
+    return false;
+  const auto b = (uintptr_t) info.agentBaseAddress;
+  vram_pools->push_back({b, b + info.sizeInBytes});
+  return true;
 }
 
 hsa_status_t pick_pool(hsa_amd_memory_pool_t p, void* out) {
@@ -121,10 +144,22 @@ void scan(Queue& Q, uint64_t last) {
     const uint16_t hdr = __atomic_load_n(&p->header, __ATOMIC_ACQUIRE);
     if ((hdr & 0xff) != HSA_PACKET_TYPE_KERNEL_DISPATCH || p->kernarg_address == nullptr) continue;
     n_kernel++;
+    const auto addr = (uintptr_t) p->kernarg_address;
+    if (auto v = vram_seen->find(addr); v != vram_seen->end()) {
+      n_vram++;
+      if (v->second != p->kernel_object) v->second = p->kernel_object;  // another kernel: this run keeps its acquire
+      else if (enabled && vram_noacq) drop_acquire(p);
+      continue;
+    }
     const uint32_t sz = kernarg_size(p->kernel_object);
     if (sz == 0 || sz > 4096) continue;
+    auto it = copies->find(addr);
+    if (it == copies->end()) {
+      if (in_vram(addr)) { vram_seen->emplace(addr, p->kernel_object); n_vram++; continue; }  // first run keeps its acquire
+      it = copies->emplace(addr, Copy{}).first;
+    }
     const uint8_t* h = (const uint8_t*) p->kernarg_address;
-    Copy& c = (*copies)[(uintptr_t) h];
+    Copy& c = it->second;
     if (c.kobj != p->kernel_object || c.size != sz || memcmp(c.bytes.data(), h, sz) != 0) {
       if (c.size != 0) n_changed++;
       c.kobj = p->kernel_object; c.size = sz; c.dev = nullptr; c.bytes.assign(h, h + sz);
@@ -215,27 +250,45 @@ hsa_status_t my_freeze(hsa_executable_t ex, const char* opts) {
   }
   return st;
 }
+hsa_status_t my_pool_free(void* ptr) {
+  {
+    std::lock_guard<std::mutex> l(mu);
+    const auto base = (uintptr_t) ptr;
+    for (auto it = vram_pools->begin(); it != vram_pools->end(); ++it) {
+      if (it->first != base) continue;
+      const uintptr_t end = it->second;
+      vram_pools->erase(it);
+      for (auto s = vram_seen->begin(); s != vram_seen->end();) s = s->first >= base && s->first < end ? vram_seen->erase(s) : std::next(s);
+      break;
+    }
+  }
+  return amdx.hsa_amd_memory_pool_free_fn(ptr);
+}
 hsa_status_t my_qdestroy(hsa_queue_t* q) {
   { std::lock_guard<std::mutex> l(mu); queues->erase(q->doorbell_signal.handle); }
   return core.hsa_queue_destroy_fn(q);
 }
 void report() {
-  fprintf(stderr, "kmirror: %s, %lu kernel packets, %lu from VRAM, %lu without acquire (%zu self-acquiring kernels), "
-          "%lu changed, %lu uploads (%lu KiB), scan %.1f ms\n", enabled ? "on" : "off", (unsigned long) n_kernel,
-          (unsigned long) n_mirrored, (unsigned long) n_noacq, selfacq->size(), (unsigned long) n_changed,
-          (unsigned long) n_uploads, (unsigned long) (n_upload_bytes >> 10), scan_us / 1000);
+  fprintf(stderr, "kmirror: %s, %lu kernel packets, %lu from VRAM copies, %lu from HIP's VRAM kernargs (%zu addresses), "
+          "%lu without acquire (%zu self-acquiring kernels), %lu changed, %lu uploads (%lu KiB), scan %.1f ms\n",
+          enabled ? "on" : "off", (unsigned long) n_kernel, (unsigned long) n_mirrored, (unsigned long) n_vram,
+          vram_seen->size(), (unsigned long) n_noacq, selfacq->size(), (unsigned long) n_changed, (unsigned long) n_uploads,
+          (unsigned long) (n_upload_bytes >> 10), scan_us / 1000);
 }
 }  // namespace
 
 extern "C" bool OnLoad(HsaApiTable* t, uint64_t, uint64_t, const char* const*) {
   if (const char* e = getenv("KMIRROR")) enabled = atoi(e);
   if (const char* e = getenv("KMIRROR_NOACQ")) noacq = atoi(e);
+  if (const char* e = getenv("HIP_FORCE_DEV_KERNARG")) vram_noacq = atoi(e) == 0;
   fprintf(stderr, "kmirror: loaded, KMIRROR=%d KMIRROR_NOACQ=%d\n", enabled, noacq);
   queues = new std::unordered_map<uint64_t, Queue>();
   copies = new std::unordered_map<uintptr_t, Copy>();
   ksizes = new std::unordered_map<uint64_t, uint32_t>();
   arenas = new std::unordered_map<uint64_t, Arena>();
   selfacq = new std::unordered_set<uint64_t>();
+  vram_seen = new std::unordered_map<uintptr_t, uint64_t>();
+  vram_pools = new std::vector<std::pair<uintptr_t, uintptr_t>>();
   core = *t->core_;
   amdx = *t->amd_ext_;
   t->core_->hsa_signal_store_screlease_fn = my_screl;
@@ -243,6 +296,7 @@ extern "C" bool OnLoad(HsaApiTable* t, uint64_t, uint64_t, const char* const*) {
   t->core_->hsa_queue_create_fn = my_qcreate;
   t->core_->hsa_queue_destroy_fn = my_qdestroy;
   t->core_->hsa_executable_freeze_fn = my_freeze;
+  t->amd_ext_->hsa_amd_memory_pool_free_fn = my_pool_free;
   atexit(report);
   return true;
 }

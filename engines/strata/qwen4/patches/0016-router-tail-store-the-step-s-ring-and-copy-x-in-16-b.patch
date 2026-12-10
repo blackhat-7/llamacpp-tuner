@@ -1,0 +1,129 @@
+From 85152d930f0b7c15aa07c7e37f4378cf30f0dd55 Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 08:41:05 +0530
+Subject: [PATCH 16/17] router tail: store the step's ring and copy x in
+ 16-byte stores
+
+The router top-k's last block publishes the doorbell (hits_publish::
+doorbell) and the hits plan; the layer's next kernels wait for the whole
+launch. The doorbell read the host's word back over PCIe to increment it.
+Each step rings once, in order, from the window's 0, so the tail now
+stores the step's ring (RouteTail::ring) - the same value, no read. An
+autonomous peer window keeps the increment: its release counts on
+increments past 0x40000000. The activations go to host memory in 16-byte
+stores where both ends are aligned.
+
+The fence after the ring stays. Without it the ring reached the host and
+the 4070 late (the verifier's mapped words are not coherent by default):
+the router launch was 4.4 us shorter but the copy kernel waited 9.6 us
+longer a layer.
+
+Kernel trace, prose replay, STRATA_NV_DIRECT=1: router_top10_fast_kernel
+<false, true> 18.29 -> 13.93 us a layer; copy_rows_from_mapped 11.81 ->
+11.18 us. Untraced prose replay, alternating: base 166.3-168.2 tok/s
+(mean 166.9 of 4), STRATA_NV_DIRECT=1 173.7 / 175.9 / 176.0, direct off
+168.6. Window hashes bitwise equal to the branch point with direct on
+and off, and with --adapt-every 4.
+---
+ engine/include/strata/kernels/router_top10.hpp |  1 +
+ engine/src/core/verify.cpp                     |  9 ++++++++-
+ engine/src/kernels/cuda/hits_publish.cuh       | 15 +++++++++------
+ engine/src/kernels/cuda/router_top10.cu        |  6 ++++--
+ 4 files changed, 22 insertions(+), 9 deletions(-)
+
+diff --git a/engine/include/strata/kernels/router_top10.hpp b/engine/include/strata/kernels/router_top10.hpp
+index f6455b2..bbf3570 100644
+--- a/engine/include/strata/kernels/router_top10.hpp
++++ b/engine/include/strata/kernels/router_top10.hpp
+@@ -42,6 +42,7 @@ struct RouteTail {
+     long long capx;
+     float* w_out;   // STRATA_NV_PSUM: the routing weights beside the ids (the helper sums with them); null: not
+     int32_t* hit_out;   // STRATA_NV_DIRECT: per id, whether this card computes it (hits_publish::doorbell); null: not
++    uint32_t ring;      // nonzero: the step's ring, stored as the doorbell (no read of the host's word over PCIe); 0: seq + 1
+ };
+ /// router_top10 with `tail` in the same launch.  False (nothing launched) unless it is HIP's fast kernel at 256 threads
+ /// (225..256 experts, k <= 32, n_tokens * k <= 256).
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 558710b..998ed12 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -3197,7 +3197,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             route_tail = {hits_.d_res + l * g.n_expert, (int) g.n_expert, xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K,
+                           m_seq_, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
+-                          nv_psum_ ? m_w_ + tb * K : nullptr, nvd ? m_hit_ + tb * K : nullptr};
++                          nv_psum_ ? m_w_ + tb * K : nullptr, nvd ? m_hit_ + tb * K : nullptr,
++                          // the step's ring, stored (each step rings once, in order, from the window's 0); an
++                          // autonomous peer's release counts on increments past its 0x40000000
++#ifdef STRATA_WITH_LOOP
++                          peer_autonomous_ ? 0u : (uint32_t) ((int64_t) sidx * G + grp + 1)};
++#else
++                          peer_autonomous_ ? 0u : (uint32_t) ((l - lb_) * G + grp + 1)};
++#endif
+         bool plan_published = false;
+ #ifdef STRATA_Q4_OPT
+         bool plan_fused = false;
+diff --git a/engine/src/kernels/cuda/hits_publish.cuh b/engine/src/kernels/cuda/hits_publish.cuh
+index 73e039b..0e2e8d8 100644
+--- a/engine/src/kernels/cuda/hits_publish.cuh
++++ b/engine/src/kernels/cuda/hits_publish.cuh
+@@ -104,14 +104,14 @@ __device__ __forceinline__ void plan(const int32_t* __restrict__ ids, int n, int
+ }
+ 
+ // The ids[0, k) to ids_out, the activations x[0, n) to x_out when an id is not resident (d_res null: never), then the
+-// ring (seq + 1) after them; with w_out, the weights w[0, k) beside the ids; with hit_out, per id 1 where it is
+-// resident (the plan below computes it here), else 0 (STRATA_NV_DIRECT: the NVIDIA helper takes the others it holds).
+-// blockDim.x >= k.
++// ring after them: `ring` where it is nonzero (the step's own, stored: no read of the host's word over PCIe), else
++// seq + 1; with w_out, the weights w[0, k) beside the ids; with hit_out, per id 1 where it is resident (the plan below
++// computes it here), else 0 (STRATA_NV_DIRECT: the NVIDIA helper takes the others it holds).  blockDim.x >= k.
+ __device__ __forceinline__ void doorbell(const float* __restrict__ x, const int32_t* __restrict__ ids,
+                                          const int32_t* __restrict__ d_res, int n_expert, int n, int k, float* x_out,
+                                          int32_t* ids_out, uint32_t* seq, int fence_after,
+                                          const float* __restrict__ w = nullptr, float* w_out = nullptr,
+-                                         int32_t* hit_out = nullptr) {
++                                         int32_t* hit_out = nullptr, uint32_t ring = 0) {
+     int any_miss = 0;
+     if ((int) threadIdx.x < k) {
+         const int32_t id = ids[threadIdx.x];
+@@ -121,14 +121,17 @@ __device__ __forceinline__ void doorbell(const float* __restrict__ x, const int3
+         if (hit_out != nullptr) hit_out[threadIdx.x] = any_miss ? 0 : 1;
+     }
+     if (__syncthreads_or(any_miss)) {
+-        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
++        if ((n & 3) == 0 && (((uintptr_t) x | (uintptr_t) x_out) & 15) == 0)   // 16-byte stores over the link
++            for (int i = threadIdx.x; i < n / 4; i += blockDim.x) ((float4*) x_out)[i] = ((const float4*) x)[i];
++        else
++            for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+         __threadfence_system();
+     } else if ((int) threadIdx.x < k) {
+         __threadfence_system();
+     }
+     __syncthreads();
+     if (threadIdx.x == 0) {
+-        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
++        *(volatile uint32_t*) seq = ring != 0 ? ring : *(volatile uint32_t*) seq + 1u;
+         if (fence_after) __threadfence_system();
+     }
+ }
+diff --git a/engine/src/kernels/cuda/router_top10.cu b/engine/src/kernels/cuda/router_top10.cu
+index 1ffc7d9..30ddfb4 100644
+--- a/engine/src/kernels/cuda/router_top10.cu
++++ b/engine/src/kernels/cuda/router_top10.cu
+@@ -398,9 +398,11 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
+         if (tid == 0) g_route_tail_done = 0;
+         __threadfence();   // the other blocks' ids after their counts
+         const int n = n_tokens * k;
+-        // doorbell_publish_res first (its fence_after: 1 on HIP), so the host starts on the misses while the plan is made
++        // doorbell_publish_res first (its fence_after: 1 on HIP), so the host starts on the misses while the plan is
++        // made.  (The fence after the ring stays: the verifier's mapped words are not coherent by default, and without
++        // it the XTX held the ring back - the 4070's copy wait grew 9.6 us a layer.)
+         hits_publish::doorbell(tail.x, ids, tail.res_layer, tail.n_expert, (int) tail.n_x, n, tail.x_out, tail.ids_out,
+-                               tail.seq, 1, weights, tail.w_out, tail.hit_out);
++                               tail.seq, 1, weights, tail.w_out, tail.hit_out, tail.ring);
+         hits_publish::plan<256>(ids, n, k, tail.res_layer, tail.n_expert, tail.cache_base, tail.slot_off, tail.blob,
+                                 tail.plan, tail.capx);
+     }
+-- 
+2.56.0
+

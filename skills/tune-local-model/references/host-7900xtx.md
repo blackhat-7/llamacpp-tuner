@@ -113,8 +113,9 @@ UD-Q4_K_XL (16.4 GiB), greedy, decode t/s over all generated tokens (the model a
   130-149, prose 96-102.
 - **`qwen4-vk`** (fallback): llama.cpp b12974 Vulkan on both cards, `-sm tensor -ts 12,28`, MTP 1, 64K: code 80, prose 67-71.
   The default split overloads the 4070; the projector must stay on the CPU (`--no-mmproj-offload`) or 128K spills to GTT.
-- **gfx11 defaults to override:** `STRATA_PF_GEMM=0` (on, long prompts give token id 0 only) and `STRATA_HC_Q8=0` (on by
-  default, 8-bit hyper-connection weights: lossy). v0.2.26 fixed `STRATA_HIP_FAST_DEC` (no draft accepted in PR #7774).
+- **gfx11 defaults to override:** `STRATA_PF_GEMM=0` (on, long prompts give token id 0 only) and `STRATA_HC_Q8`: 8-bit
+  hyper-connection weights. Qwen4's GGUF stores them as Q8_0, so `=1` is the file's own values (on since 2026-12-10,
+  with `STRATA_HC_Q8_FUSED=1`); for other models check the file's type first. v0.2.26 fixed `STRATA_HIP_FAST_DEC` (no draft accepted in PR #7774).
 - Slots cost 0.84 GiB VRAM each (fewer cached experts) and 5 GiB pinned RAM per 256K. `STRATA_BATCH_DECODE_SHARE=1.0`
   lets three slots write at 35-40 t/s beside a 100K read (18-19 at the default 0.5); `STRATA_PIPED_CONCURRENT` is for
   layer splits and slowed them to 12 on one GPU.

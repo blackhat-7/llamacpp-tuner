@@ -1,0 +1,1211 @@
+From 22fc9cc88981bbe7e7c1971afb42433948214aa8 Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 07:42:45 +0530
+Subject: [PATCH 12/17] nv helper: STRATA_NV_DIRECT, the 4070 serves a verify
+ window's layers without the host
+
+The helper card runs one CUDA graph per window shape. Per layer it waits
+for the XTX's doorbell word in host memory, builds claim()'s plan on the
+card, quantizes the rows to q8_1, runs the grouped experts, writes each
+token's weighted sum into its carrier row, and raises its own ring. The
+XTX's copy kernel waits for that ring as well as the host's flag. The
+host no longer stages, launches or waits for the helper per layer; it
+only zeroes the helper's other rows.
+
+- ABI 8: SnvDirectBufs and direct_open/close/table/window/status/abort.
+- The router tail's doorbell also publishes, per id, whether the XTX
+  computes it (hit_out), so the card's plan is claim()'s plan.
+- Off by default. STRATA_NV_DIRECT=1 turns it on; it needs
+  STRATA_NV_PSUM=1 and device hits (solo windows of one group).
+- No wait spins forever on the display card: a layer gives up after
+  STRATA_NV_DIRECT_TIMEOUT_S (default 40 s), and the verifier's release
+  aborts it.
+- Polls use ld.relaxed.sys: ptxas hoisted ld.global.cv out of the poll
+  loop, so a doorbell rung after the wait began was never seen.
+
+Prose window hashes (118 windows) are bitwise equal to the branch point
+with STRATA_NV_DIRECT=1 and with it off.
+---
+ engine/include/strata/core/nv_helper_abi.h    |  32 +-
+ engine/include/strata/core/remote_experts.hpp |  26 +-
+ engine/include/strata/core/verify.hpp         |  11 +
+ engine/include/strata/kernels/elementwise.hpp |   3 +
+ .../include/strata/kernels/router_top10.hpp   |   1 +
+ engine/src/core/expert_source.cpp             |   6 +-
+ engine/src/core/nv_helper_plugin.cu           | 442 +++++++++++++++++-
+ engine/src/core/remote_experts.cpp            |  95 +++-
+ engine/src/core/verify.cpp                    | 104 ++++-
+ engine/src/kernels/cuda/elementwise.cu        |  12 +-
+ engine/src/kernels/cuda/hits_publish.cuh      |   8 +-
+ engine/src/kernels/cuda/router_top10.cu       |   2 +-
+ engine/src/program/generate.cpp               |   4 +
+ 13 files changed, 713 insertions(+), 33 deletions(-)
+
+diff --git a/engine/include/strata/core/nv_helper_abi.h b/engine/include/strata/core/nv_helper_abi.h
+index c03a5c9..f82e7f1 100644
+--- a/engine/include/strata/core/nv_helper_abi.h
++++ b/engine/include/strata/core/nv_helper_abi.h
+@@ -12,7 +12,7 @@
+ extern "C" {
+ #endif
+ 
+-#define SNV_ABI 7
++#define SNV_ABI 8
+ 
+ /// One layer's expert format (strata::kernels::cpu::NativeFmt's fields the GPU kernels read).
+ typedef struct SnvFmt {
+@@ -21,6 +21,22 @@ typedef struct SnvFmt {
+     int had_gu, had_d, had_block;
+ } SnvFmt;
+ 
++/// STRATA_NV_DIRECT: the verifier's mapped words and rows (HIP pinned host memory; direct_open registers them here).
++/// The card serves a window's layers from them without the host: per layer it waits for the doorbell, takes the entries
++/// whose expert it holds and the XTX does not compute, and writes each token's weighted sum into the token's carrier
++/// row (the host's finish() rule) before it raises its own ring.  Entry arrays hold max_t x k values, `x` max_t rows of
++/// the model width, `rows` max_t x k of them.
++typedef struct SnvDirectBufs {
++    const uint32_t* seq;   ///< the doorbell: the XTX raises it to the step's number once the step's payload is out
++    const int32_t* ids;    ///< the routed experts
++    const int32_t* hit;    ///< per entry: nonzero where the XTX computes the expert itself
++    const float* w;        ///< the routing weights
++    const float* x;        ///< the expert input rows (floats)
++    float* rows;           ///< the expert output rows the XTX copies in
++    uint32_t* ring;        ///< this card's ring: the step's number once its carrier rows are written
++    int max_t, k, n_layers, n_expert;
++} SnvDirectBufs;
++
+ typedef struct SnvApi {
+     int abi;
+     /// Card number as CUDA counts it; spin = busy-wait syncs (the layer waits on this card).  Fills *free_bytes.
+@@ -51,6 +67,20 @@ typedef struct SnvApi {
+     /// waited for (cudaEvent stamps; 0 when off).
+     double (*gpu_ms)(void);
+     const char* (*last_error)(void);
++    /// STRATA_NV_DIRECT (SnvDirectBufs above): bind the verifier's buffers once; direct_close before they are freed.
++    int (*direct_open)(const SnvDirectBufs* b);
++    void (*direct_close)(void);
++    /// pinned, n_layers x n_expert: each expert's device address on this card (pool_base() + its slot offset), 0 where
++    /// the card has none.  The host writes it between windows; direct_window(..., table_dirty = 1) uploads it.
++    uint64_t* (*direct_table)(void);
++    /// A window: step i serves layer layers[i] (its format fmts[i]) at ring i + 1 for n_tok tokens.  One graph per
++    /// window shape, captured at its first use.  Returns at once.
++    int (*direct_window)(const int32_t* layers, const SnvFmt* fmts, int n_steps, int n_tok, int table_dirty);
++    /// 1 once the window's graph has finished, 0 while it runs, -1 when it failed (a CUDA error, or a step that waited
++    /// past STRATA_NV_DIRECT_TIMEOUT_S for its doorbell).
++    int (*direct_status)(void);
++    /// Ends the window's waits early (an error ends the window): its steps return without rows or rings.  Any thread.
++    void (*direct_abort)(void);
+ } SnvApi;
+ 
+ /// The plugin's one exported symbol.
+diff --git a/engine/include/strata/core/remote_experts.hpp b/engine/include/strata/core/remote_experts.hpp
+index 9a62227..b28bc5a 100644
+--- a/engine/include/strata/core/remote_experts.hpp
++++ b/engine/include/strata/core/remote_experts.hpp
+@@ -12,7 +12,8 @@
+ #include <utility>
+ #include <vector>
+ 
+-struct SnvApi;   // strata/core/nv_helper_abi.h
++struct SnvApi;          // strata/core/nv_helper_abi.h
++struct SnvDirectBufs;
+ 
+ namespace strata::core {
+ class RemoteExpertOpt;
+@@ -68,6 +69,22 @@ public:
+     /// routing weights at the same token index; the card then returns one weighted sum per token (rounding-level).
+     void set_psum(const float* x_base, const float* w_base) { ps_x_base_ = x_base; ps_w_base_ = w_base; }
+     static bool psum_wanted();   ///< STRATA_NV_PSUM=1
++    /// STRATA_NV_DIRECT=1 (opt-in; the NVIDIA helper with STRATA_NV_PSUM): a solo verify window's helper layers run on
++    /// the card without this thread.  The card's graph waits for each layer's doorbell, takes the entries claim() takes
++    /// (the doorbell's hit flags, its copy of this tier's residency), writes each token's sum into the token's carrier
++    /// row and raises its own ring, which the window's copy kernels wait for beside the host's flag.  The pool then
++    /// only claims (it leaves those rows to the card) and finish() zeroes the card's other rows.
++    static bool direct_wanted();
++    /// the verifier's mapped buffers (Verifier::init); direct_close() before they are freed
++    bool direct_open(const SnvDirectBufs& b, std::string& err);
++    void direct_close();
++    /// Before the window's own launch: step i serves layer layers[i] at ring i + 1.  claim() / dispatch() / finish()
++    /// take the direct path until direct_end().
++    bool direct_launch(const int32_t* layers, int n_steps, int n_tok, std::string& err);
++    void direct_end() { direct_on_ = false; }
++    bool direct_active() const { return direct_on_; }
++    int direct_status(std::string& err);   ///< 1: the card's window has finished, 0: it runs, -1: it failed (err)
++    void direct_abort();                   ///< any thread: the card's waits return at once (an error ends the window)
+ 
+     /// STRATA_PREFILL_HELPER_SOURCE (opt-in): copy up to `n` cached blobs into the host buffers `dst[i]`
+     /// on this helper's own stream and wait.  `hit[i]` is set where this helper held (layer, expert); the
+@@ -100,6 +117,9 @@ private:
+     bool open_nv(int slots, int64_t layers, int64_t experts, const std::vector<std::pair<int32_t, int32_t>>& ranked,
+                  const ExpertCache& primary, ExpertSource& source, std::vector<uint8_t>& claimed, std::string& err,
+                  bool auto_size);
++    /// STRATA_NV_PSUM: the claimed row that carries token t's sum, by the rows' weights `w` (claim order): the
++    /// heaviest, the first of equals; -1 when the token has no row here
++    int64_t carrier(int64_t t, const float* w) const;
+     const SnvApi* nv_ = nullptr;          ///< set: the slots live on an NVIDIA card (nv_helper())
+     std::vector<int32_t> nv_res_;         ///< NV: (layer, expert) -> slot, or -1
+     std::vector<uint64_t> nv_off_;        ///< NV: slot -> byte offset in the plugin's pool
+@@ -148,6 +168,10 @@ private:
+     const float* ps_x_base_ = nullptr;   ///< STRATA_NV_PSUM: the verifier's mapped input rows
+     const float* ps_w_base_ = nullptr;   ///< ... and its mapped routing weights (null: off)
+     int64_t ps_ntok_ = 0;                ///< the last dispatch's tokens
++    bool direct_on_ = false;             ///< STRATA_NV_DIRECT: the window in flight runs this tier on the card
++    bool direct_dirty_ = true;           ///< ... and nv_res_ changed since the card's copy of it was written
++    float* direct_rows_ = nullptr;       ///< ... the verifier's rows (finish() zeroes the card's other rows there)
++    std::vector<float> direct_w_;        ///< ... the claimed rows' weights
+ };
+ 
+ /// STRATA_PREFILL_HELPER_SOURCE (opt-in): the prompt path's view of the expert tiers, where a blob a helper
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index 212adec..4496127 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -84,6 +84,7 @@ struct AdaptGate {
+ 
+ class NativeHead;
+ class RemoteExpertOpt;
++class RemoteExperts;
+ 
+ /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
+ using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
+@@ -108,6 +109,10 @@ public:
+     /// STRATA_NV_PSUM (before init/capture): every window publishes its routing weights to h_w() before the ring, so
+     /// the NVIDIA helper can return one weighted sum per token instead of a row per expert.
+     void set_nv_psum(bool on) { nv_psum_ = on; }
++    /// STRATA_NV_DIRECT (before init/capture; with set_nv_psum): `nv`'s card serves its layers of a solo window by
++    /// itself (RemoteExperts::direct_launch).  The doorbell also publishes which entries this card computes, and the
++    /// copy of the mapped rows waits for the card's ring as well as for the host's flag.
++    void set_nv_direct(RemoteExperts* nv) { nv_direct_ = nv; }
+     uint32_t* h_seq() const { return h_seq_; }
+     float* h_x() const { return h_x_; }
+     float* h_w() const { return h_w_; }
+@@ -614,6 +619,12 @@ private:
+     cudaStream_t ext_stream_ = nullptr;   ///< set_stream: the stage's shared stream (not destroyed here)
+     bool always_publish_ = false;
+     bool nv_psum_ = false;       // STRATA_NV_PSUM (set_nv_psum)
++    RemoteExperts* nv_direct_ = nullptr;   // STRATA_NV_DIRECT (set_nv_direct)
++    bool nvd_T_[strata::kernels::kVerifyLongT + 1] = {};   // ... the solo window of T rows was captured for it
++    std::vector<int32_t> nvd_layers_;      // ... the window's layer per step
++    int32_t* h_hit_ = nullptr;   int32_t* m_hit_ = nullptr;     // ... T * k: the doorbell's "computed here" flags
++    uint32_t* h_nflag_ = nullptr; uint32_t* m_nflag_ = nullptr;  // ... the card's ring
++    bool nv_direct_wait(int64_t steps, std::string& err);
+     bool adapt_gate_wait(int32_t layer, std::string& err);
+     AdaptGate* adapt_gate_ = nullptr;     ///< 0.1.43: STRATA_ADAPT_OVERLAP's gate (null: off)
+     void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]);
+diff --git a/engine/include/strata/kernels/elementwise.hpp b/engine/include/strata/kernels/elementwise.hpp
+index 734be47..b44618f 100644
+--- a/engine/include/strata/kernels/elementwise.hpp
++++ b/engine/include/strata/kernels/elementwise.hpp
+@@ -124,6 +124,9 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
+ /// wait_flag_ge launch it replaces is one dependent kernel node, ~2.4 us on a gfx1201 graph).
+ void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
+                                  int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream);
++/// ... and on *flag2 >= value as well (STRATA_NV_DIRECT: the NVIDIA helper's ring beside the host's flag)
++void copy_rows_from_mapped_after(const uint32_t* flag, const uint32_t* flag2, uint32_t value, float* dst, const float* src,
++                                 int64_t rows, int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream);
+ 
+ /// Plan v0.3 P3: the doorbell's payload and its ring in ONE kernel.  Copies `x` (n floats), `ids` and `weights`
+ /// (k each) into the mapped host regions, fences, and increments the mapped sequence number - replacing three
+diff --git a/engine/include/strata/kernels/router_top10.hpp b/engine/include/strata/kernels/router_top10.hpp
+index 652821d..f6455b2 100644
+--- a/engine/include/strata/kernels/router_top10.hpp
++++ b/engine/include/strata/kernels/router_top10.hpp
+@@ -41,6 +41,7 @@ struct RouteTail {
+     int32_t* plan;
+     long long capx;
+     float* w_out;   // STRATA_NV_PSUM: the routing weights beside the ids (the helper sums with them); null: not
++    int32_t* hit_out;   // STRATA_NV_DIRECT: per id, whether this card computes it (hits_publish::doorbell); null: not
+ };
+ /// router_top10 with `tail` in the same launch.  False (nothing launched) unless it is HIP's fast kernel at 256 threads
+ /// (225..256 experts, k <= 32, n_tokens * k <= 256).
+diff --git a/engine/src/core/expert_source.cpp b/engine/src/core/expert_source.cpp
+index 12cf40e..23bf91d 100644
+--- a/engine/src/core/expert_source.cpp
++++ b/engine/src/core/expert_source.cpp
+@@ -5827,6 +5827,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+     // generate mode prose +2%, code +3%; the server, 3 runs each: within noise, so off)
+     static const bool nv_early = [] { const char* v = std::getenv("STRATA_NV_EARLY"); return v && v[0] == '1'; }();
+     helper_launch.done = nv_early || !(d.remote_count > 0 && d.remote[0]->nv());
++    const bool nv_direct = d.remote_count > 0 && d.remote[0]->direct_active();
+     if (d.remote_count > 0) {
+         static thread_local std::string remote_error;
+         for (int r = 0; r < d.remote_count; ++r) {
+@@ -5930,10 +5931,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+                 if (kind[i] == 0) ++d.cache_hits;
+                 else ++d.offload_entries;                       // #588: PCIe or another GPU
+                 if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
+-                // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
++                // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it (so may
++                // the NVIDIA helper's window graph, STRATA_NV_DIRECT: its finish() zeroes the rows the card leaves);
+                 // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU
+                 if (!((kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
+-                      (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
++                      (kind[i] == 2 && nv_direct) || (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
+                     std::memset(row, 0, (size_t) H * sizeof(float));
+                 continue;
+             }
+diff --git a/engine/src/core/nv_helper_plugin.cu b/engine/src/core/nv_helper_plugin.cu
+index 311d9d6..410f4df 100644
+--- a/engine/src/core/nv_helper_plugin.cu
++++ b/engine/src/core/nv_helper_plugin.cu
+@@ -5,14 +5,20 @@
+ #include "strata/core/nv_helper_abi.h"
+ #include "strata/core/remote_meta.hpp"
+ #include "strata/kernels/iq_kernels.hpp"
++#include "strata/kernels/q8_1_finite.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
++#include <unistd.h>
++
+ #include <algorithm>
++#include <atomic>
++#include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <string>
++#include <vector>
+ 
+ namespace {
+ constexpr int CAP = (int) strata::core::kRemoteCap;
+@@ -47,22 +53,26 @@ __global__ void stage_in(const int4* __restrict__ hm, int4* __restrict__ dm, con
+ // STRATA_NV_PSUM: token t's rows summed with their routing weights, in row order (rounding-level vs the engine's own
+ // combine order); one block row per token, so the x4 link carries n_tok rows instead of one per routed expert.  The
+ // sums go straight to the pinned host rows in 16-byte stores (no copy kernel after it).
++__device__ __forceinline__ float4 token_sum(const float4* __restrict__ rows, const Meta* __restrict__ m, int n_rows,
++                                            int tk, int c, int n4) {
++    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    for (int i = 0; i < n_rows; ++i) {
++        if (m->tok[i] != tk) continue;
++        const float w = m->w[i];
++        const float4 r = rows[(size_t) m->dst[i] * n4 + c];
++        acc.x = fmaf(r.x, w, acc.x);
++        acc.y = fmaf(r.y, w, acc.y);
++        acc.z = fmaf(r.z, w, acc.z);
++        acc.w = fmaf(r.w, w, acc.w);
++    }
++    return acc;
++}
++
+ __global__ void psum_rows(const float4* __restrict__ rows, const Meta* __restrict__ m, float4* __restrict__ out, int n_rows,
+                           int n4) {
+     const int tk = blockIdx.y;
+-    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < n4; c += gridDim.x * blockDim.x) {
+-        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+-        for (int i = 0; i < n_rows; ++i) {
+-            if (m->tok[i] != tk) continue;
+-            const float w = m->w[i];
+-            const float4 r = rows[(size_t) m->dst[i] * n4 + c];
+-            acc.x = fmaf(r.x, w, acc.x);
+-            acc.y = fmaf(r.y, w, acc.y);
+-            acc.z = fmaf(r.z, w, acc.z);
+-            acc.w = fmaf(r.w, w, acc.w);
+-        }
+-        out[(size_t) tk * n4 + c] = acc;
+-    }
++    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < n4; c += gridDim.x * blockDim.x)
++        out[(size_t) tk * n4 + c] = token_sum(rows, m, n_rows, tk, c, n4);
+ }
+ 
+ // The rows to the host in 16-byte stores: the down kernel writes one float per warp, and 4-byte writes over the
+@@ -71,6 +81,235 @@ __global__ void rows_to_host(const float4* __restrict__ src, float4* __restrict_
+     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) dst[i] = src[i];
+ }
+ 
++// ---------------------------------------------------------------- STRATA_NV_DIRECT (nv_helper_abi.h, SnvDirectBufs)
++// A verify window's layers without the host: one graph per window shape runs per layer direct_plan (wait for the
++// doorbell, the host's claim() on the card, the rows as q8_1), the grouped experts, and direct_sums (each token's
++// weighted sum into its carrier row, then this card's ring).  The XTX's copy kernel waits for that ring as well as the
++// host's flag; the host only computes the CPU's rows and zeroes this card's other rows.
++namespace direct {
++constexpr int kMaxT = strata::kernels::kWindowMaxT;
++constexpr int kH = (int) strata::core::kCompiledGeometry.n_embd;
++static_assert(CAP <= 256, "direct_plan takes a window's entries one per thread");
++struct Plan {
++    Meta m;                   // the groups and their entries, as claim() orders them; w: each entry's routing weight
++    int32_t entries;
++    int32_t carrier[kMaxT];   // per token: the window row that carries its sum (finish()'s rule), -1: none of its rows here
++    float wc[kMaxT];          // ... and that row's routing weight
++    int32_t skip;             // a block of this step gave up waiting (abort, timeout): no sums, no ring
++};
++struct Q81 {   // block_q8_1
++    half2 ds;
++    int8_t qs[32];
++};
++static_assert(sizeof(Q81) == 36, "block_q8_1");
++
++__device__ __forceinline__ unsigned long long now_ns() {
++    unsigned long long t;
++    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
++    return t;
++}
++
++// The rows and words another agent writes (the XTX, the host): fetched again from host memory on every load
++// (ld.global.cv: a cached line of system memory counts as stale)
++__device__ __forceinline__ uint32_t ld_cv(const uint32_t* p) {
++    uint32_t v;
++    asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
++    return v;
++}
++__device__ __forceinline__ int32_t ld_cv(const int32_t* p) { return (int32_t) ld_cv((const uint32_t*) p); }
++__device__ __forceinline__ float ld_cv(const float* p) { return __uint_as_float(ld_cv((const uint32_t*) p)); }
++__device__ __forceinline__ float4 ld_cv(const float4* p) {
++    float4 v;
++    asm volatile("ld.global.cv.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p) : "memory");
++    return v;
++}
++// A word polled while another agent raises it: a relaxed system-scope load stays inside the loop (ptxas hoists an
++// ld.global.cv out of it, asm volatile or not, and the poll then never sees the doorbell)
++__device__ __forceinline__ uint32_t ld_poll(const uint32_t* p) {
++    uint32_t v;
++    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
++    return v;
++}
++
++// Thread 0 polls the doorbell until it reaches `ring` (true), the host aborts or a step gave up (false), or `timeout_ns`
++// passes (false, and the card's give-up word is set for the host).
++__device__ bool wait_ring(const uint32_t* seq, uint32_t ring, uint32_t* ctl, unsigned long long timeout_ns) {
++    __shared__ int s_go;
++    if (threadIdx.x == 0) {
++        int go = 0;
++        const unsigned long long t0 = now_ns();
++        for (;;) {
++            const uint32_t rung = ld_poll(seq), abort = ld_poll(ctl), gave_up = ld_poll(ctl + 1);
++            if (abort != 0 || gave_up != 0) break;
++            if (rung >= ring) { go = 1; break; }
++            if (now_ns() - t0 > timeout_ns) {
++                *(volatile uint32_t*) (ctl + 1) = 1;
++                __threadfence_system();
++                break;
++            }
++        }
++        __threadfence_system();   // the payload is read after the ring
++        s_go = go;
++    }
++    __syncthreads();
++    return s_go != 0;
++}
++
++// iq_kernels.cu's q8_1_store (quantize_q8_1_rows): value i of the rows, lane i % 32 of a full warp
++__device__ __forceinline__ void q81_store(const float xi, Q81* __restrict__ y, const long long i) {
++    float amax = fabsf(xi), sum = xi;
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++        sum += __shfl_xor_sync(0xffffffffu, sum, o);
++    }
++    const float d = strata::kernels::q8_1_finite(amax / 127.0f);
++    const int8_t q = strata::kernels::q8_1_quant(xi, d, amax);
++    const long long ib = i / 32, iqs = i % 32;
++    y[ib].qs[iqs] = q;
++    if (iqs == 0) y[ib].ds = strata::kernels::q8_1_ds(d, sum);
++}
++
++// Block 0: the step's plan.  The entries whose expert this card holds (table) and the XTX does not compute (hit), in
++// groups by expert in order of first occurrence, each group's entries in order - RemoteExperts::claim()'s order, so the
++// sums below add in the host path's order; then each token's carrier, as finish() picks it.  Block 1 + t: token t's
++// row as q8_1, bit for bit quantize_q8_1_rows.
++__global__ void __launch_bounds__(256) direct_plan(const uint32_t* seq, uint32_t ring, uint32_t* ctl,
++                                                   unsigned long long timeout_ns, const int32_t* ids, const int32_t* hit,
++                                                   const float* w, const float* x, int n_tok, int k,
++                                                   const unsigned long long* __restrict__ table, int n_expert,
++                                                   Plan* __restrict__ p, Q81* __restrict__ xq) {
++    if (!wait_ring(seq, ring, ctl, timeout_ns)) {
++        if (threadIdx.x == 0) {
++            p->skip = 1;
++            if (blockIdx.x == 0) p->m.count = 0;
++        }
++        return;
++    }
++    const int tid = threadIdx.x;
++    if (blockIdx.x > 0) {
++        __shared__ float4 s_x4[kH / 4];
++        const int t = blockIdx.x - 1;
++        const float4* xr = (const float4*) (x + (size_t) t * kH);
++        for (int i = tid; i < kH / 4; i += blockDim.x) s_x4[i] = ld_cv(xr + i);
++        __syncthreads();
++        const float* s_x = (const float*) s_x4;
++        const int lane = tid & 31, warp = tid >> 5;
++        for (int b = warp; b < kH / 32; b += blockDim.x / 32)
++            q81_store(s_x[b * 32 + lane], xq, (long long) t * kH + b * 32 + lane);
++        return;
++    }
++    __shared__ int32_t s_e[256];     // the entry's expert where this card takes the entry, else -1
++    __shared__ int32_t s_cnt[256];   // at a group's first entry: the group's entry count, else 0
++    __shared__ int32_t s_pos[256];   // at a group's first entry: its first packed index
++    __shared__ int32_t s_row[256];   // packed index -> window row
++    __shared__ float s_w[256];       // packed index -> routing weight
++    __shared__ int32_t s_entries;
++    const int n = n_tok * k;
++    int32_t e = -1;
++    bool own = false;
++    if (tid < n) {
++        e = ld_cv(ids + tid);
++        own = ld_cv(hit + tid) == 0 && e >= 0 && e < n_expert && table[e] != 0;
++    }
++    s_e[tid] = own ? e : -1;
++    __syncthreads();
++    int first = -1, rank = 0, cnt = 0;
++    if (own)
++        for (int j = 0; j < n; ++j)
++            if (s_e[j] == e) {
++                if (first < 0) first = j;
++                if (j < tid) ++rank;
++                ++cnt;
++            }
++    s_cnt[tid] = own && first == tid ? cnt : 0;
++    __syncthreads();
++    if (own && first == tid) {
++        int g = 0, pos = 0;
++        for (int j = 0; j < tid; ++j)
++            if (s_cnt[j] > 0) { ++g; pos += s_cnt[j]; }
++        s_pos[tid] = pos;
++        p->m.ptr[g] = table[e];
++        p->m.start[g] = pos;
++    }
++    __syncthreads();
++    if (own) {
++        const int idx = s_pos[first] + rank;
++        const float wi = ld_cv(w + tid);
++        p->m.dst[idx] = idx;
++        p->m.tok[idx] = tid / k;
++        p->m.w[idx] = wi;
++        s_row[idx] = tid;
++        s_w[idx] = wi;
++    }
++    if (tid == 0) {
++        int groups = 0, entries = 0;
++        for (int j = 0; j < n; ++j)
++            if (s_cnt[j] > 0) { ++groups; entries += s_cnt[j]; }
++        p->m.start[groups] = entries;
++        p->m.count = groups;
++        p->entries = entries;
++        s_entries = entries;
++    }
++    __syncthreads();
++    if (tid < n_tok) {
++        int c = -1;
++        for (int i = 0; i < s_entries; ++i)
++            if (s_row[i] / k == tid && (c < 0 || fabsf(s_w[i]) > fabsf(s_w[c]))) c = i;
++        p->carrier[tid] = c < 0 ? -1 : s_row[c];
++        p->wc[tid] = c < 0 ? 0.0f : s_w[c];
++    }
++}
++
++// Token blockIdx.y's weighted sum divided by its carrier's weight (finish()'s IEEE division: the combine multiplies it
++// back), into the carrier row; the last block raises this card's ring once every block's rows are out.
++__global__ void __launch_bounds__(256) direct_sums(const float4* __restrict__ out, Plan* __restrict__ p,
++                                                   float4* __restrict__ rows, int n4, uint32_t* ring_w, uint32_t ring,
++                                                   unsigned int* __restrict__ done) {
++    const int tk = blockIdx.y, c = p->carrier[tk];
++    const bool go = p->skip == 0;
++    if (go && c >= 0) {
++        const float wc = p->wc[tk];
++        for (int col = blockIdx.x * blockDim.x + threadIdx.x; col < n4; col += gridDim.x * blockDim.x) {
++            const float4 a = token_sum(out, &p->m, p->entries, tk, col, n4);
++            rows[(size_t) c * n4 + col] = make_float4(__fdiv_rn(a.x, wc), __fdiv_rn(a.y, wc), __fdiv_rn(a.z, wc),
++                                                      __fdiv_rn(a.w, wc));
++        }
++    }
++    __threadfence_system();   // each thread's rows before the count
++    __syncthreads();
++    if (threadIdx.x == 0 && atomicAdd(done, 1u) == gridDim.x * gridDim.y - 1) {
++        *done = 0;
++        p->skip = 0;   // every block has read it
++        if (go) {
++            __threadfence_system();
++            *(volatile uint32_t*) ring_w = ring;
++            __threadfence_system();
++        }
++    }
++}
++
++struct Graph {
++    int n_tok;
++    std::vector<int32_t> layers;
++    cudaGraphExec_t exec;
++};
++struct State {
++    bool open = false;
++    SnvDirectBufs b{};                 // as this card sees them
++    std::vector<void*> registered;     // host ranges this plugin registered
++    uint64_t* h_table = nullptr;       // pinned (direct_table)
++    unsigned long long* d_table = nullptr;
++    uint32_t* h_ctl = nullptr;         // mapped: [0] the host's abort, [1] a step gave up waiting
++    uint32_t* z_ctl = nullptr;
++    Plan* d_plan = nullptr;
++    unsigned int* d_done = nullptr;
++    unsigned long long timeout_ns = 0;
++    std::vector<Graph> graphs;
++};
++State D;
++}  // namespace direct
++
+ bool ok(cudaError_t e, const char* what) {
+     if (e == cudaSuccess) return true;
+     S.err = std::string(what) + ": " + cudaGetErrorString(e);
+@@ -89,8 +328,11 @@ int p_preflight(int device, int spin, size_t* free_bytes) {
+     return 0;
+ }
+ 
++void p_direct_close();
++
+ void p_close() {
+     if (S.dev < 0) return;
++    p_direct_close();
+     if (S.gpu_ms > 0)   // STRATA_NV_TIMING
+         std::fprintf(stderr, "strata nvhelper: card ms: quantize %.1f, experts %.1f, rows out %.1f, total %.1f\n",
+                      S.q_ms, S.g_ms, S.c_ms, S.gpu_ms);
+@@ -265,6 +507,179 @@ int p_wait() {
+     return 0;
+ }
+ 
++// ---------------------------------------------------------------- STRATA_NV_DIRECT, host side
++// A host range of the verifier's (hipHostMalloc'ed by the HIP engine) for this card's kernels: its pages registered
++// (page by page where one is already registered: the verifier's small buffers can share a page), at the same address
++// on the card (UVA), else refused.
++bool direct_register(const void* p, size_t bytes) {
++    const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
++    const uintptr_t a = (uintptr_t) p & ~(pg - 1), e = ((uintptr_t) p + bytes + pg - 1) & ~(pg - 1);
++    auto reg = [](uintptr_t b, uintptr_t n) {
++        const cudaError_t r = cudaHostRegister((void*) b, n, cudaHostRegisterPortable | cudaHostRegisterMapped);
++        if (r == cudaSuccess) direct::D.registered.push_back((void*) b);
++        else cudaGetLastError();
++        return r;
++    };
++    cudaError_t r = reg(a, e - a);
++    if (r == cudaErrorHostMemoryAlreadyRegistered) {
++        r = cudaSuccess;
++        for (uintptr_t b = a; b < e && r == cudaSuccess; b += pg)
++            if ((r = reg(b, pg)) == cudaErrorHostMemoryAlreadyRegistered) r = cudaSuccess;
++    }
++    if (!ok(r, "direct: cudaHostRegister")) return false;
++    void *d0 = nullptr, *d1 = nullptr;
++    const void* last = (const uint8_t*) p + bytes - 1;
++    if (!ok(cudaHostGetDevicePointer(&d0, (void*) p, 0), "direct: mapped address") ||
++        !ok(cudaHostGetDevicePointer(&d1, (void*) last, 0), "direct: mapped address"))
++        return false;
++    if (d0 != p || d1 != last) {
++        S.err = "direct: this card does not address the registered host memory at its host address";
++        return false;
++    }
++    return true;
++}
++
++void p_direct_close() {
++    auto& D = direct::D;
++    if (!D.open) return;
++    cudaSetDevice(S.dev);
++    if (D.h_ctl) *(volatile uint32_t*) D.h_ctl = 1;   // a window still waiting leaves its loops
++    cudaStreamSynchronize(S.s);
++    for (auto& g : D.graphs) cudaGraphExecDestroy(g.exec);
++    for (void* p : D.registered) cudaHostUnregister(p);
++    if (D.d_table) cudaFree(D.d_table);
++    if (D.d_plan) cudaFree(D.d_plan);
++    if (D.d_done) cudaFree(D.d_done);
++    if (D.h_table) cudaFreeHost(D.h_table);
++    if (D.h_ctl) cudaFreeHost(D.h_ctl);
++    cudaGetLastError();
++    D = direct::State{};
++}
++
++int p_direct_open(const SnvDirectBufs* b) {
++    auto& D = direct::D;
++    p_direct_close();
++    if (S.dev < 0) { S.err = "direct: the helper is not open"; return -1; }
++    if (b->max_t < 1 || b->max_t > direct::kMaxT || b->max_t * b->k > CAP || b->n_layers < 1 || b->n_expert < 1) {
++        S.err = "direct: the window is wider than the plugin's (STRATA_WINDOW_MAX_T)";
++        return -1;
++    }
++    cudaSetDevice(S.dev);
++    D.open = true;   // (p_direct_close undoes what follows, whatever part of it ran)
++    D.b = *b;
++    const size_t tb = (size_t) b->n_layers * (size_t) b->n_expert * sizeof(uint64_t);
++    const size_t rows = (size_t) b->max_t * (size_t) b->k;
++    const bool good =
++        direct_register(b->seq, 4) && direct_register(b->ids, rows * 4) && direct_register(b->hit, rows * 4) &&
++        direct_register(b->w, rows * 4) && direct_register(b->x, (size_t) b->max_t * S.h * 4) &&
++        direct_register(b->rows, rows * S.h * 4) && direct_register(b->ring, 4) &&
++        ok(cudaHostAlloc((void**) &D.h_table, tb, cudaHostAllocPortable), "direct: expert table") &&
++        ok(cudaMalloc((void**) &D.d_table, tb), "direct: expert table") &&
++        ok(cudaHostAlloc((void**) &D.h_ctl, 64, cudaHostAllocPortable | cudaHostAllocMapped), "direct: control words") &&
++        ok(cudaHostGetDevicePointer((void**) &D.z_ctl, D.h_ctl, 0), "direct: control words") &&
++        ok(cudaMalloc((void**) &D.d_plan, sizeof(direct::Plan)), "direct: plan") &&
++        ok(cudaMalloc((void**) &D.d_done, 64), "direct: counter") &&
++        ok(cudaMemset(D.d_plan, 0, sizeof(direct::Plan)), "direct: plan") && ok(cudaMemset(D.d_done, 0, 64), "direct: counter") &&
++        ok(cudaDeviceSynchronize(), "direct: setup");
++    if (!good) {
++        const std::string e = S.err;
++        p_direct_close();
++        S.err = e;
++        return -1;
++    }
++    std::memset(D.h_table, 0, tb);
++    std::memset(D.h_ctl, 0, 64);
++    // STRATA_NV_DIRECT_TIMEOUT_S: how long a layer waits for its doorbell before the window gives up (default 40 s, past
++    // the verifier's own 30 s): the card also drives the display, so no wait may last for ever
++    const char* tv = std::getenv("STRATA_NV_DIRECT_TIMEOUT_S");
++    D.timeout_ns = (unsigned long long) (std::max(tv != nullptr ? std::atof(tv) : 40.0, 1.0) * 1e9);
++    return 0;
++}
++
++uint64_t* p_direct_table() { return direct::D.h_table; }
++
++// The window's graph: per step its plan, the grouped experts (a block row per possible group: cap = n_tok * k, those
++// past the plan's count leave at once) and the sums.
++cudaGraphExec_t direct_capture(const int32_t* layers, const SnvFmt* fmts, int n_steps, int n_tok) {
++    auto& D = direct::D;
++    const int k = D.b.k, cap = n_tok * k, n4 = S.h / 4;
++    auto* m = &D.d_plan->m;
++    if (!ok(cudaStreamBeginCapture(S.s, cudaStreamCaptureModeThreadLocal), "direct: capture")) return nullptr;
++    for (int s = 0; s < n_steps; ++s) {
++        const uint32_t ring = (uint32_t) s + 1;
++        direct::direct_plan<<<1 + n_tok, 256, 0, S.s>>>(D.b.seq, ring, D.z_ctl, D.timeout_ns, D.b.ids, D.b.hit, D.b.w,
++                                                        D.b.x, n_tok, k, D.d_table + (size_t) layers[s] * D.b.n_expert,
++                                                        D.b.n_expert, D.d_plan, (direct::Q81*) S.d_q8);
++        const SnvFmt& f = fmts[s];
++        const auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
++        strata::kernels::native_expert_grouped(L, m->ptr, m->start, &m->count, m->dst, m->tok, cap, cap, S.d_q8,
++                                               S.d_scratch, S.d_out, S.s);
++        direct::direct_sums<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) n_tok), 256, 0, S.s>>>(
++            (const float4*) S.d_out, D.d_plan, (float4*) D.b.rows, n4, D.b.ring, ring, D.d_done);
++    }
++    cudaGraph_t graph = nullptr;
++    const cudaError_t ce = cudaStreamEndCapture(S.s, &graph);
++    cudaGraphExec_t exec = nullptr;
++    const bool good = ok(ce, "direct: capture") && ok(cudaGraphInstantiate(&exec, graph, 0), "direct: instantiate");
++    if (graph) cudaGraphDestroy(graph);
++    return good ? exec : nullptr;
++}
++
++int p_direct_window(const int32_t* layers, const SnvFmt* fmts, int n_steps, int n_tok, int table_dirty) {
++    auto& D = direct::D;
++    if (!D.open || n_tok < 1 || n_tok > D.b.max_t || n_steps < 1) { S.err = "direct: not open, or a bad window"; return -1; }
++    for (int s = 0; s < n_steps; ++s)
++        if (layers[s] < 0 || layers[s] >= D.b.n_layers || fmts[s].had_gu || fmts[s].had_d || fmts[s].n_embd != S.h) {
++            S.err = "direct: a layer the direct path does not take (Hadamard-folded, or another width)";
++            return -1;
++        }
++    cudaSetDevice(S.dev);
++    // the last window's graph rang its last step long ago; its words are reset once it has ended
++    const auto t0 = std::chrono::steady_clock::now();
++    cudaError_t e;
++    while ((e = cudaStreamQuery(S.s)) == cudaErrorNotReady)
++        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(1)) {
++            cudaGetLastError();
++            S.err = "direct: the last window's graph has not ended";
++            return -1;
++        }
++    if (!ok(e, "direct: the last window")) return -1;
++    D.h_ctl[0] = 0;
++    D.h_ctl[1] = 0;
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    if (table_dirty && !ok(cudaMemcpyAsync(D.d_table, D.h_table, (size_t) D.b.n_layers * D.b.n_expert * sizeof(uint64_t),
++                                           cudaMemcpyHostToDevice, S.s), "direct: expert table"))
++        return -1;
++    cudaGraphExec_t exec = nullptr;
++    for (const auto& g : D.graphs)
++        if (g.n_tok == n_tok && g.layers.size() == (size_t) n_steps && std::equal(g.layers.begin(), g.layers.end(), layers))
++            exec = g.exec;
++    if (exec == nullptr) {
++        exec = direct_capture(layers, fmts, n_steps, n_tok);
++        if (exec == nullptr) return -1;
++        D.graphs.push_back({n_tok, std::vector<int32_t>(layers, layers + n_steps), exec});
++    }
++    return ok(cudaGraphLaunch(exec, S.s), "direct: launch") ? 0 : -1;
++}
++
++int p_direct_status() {
++    auto& D = direct::D;
++    if (!D.open) return 1;
++    if (*(volatile uint32_t*) (D.h_ctl + 1) != 0) {
++        S.err = "direct: the card gave up waiting for a doorbell (STRATA_NV_DIRECT_TIMEOUT_S)";
++        return -1;
++    }
++    cudaSetDevice(S.dev);
++    const cudaError_t e = cudaStreamQuery(S.s);
++    if (e == cudaErrorNotReady) { cudaGetLastError(); return 0; }
++    return ok(e, "direct: window") ? 1 : -1;
++}
++
++// any thread, no CUDA call: the window's waits return at their next poll
++void p_direct_abort() {
++    if (direct::D.h_ctl) *(volatile uint32_t*) direct::D.h_ctl = 1;
++}
++
+ const SnvApi kApi = {
+     SNV_ABI, p_preflight, p_open, p_close,
+     [] { return (uint64_t) (uintptr_t) S.pool; },
+@@ -274,6 +689,7 @@ const SnvApi kApi = {
+     p_fill, p_register_host, p_swap_fill, p_swap_done, p_read, p_set_signs, p_launch, p_wait,
+     [] { return S.gpu_ms; },
+     [] { return S.err.c_str(); },
++    p_direct_open, p_direct_close, p_direct_table, p_direct_window, p_direct_status, p_direct_abort,
+ };
+ } // namespace
+ 
+diff --git a/engine/src/core/remote_experts.cpp b/engine/src/core/remote_experts.cpp
+index bc53b9e..b01c3bd 100644
+--- a/engine/src/core/remote_experts.cpp
++++ b/engine/src/core/remote_experts.cpp
+@@ -196,6 +196,9 @@ void RemoteExperts::close() {
+     if (nv_) {
+         nv_->close();
+         nv_ = nullptr;
++        direct_on_ = false;
++        direct_dirty_ = true;
++        direct_rows_ = nullptr;
+         nv_res_.clear();
+         nv_off_.clear();
+         nv_landing_.clear();
+@@ -501,6 +504,7 @@ bool RemoteExperts::adapt_nv(const std::vector<float>& usage, const std::vector<
+         if (done == 0) return true;
+         for (const auto& [i, slot] : nv_landing_) nv_res_[(size_t) i] = slot;
+         nv_landing_.clear();
++        direct_dirty_ = true;
+     }
+     const auto& lay = strata::kernels::cpu::expert_layout();
+     const int64_t L = (int64_t) layers_present_.size(), E = n_expert_;
+@@ -533,6 +537,7 @@ bool RemoteExperts::adapt_nv(const std::vector<float>& usage, const std::vector<
+         if (blob == nullptr) continue;
+         const int32_t slot = nv_res_[out];
+         nv_res_[out] = -1;   // before the fill overwrites the slot: from now on the CPU computes it
++        direct_dirty_ = true;
+         if (nv_->swap_fill(nv_off_[(size_t) slot], blob, lay.blob_bytes(w.layer)) != 0) {
+             err = std::string("NVIDIA helper: ") + nv_->last_error();
+             return false;
+@@ -614,8 +619,65 @@ bool RemoteExperts::psum_wanted() {
+     return on;
+ }
+ 
++bool RemoteExperts::direct_wanted() {
++    static const bool on = [] { const char* v = std::getenv("STRATA_NV_DIRECT"); return v && v[0] == '1'; }();
++    return on;
++}
++
++bool RemoteExperts::direct_open(const SnvDirectBufs& b, std::string& err) {
++    if (nv_ == nullptr || b.k != K || b.n_expert != n_expert_ || (size_t) b.n_layers != layers_present_.size()) {
++        err = "STRATA_NV_DIRECT: needs the NVIDIA helper (STRATA_NV_HELPER) and the verifier's model shape";
++        return false;
++    }
++    if (nv_->direct_open(&b) != 0) { err = std::string("NVIDIA helper: ") + nv_->last_error(); return false; }
++    direct_rows_ = b.rows;
++    direct_dirty_ = true;
++    return true;
++}
++
++void RemoteExperts::direct_close() {
++    if (nv_ != nullptr) nv_->direct_close();
++    direct_on_ = false;
++    direct_rows_ = nullptr;
++}
++
++bool RemoteExperts::direct_launch(const int32_t* layers, int n_steps, int n_tok, std::string& err) {
++    if (nv_ == nullptr || direct_rows_ == nullptr || ps_w_base_ == nullptr) {
++        err = "STRATA_NV_DIRECT: the helper's direct path is not open (it also needs STRATA_NV_PSUM)";
++        return false;
++    }
++    const auto& lay = strata::kernels::cpu::expert_layout();
++    std::vector<SnvFmt> fmt((size_t) n_steps);
++    for (int s = 0; s < n_steps; ++s) {
++        const auto& f = lay.fmt[(size_t) layers[s]];
++        fmt[(size_t) s] = {f.gu_type, f.d_type, f.n_embd, f.n_ff, f.had_gu ? 1 : 0, f.had_d ? 1 : 0, f.had_block};
++    }
++    if (direct_dirty_) {   // the card's copy of nv_res_: each expert's address in its pool, 0 where it has none
++        uint64_t* t = nv_->direct_table();
++        const uint64_t base = nv_->pool_base();
++        for (size_t i = 0; i < nv_res_.size(); ++i) t[i] = nv_res_[i] >= 0 ? base + nv_off_[(size_t) nv_res_[i]] : 0;
++    }
++    if (nv_->direct_window(layers, fmt.data(), n_steps, n_tok, direct_dirty_ ? 1 : 0) != 0) {
++        err = std::string("NVIDIA helper: ") + nv_->last_error();
++        return false;
++    }
++    direct_dirty_ = false;
++    direct_on_ = true;
++    return true;
++}
++
++int RemoteExperts::direct_status(std::string& err) {
++    const int st = nv_ != nullptr ? nv_->direct_status() : -1;
++    if (st < 0) err = std::string("NVIDIA helper: ") + (nv_ != nullptr ? nv_->last_error() : "not open");
++    return st;
++}
++
++void RemoteExperts::direct_abort() {
++    if (nv_ != nullptr) nv_->direct_abort();
++}
++
+ bool RemoteExperts::dispatch(int64_t layer, const float* x, int64_t n_tok, std::string& err) {
+-    if (group_id_.empty()) return true;
++    if (group_id_.empty() || direct_on_) return true;   // (STRATA_NV_DIRECT: the card's window graph computes them)
+     BeginTimer timer{ms_begin_};
+     const int64_t n = claimed_n_;
+     // Private pinned buffers survive until this GPU has consumed them. The CPU
+@@ -702,8 +764,30 @@ bool RemoteExperts::dispatch(int64_t layer, const float* x, int64_t n_tok, std::
+     return true;
+ }
+ 
++int64_t RemoteExperts::carrier(int64_t t, const float* w) const {
++    int64_t c = -1;
++    for (size_t i = 0; i < original_row_.size(); ++i)
++        if (original_row_[i] / K == t && (c < 0 || std::fabs(w[i]) > std::fabs(w[c]))) c = (int64_t) i;
++    return c;
++}
++
+ bool RemoteExperts::finish(float* out, std::string& err) {
+     if (group_id_.empty()) return true;
++    if (direct_on_) {   // STRATA_NV_DIRECT: the card writes each token's carrier row itself; the token's other rows here are zero
++        if (out != direct_rows_) {
++            err = "STRATA_NV_DIRECT: the pool's rows are not the verify window's";
++            return false;
++        }
++        direct_w_.resize(original_row_.size());
++        for (size_t i = 0; i < original_row_.size(); ++i) direct_w_[i] = ps_w_base_[original_row_[i]];
++        for (int64_t t = 0; t < claimed_n_ / K; ++t) {
++            const int64_t c = carrier(t, direct_w_.data());
++            for (size_t i = 0; i < original_row_.size(); ++i)
++                if (original_row_[i] / K == t && (int64_t) i != c)
++                    std::memset(out + (size_t) original_row_[i] * H, 0, (size_t) H * sizeof(float));
++        }
++        return true;
++    }
+     if (nv_) {
+         const auto w0 = std::chrono::steady_clock::now();
+         if (nv_->wait() != 0) { err = std::string("NVIDIA helper: ") + nv_->last_error(); return false; }
+@@ -714,15 +798,12 @@ bool RemoteExperts::finish(float* out, std::string& err) {
+             // combine multiplies it back); the token's other helper rows are zero
+             const auto* meta = (const RemoteMeta*) h_meta_;
+             for (int64_t t = 0; t < ps_ntok_; ++t) {
+-                int64_t carrier = -1;
+-                for (size_t i = 0; i < original_row_.size(); ++i)
+-                    if (original_row_[i] / K == t && (carrier < 0 || std::fabs(meta->w[i]) > std::fabs(meta->w[carrier])))
+-                        carrier = (int64_t) i;
+-                if (carrier < 0) continue;
++                const int64_t c = carrier(t, meta->w);
++                if (c < 0) continue;
+                 for (size_t i = 0; i < original_row_.size(); ++i) {
+                     if (original_row_[i] / K != t) continue;
+                     float* dst = out + (size_t) original_row_[i] * H;
+-                    if ((int64_t) i != carrier) { std::memset(dst, 0, (size_t) H * sizeof(float)); continue; }
++                    if ((int64_t) i != c) { std::memset(dst, 0, (size_t) H * sizeof(float)); continue; }
+                     const float wc = meta->w[i];
+                     const float* sum = h_out_ + t * H;
+                     for (int64_t c = 0; c < H; ++c) dst[c] = sum[c] / wc;
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 6005969..558710b 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -22,6 +22,8 @@
+ #include "strata/core/host_graph_launch.hpp"
+ #endif
+ #include "strata/core/remote_expert_opt.hpp"
++#include "strata/core/remote_experts.hpp"
++#include "strata/core/nv_helper_abi.h"
+ #include "strata/core/dma_batch.hpp"
+ #include "strata/core/spec_prob.hpp"
+ #include "strata/core/spec_proposal.hpp"
+@@ -706,14 +708,36 @@ const int64_t g_test_drop = [] {
+ }();
+ }  // namespace
+ 
++// STRATA_NV_DIRECT: the helper card's last ring, before the window's sync - the copy kernels wait for it, so a card
++// that failed or gave up must end the window here instead of leaving them spinning.  A host word (each 2 ms the card's
++// status, a driver call).
++bool Verifier::nv_direct_wait(int64_t steps, std::string& err) {
++    Clock::time_point last = Clock::now();
++    while (*(volatile uint32_t*) h_nflag_ < (uint32_t) steps) {
++        strata_cpu_pause();
++        const Clock::time_point now = Clock::now();
++        if (now - last < std::chrono::milliseconds(2)) continue;
++        last = now;
++        std::string e;
++        const int st = nv_direct_->direct_status(e);
++        if (st < 0 || (st == 1 && *(volatile uint32_t*) h_nflag_ < (uint32_t) steps)) {
++            err = "verify: " + (st < 0 ? e : std::string("the NVIDIA helper's window ended before its last layer")) +
++                  released_note(release_gpu_waits(5000));
++            return false;
++        }
++    }
++    return true;
++}
++
+ bool Verifier::release_gpu_waits(int timeout_ms) {
+     released_.store(true);
+     trace_ev("RELEASE", -1, -1, timeout_ms);
+     // the words the spin kernels read (wait_flag_ge, wait_flag_ge_or) are mapped host memory, so a store here
+     // reaches them with no API call; UINT32_MAX is past every ring.  (E-6's skip words are device memory, but
+     // wait_flag_ge_or also returns on its flag.)  A host function raising flag B later only raises.
+-    for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, hflag_in_h_})   // + an overlapped split's hand-off wait
++    for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, hflag_in_h_, h_nflag_})   // + an overlapped split's hand-off wait
+         if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
++    if (nv_direct_ != nullptr) nv_direct_->direct_abort();   // STRATA_NV_DIRECT: the helper card's waits too
+     // an autonomous peer window (STRATA_PEER_AUTONOMOUS): the second card's wait kernels spin on the doorbell word h_seq_, which the
+     // graph's doorbell kernels increment (UINT32_MAX + 1 would wrap to 0): a value far past every ring that survives the increments
+     if (peer_autonomous_ && h_seq_ != nullptr) *(volatile uint32_t*) h_seq_ = 0x40000000u;
+@@ -888,7 +912,9 @@ Verifier::~Verifier() {
+     if (arena_) cudaFree(arena_);
+     if (mk_counters_) cudaFree(mk_counters_);
+     if (hcount_d_) cudaFree(hcount_d_);
++    if (nv_direct_ != nullptr) nv_direct_->direct_close();   // the card's registrations of the buffers below
+     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
++                     h_hit_, h_nflag_,
+ #ifdef STRATA_WITH_LOOP
+                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_};
+ #else
+@@ -1159,7 +1185,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+         if (ok && h_cd_omega_ != nullptr) std::memset(h_cd_omega_, 0, cd_cap * 4);
+     }
+ #endif
++    if (ok && nv_direct_ != nullptr)   // STRATA_NV_DIRECT
++        ok = mapped(T * K * 4, (void**) &h_hit_, (void**) &m_hit_) && mapped(64, (void**) &h_nflag_, (void**) &m_nflag_);
+     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
++    if (nv_direct_ != nullptr) {
++        if (!nv_psum_) { err = "verify: STRATA_NV_DIRECT needs STRATA_NV_PSUM=1"; return false; }
++        const SnvDirectBufs b{h_seq_, h_ids_, h_hit_, h_w_, h_x_, h_ymiss_, h_nflag_,
++                              (int) std::min<uint64_t>(T, (uint64_t) strata::kernels::kVerifyMaxT), (int) K,
++                              (int) g.n_layers, (int) g.n_expert};
++        if (!nv_direct_->direct_open(b, err)) return false;
++    }
+     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
+     if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
+     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
+@@ -1757,6 +1792,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+     // output.  Only a launch whose predecessors in the graph are all kernels gets programmatic edges; every value is
+     // the same as without them.
+     const bool dev_hits = !batch_rec_ && device_hits_active();
++    // STRATA_NV_DIRECT (set_nv_direct): a solo window of one group over every layer, its VRAM hits planned on the device
++    // by the router's tail (route_tail_on below, checked per layer); else the helper is served from the host as before
++    bool nvd = nv_direct_ != nullptr && dev_hits && G == 1 && lb_ == 0 && le_ == g.n_layers && next_ == nullptr &&
++               peer_ == nullptr;
++#ifdef STRATA_WITH_LOOP
++    nvd = nvd && !cyclic();
++#endif
++    if (nv_direct_ != nullptr && !batch_rec_ && !ar_on()) {
++        if (!nvd)
++            std::fprintf(stderr, "strata verify: STRATA_NV_DIRECT: the %d-token window serves the NVIDIA helper from the "
++                                 "host (it needs one solo window over every layer with STRATA_VERIFY_DEVICE_HITS)\n", T);
++        nvd_T_[T] = nvd;
++    }
+     // STRATA_FFN_FUSE bit 0: lfuse_on's fusions in the device-hits window, where the hits combine applies the gate (post)
+     auto dh_lfuse = [&](int tb, int n) {
+ #if defined(STRATA_USE_HIP)
+@@ -3149,7 +3197,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             route_tail = {hits_.d_res + l * g.n_expert, (int) g.n_expert, xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K,
+                           m_seq_, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
+-                          nv_psum_ ? m_w_ + tb * K : nullptr};
++                          nv_psum_ ? m_w_ + tb * K : nullptr, nvd ? m_hit_ + tb * K : nullptr};
+         bool plan_published = false;
+ #ifdef STRATA_Q4_OPT
+         bool plan_fused = false;
+@@ -3224,6 +3272,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
+             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
+         }
++        if (nvd && !plan_published) {   // only the router's tail publishes the hit flags the helper card reads
++            err = "verify: STRATA_NV_DIRECT: layer " + std::to_string(l) + "'s doorbell is not the router's top-k tail "
++                  "(STRATA_FFN_FUSE=3, STRATA_ROUTE_WIN=1)";
++            return false;
++        }
+         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
+         strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
+         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
+@@ -3450,10 +3503,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             }
+             const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
+             if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
++            if (!fuse_rows && nvd) wait_flag_ge(m_nflag_, ring, cs);   // STRATA_NV_DIRECT: the helper card's rows too
+             stamp(l, 23, grp);
+             if (fuse_rows)
+-                copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+-                                            p_dst, p_counts + 1, cs);
++                copy_rows_from_mapped_after(m_flag_, nvd ? m_nflag_ : nullptr, ring, parts_out,
++                                            m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N, p_dst, p_counts + 1, cs);
+             else if (dec_batch)
+                 copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                                       p_dst, p_counts + 1, cs);
+@@ -4338,6 +4392,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
+     *(volatile uint32_t*) h_flag_ = 0;
+     *(volatile uint32_t*) h_flagA_ = 0;
+     *(volatile uint32_t*) h_flagB_ = 0;
++    if (h_nflag_ != nullptr) *(volatile uint32_t*) h_nflag_ = 0;
+     // the overlapped split: the next stage's graph is launched after this, and must see THIS window's raise
+     if (hflag_out_h_ != nullptr) *(volatile uint32_t*) hflag_out_h_ = 0;
+     if (herr_h_ != nullptr) *(volatile uint32_t*) herr_h_ = 0;
+@@ -4664,6 +4719,28 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+         strata_store_fence();
+         ms_host += ms_since(tp);
+     }
++    // STRATA_NV_DIRECT: the helper card serves its layers of this window by itself (record_window wired it, nvd_T_).
++    // On an early return the card's waits end, and so do the copy kernels' waits for the card.
++    struct NvdGuard {
++        RemoteExperts* nv = nullptr;
++        uint32_t* ring = nullptr;
++        ~NvdGuard() {
++            if (nv == nullptr) return;
++            nv->direct_abort();
++            *(volatile uint32_t*) ring = UINT32_MAX;
++            nv->direct_end();
++        }
++    } nvd_guard;
++    const bool nvd_on = nv_direct_ != nullptr && nvd_T_[T] && !ar_on();   // (one stage: no chain, prelaunch, cyclic visit)
++    if (nvd_on) {
++        nvd_layers_.clear();
++#ifdef STRATA_WITH_LOOP
++        for (const auto& st : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_))
++            nvd_layers_.push_back((int32_t) st.layer);
++#else
++        for (int64_t l = lb_; l < le_; ++l) nvd_layers_.push_back((int32_t) l);
++#endif
++    }
+     static const bool probe_on = env_on("STRATA_LAUNCH_PROBE");
+     static std::atomic<int> probe_count{0};
+     const int probe_idx = probe_on && !pre ? probe_count.fetch_add(1) : -1;
+@@ -4742,6 +4819,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
+         graph_launched = true;
+         if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
++        if (nvd_on) {   // the helper card's window graph after ours (its first doorbell is a layer away), off our start
++            std::string nerr;
++            if (!nv_direct_->direct_launch(nvd_layers_.data(), (int) nvd_layers_.size(), T, nerr)) {
++                err = "verify: " + nerr + released_note(release_gpu_waits(5000));
++                return false;
++            }
++            nvd_guard.nv = nv_direct_;
++            nvd_guard.ring = h_nflag_;
++        }
+ #if defined(STRATA_VERIFY_HGL)
+         (void) launch_o->query();
+ #else
+@@ -4842,6 +4928,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
+                     return false;
+                 }
++                std::string nerr;   // STRATA_NV_DIRECT: a failed helper card holds our copy kernels: end the window now
++                if (nvd_guard.nv != nullptr && nvd_guard.nv->direct_status(nerr) < 0) {
++                    err = "verify: layer " + std::to_string(l) + ": " + nerr + released_note(release_gpu_waits(5000));
++                    return false;
++                }
+             }
+             if (now - a > verify_timeout) {
+                 // #5718: before declaring an unrecoverable timeout on an alive GPU delayed by memory reclaim or
+@@ -4979,6 +5070,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+         return false;
+     }
+ #endif
++    if (nvd_guard.nv != nullptr) {
++        if (!nv_direct_wait(steps, err)) return false;
++        nvd_guard.nv = nullptr;
++        nv_direct_->direct_end();
++    }
+     trace_ev("SYNC", -1, -1, 0);
+     const cudaError_t se = cudaStreamSynchronize(cs_);
+     trace_ev("SYNCED", -1, -1, (int64_t) se);
+diff --git a/engine/src/kernels/cuda/elementwise.cu b/engine/src/kernels/cuda/elementwise.cu
+index f806e68..f6fc8e7 100644
+--- a/engine/src/kernels/cuda/elementwise.cu
++++ b/engine/src/kernels/cuda/elementwise.cu
+@@ -238,12 +238,15 @@ __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile
+ // pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
+ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
+                                              const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
+-                                             const volatile uint32_t* wait_flag = nullptr, uint32_t wait_value = 0) {
++                                             const volatile uint32_t* wait_flag = nullptr, uint32_t wait_value = 0,
++                                             const volatile uint32_t* wait_flag2 = nullptr) {
+     const int row = blockIdx.x;
+     __shared__ int hit;
+     if (threadIdx.x == 0) {
+         if (wait_flag != nullptr) {   // 143-amdk: the wait_flag_ge launch folded in
+             while (*wait_flag < wait_value) strata_spin_pause();
++            if (wait_flag2 != nullptr)
++                while (*wait_flag2 < wait_value) strata_spin_pause();
+             __threadfence_system();
+         }
+         int h = 0;
+@@ -489,13 +492,18 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
+ }
+ void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
+                                  int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream) {
++    copy_rows_from_mapped_after(flag, nullptr, value, dst, src, rows, width, hit_rows, count, stream);
++}
++void copy_rows_from_mapped_after(const uint32_t* flag, const uint32_t* flag2, uint32_t value, float* dst, const float* src,
++                                 int64_t rows, int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream) {
+     if (rows <= 0) return;
+     if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+         std::fprintf(stderr, "copy_rows_from_mapped_after: width must be a multiple of 4 and both pointers 16-byte aligned\n");
+         std::exit(1);
+     }
+     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+-        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value);
++        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value,
++        (const volatile uint32_t*) flag2);
+ }
+ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
+     if (n <= 0) return;
+diff --git a/engine/src/kernels/cuda/hits_publish.cuh b/engine/src/kernels/cuda/hits_publish.cuh
+index 40d7a60..73e039b 100644
+--- a/engine/src/kernels/cuda/hits_publish.cuh
++++ b/engine/src/kernels/cuda/hits_publish.cuh
+@@ -104,17 +104,21 @@ __device__ __forceinline__ void plan(const int32_t* __restrict__ ids, int n, int
+ }
+ 
+ // The ids[0, k) to ids_out, the activations x[0, n) to x_out when an id is not resident (d_res null: never), then the
+-// ring (seq + 1) after them; with w_out, the weights w[0, k) beside the ids.  blockDim.x >= k.
++// ring (seq + 1) after them; with w_out, the weights w[0, k) beside the ids; with hit_out, per id 1 where it is
++// resident (the plan below computes it here), else 0 (STRATA_NV_DIRECT: the NVIDIA helper takes the others it holds).
++// blockDim.x >= k.
+ __device__ __forceinline__ void doorbell(const float* __restrict__ x, const int32_t* __restrict__ ids,
+                                          const int32_t* __restrict__ d_res, int n_expert, int n, int k, float* x_out,
+                                          int32_t* ids_out, uint32_t* seq, int fence_after,
+-                                         const float* __restrict__ w = nullptr, float* w_out = nullptr) {
++                                         const float* __restrict__ w = nullptr, float* w_out = nullptr,
++                                         int32_t* hit_out = nullptr) {
+     int any_miss = 0;
+     if ((int) threadIdx.x < k) {
+         const int32_t id = ids[threadIdx.x];
+         ids_out[threadIdx.x] = id;
+         if (w_out != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
+         if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
++        if (hit_out != nullptr) hit_out[threadIdx.x] = any_miss ? 0 : 1;
+     }
+     if (__syncthreads_or(any_miss)) {
+         for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+diff --git a/engine/src/kernels/cuda/router_top10.cu b/engine/src/kernels/cuda/router_top10.cu
+index 5fee6b6..1ffc7d9 100644
+--- a/engine/src/kernels/cuda/router_top10.cu
++++ b/engine/src/kernels/cuda/router_top10.cu
+@@ -400,7 +400,7 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
+         const int n = n_tokens * k;
+         // doorbell_publish_res first (its fence_after: 1 on HIP), so the host starts on the misses while the plan is made
+         hits_publish::doorbell(tail.x, ids, tail.res_layer, tail.n_expert, (int) tail.n_x, n, tail.x_out, tail.ids_out,
+-                               tail.seq, 1, weights, tail.w_out);
++                               tail.seq, 1, weights, tail.w_out, tail.hit_out);
+         hits_publish::plan<256>(ids, n, k, tail.res_layer, tail.n_expert, tail.cache_base, tail.slot_off, tail.blob,
+                                 tail.plan, tail.capx);
+     }
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 8861acf..617626b 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -13969,6 +13969,8 @@ int main(int argc, char** argv) {
+         }
+         ver.set_remote_expert_opt(remote_opt.get());
+         ver.set_nv_psum(nv_psum);
++        // STRATA_NV_DIRECT (opt-in): the helper card serves its layers of a solo window without this thread
++        if (nv_psum && strata::core::RemoteExperts::direct_wanted()) ver.set_nv_direct(&remote_experts[0]);
+         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
+         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+ #if defined(STRATA_HAVE_DFLASH2)
+@@ -25249,6 +25251,8 @@ int main(int argc, char** argv) {
+         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
+         if (peer.valid()) ver.set_peer(&peer, 0);
+         ver.set_nv_psum(nv_psum);
++        // STRATA_NV_DIRECT (opt-in): the helper card serves its layers of a solo window without this thread
++        if (nv_psum && strata::core::RemoteExperts::direct_wanted()) ver.set_nv_direct(&remote_experts[0]);
+         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
+             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+             return 1;
+-- 
+2.56.0
+

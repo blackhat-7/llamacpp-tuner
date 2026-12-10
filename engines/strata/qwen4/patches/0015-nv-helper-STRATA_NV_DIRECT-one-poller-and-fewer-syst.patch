@@ -1,0 +1,182 @@
+From 1dc9dc7d9d0b6e8d7e9817663014a8185b7a09a7 Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 08:17:40 +0530
+Subject: [PATCH 15/17] nv helper: STRATA_NV_DIRECT, one poller and fewer
+ system fences on the 4070
+
+Per-step timing on the 4070 (globaltimer stamps, prose replay) showed
+three costs around the experts:
+
+- Every block of direct_plan polled the host's doorbell word. The 4070
+  queues polls of one host word behind each other: a poll took
+  2 us per polling block (4 us at T=1, 10 us at T=4). Now block 0's
+  thread 0 alone polls (1.2 us a poll at every T) and the other blocks
+  wait for its word in device memory. The abort words are read every
+  64th poll.
+- The doorbell's load is now an acquire, in place of a
+  fence.sc.sys after the loop (2.8-6.9 us).
+- direct_sums fenced in every thread; now thread 0 fences once per
+  block after the barrier, and no fence follows the ring store.
+- The routing weights load with the ids and hits (one trip over the
+  x4 link, not two).
+
+Host-seen doorbell to ring: 66 to 57 us a layer. Prose replay,
+alternating runs: base 166.3 / 168.2 / 166.6 tok/s, direct 173.8 /
+171.7. Window hashes still bitwise equal to the branch point.
+---
+ engine/src/core/nv_helper_plugin.cu | 81 ++++++++++++++++++-----------
+ 1 file changed, 50 insertions(+), 31 deletions(-)
+
+diff --git a/engine/src/core/nv_helper_plugin.cu b/engine/src/core/nv_helper_plugin.cu
+index 410f4df..48f11ff 100644
+--- a/engine/src/core/nv_helper_plugin.cu
++++ b/engine/src/core/nv_helper_plugin.cu
+@@ -95,8 +95,10 @@ struct Plan {
+     int32_t entries;
+     int32_t carrier[kMaxT];   // per token: the window row that carries its sum (finish()'s rule), -1: none of its rows here
+     float wc[kMaxT];          // ... and that row's routing weight
+-    int32_t skip;             // a block of this step gave up waiting (abort, timeout): no sums, no ring
++    int32_t skip;             // the step gave up waiting (abort, timeout): no sums, no ring
++    uint32_t go;              // block 0's word for the step's other blocks: the ring once it rang, | kGaveUp if it gave up
+ };
++constexpr uint32_t kGaveUp = 0x80000000u;
+ struct Q81 {   // block_q8_1
+     half2 ds;
+     int8_t qs[32];
+@@ -123,35 +125,49 @@ __device__ __forceinline__ float4 ld_cv(const float4* p) {
+     asm volatile("ld.global.cv.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p) : "memory");
+     return v;
+ }
+-// A word polled while another agent raises it: a relaxed system-scope load stays inside the loop (ptxas hoists an
+-// ld.global.cv out of it, asm volatile or not, and the poll then never sees the doorbell)
+-__device__ __forceinline__ uint32_t ld_poll(const uint32_t* p) {
++// Words polled while another agent raises them: system-scope loads stay inside the loop (ptxas hoists an ld.global.cv
++// out of it, asm volatile or not, and the poll then never sees the doorbell).  The doorbell's is an acquire: the
++// payload read after it is the one written before it, with no fence on the way.
++__device__ __forceinline__ uint32_t ld_relaxed(const uint32_t* p) {
+     uint32_t v;
+     asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+     return v;
+ }
++__device__ __forceinline__ uint32_t ld_acquire(const uint32_t* p) {
++    uint32_t v;
++    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
++    return v;
++}
+ 
+-// Thread 0 polls the doorbell until it reaches `ring` (true), the host aborts or a step gave up (false), or `timeout_ns`
+-// passes (false, and the card's give-up word is set for the host).
+-__device__ bool wait_ring(const uint32_t* seq, uint32_t ring, uint32_t* ctl, unsigned long long timeout_ns) {
++// Whether the step goes on: true once the doorbell reaches `ring`; false if the host aborts, an earlier step gave up,
++// or `timeout_ns` passes (the card's give-up word is then set for the host and the later steps).  Block 0's thread 0
++// alone polls the host's words: this card queues polls of one host word behind each other (2 us per poll per polling
++// block), so the other blocks wait for block 0's word in device memory.  The abort words are read every 64th poll.
++__device__ bool step_go(const uint32_t* seq, uint32_t ring, uint32_t* ctl, unsigned long long timeout_ns, uint32_t* go_w) {
+     __shared__ int s_go;
+     if (threadIdx.x == 0) {
+         int go = 0;
+-        const unsigned long long t0 = now_ns();
+-        for (;;) {
+-            const uint32_t rung = ld_poll(seq), abort = ld_poll(ctl), gave_up = ld_poll(ctl + 1);
+-            if (abort != 0 || gave_up != 0) break;
+-            if (rung >= ring) { go = 1; break; }
+-            if (now_ns() - t0 > timeout_ns) {
+-                *(volatile uint32_t*) (ctl + 1) = 1;
+-                __threadfence_system();
+-                break;
++        if (blockIdx.x == 0) {
++            const unsigned long long t0 = now_ns();
++            for (uint32_t i = 0;; ++i) {
++                if ((i & 63u) == 0 && (ld_relaxed(ctl) | ld_relaxed(ctl + 1)) != 0) break;
++                if (ld_acquire(seq) >= ring) { go = 1; break; }
++                if (now_ns() - t0 > timeout_ns) {
++                    *(volatile uint32_t*) (ctl + 1) = 1;
++                    break;
++                }
+             }
++            const uint32_t v = go ? ring : ring | kGaveUp;
++            asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(go_w), "r"(v) : "memory");
++        } else {
++            uint32_t v;
++            do asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(go_w) : "memory");
++            while ((v & ~kGaveUp) != ring);
++            go = (v & kGaveUp) == 0;
+         }
+-        __threadfence_system();   // the payload is read after the ring
+         s_go = go;
+     }
+-    __syncthreads();
++    __syncthreads();   // the block's payload reads come after thread 0's acquire
+     return s_go != 0;
+ }
+ 
+@@ -179,10 +195,10 @@ __global__ void __launch_bounds__(256) direct_plan(const uint32_t* seq, uint32_t
+                                                    const float* w, const float* x, int n_tok, int k,
+                                                    const unsigned long long* __restrict__ table, int n_expert,
+                                                    Plan* __restrict__ p, Q81* __restrict__ xq) {
+-    if (!wait_ring(seq, ring, ctl, timeout_ns)) {
+-        if (threadIdx.x == 0) {
++    if (!step_go(seq, ring, ctl, timeout_ns, &p->go)) {
++        if (blockIdx.x == 0 && threadIdx.x == 0) {
+             p->skip = 1;
+-            if (blockIdx.x == 0) p->m.count = 0;
++            p->m.count = 0;
+         }
+         return;
+     }
+@@ -208,8 +224,10 @@ __global__ void __launch_bounds__(256) direct_plan(const uint32_t* seq, uint32_t
+     const int n = n_tok * k;
+     int32_t e = -1;
+     bool own = false;
+-    if (tid < n) {
++    float wi = 0.0f;
++    if (tid < n) {   // (the three words in one trip over the link)
+         e = ld_cv(ids + tid);
++        wi = ld_cv(w + tid);
+         own = ld_cv(hit + tid) == 0 && e >= 0 && e < n_expert && table[e] != 0;
+     }
+     s_e[tid] = own ? e : -1;
+@@ -235,7 +253,6 @@ __global__ void __launch_bounds__(256) direct_plan(const uint32_t* seq, uint32_t
+     __syncthreads();
+     if (own) {
+         const int idx = s_pos[first] + rank;
+-        const float wi = ld_cv(w + tid);
+         p->m.dst[idx] = idx;
+         p->m.tok[idx] = tid / k;
+         p->m.w[idx] = wi;
+@@ -276,15 +293,16 @@ __global__ void __launch_bounds__(256) direct_sums(const float4* __restrict__ ou
+                                                       __fdiv_rn(a.w, wc));
+         }
+     }
+-    __threadfence_system();   // each thread's rows before the count
+     __syncthreads();
+-    if (threadIdx.x == 0 && atomicAdd(done, 1u) == gridDim.x * gridDim.y - 1) {
+-        *done = 0;
+-        p->skip = 0;   // every block has read it
+-        if (go) {
+-            __threadfence_system();
+-            *(volatile uint32_t*) ring_w = ring;
+-            __threadfence_system();
++    if (threadIdx.x == 0) {
++        __threadfence_system();   // the block's rows (all its threads', through the barrier) before the count
++        if (atomicAdd(done, 1u) == gridDim.x * gridDim.y - 1) {
++            *done = 0;
++            p->skip = 0;   // every block has read it
++            if (go) {
++                __threadfence_system();   // every block's rows before the ring
++                *(volatile uint32_t*) ring_w = ring;
++            }
+         }
+     }
+ }
+@@ -605,6 +623,7 @@ cudaGraphExec_t direct_capture(const int32_t* layers, const SnvFmt* fmts, int n_
+     const int k = D.b.k, cap = n_tok * k, n4 = S.h / 4;
+     auto* m = &D.d_plan->m;
+     if (!ok(cudaStreamBeginCapture(S.s, cudaStreamCaptureModeThreadLocal), "direct: capture")) return nullptr;
++    cudaMemsetAsync(&D.d_plan->go, 0, sizeof(uint32_t), S.s);   // (the last window's word is not this one's ring 1)
+     for (int s = 0; s < n_steps; ++s) {
+         const uint32_t ring = (uint32_t) s + 1;
+         direct::direct_plan<<<1 + n_tok, 256, 0, S.s>>>(D.b.seq, ring, D.z_ctl, D.timeout_ns, D.b.ids, D.b.hit, D.b.w,
+-- 
+2.56.0
+

@@ -262,3 +262,11 @@ Unsloth's `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (main weights unchanged) as `mtp-lea
 ## 2026-12-09: `qwen4` fuses attention-half launches (`STRATA_ATTN_FUSE=63`) and reads the n-gram table into RAM
 Patches 0010-0011 (engine `bd3cae5c19f6`): QSA layers 24+T -> 11 launches, GDN layers 6-7 -> 5; window hashes bitwise equal. Server, 6 runs each, temperature 1: code median 257 -> 266 t/s, prose 148 -> 152; replayed prose 166 -> 174.
 `--ple-io ram` reads the 20.3 GiB table in at start (~38 s cold; not locked, so reclaimable): sampled prose 154 -> 161 t/s on a cold page cache. The 2026-10-14 "mmap, not ram" was a stack with an 18 GB side model; `local-qwen4` is qwen4 + embed.
+
+## 2026-12-10: `qwen4`'s launch hook leaves HIP's own VRAM kernel arguments in place (ReBAR)
+With ReBAR on, HIP 7.2.4 puts graph kernel arguments in VRAM, and the old `kmirror` read every packet's through the BAR: server prose 169 -> 98 t/s. `kmirror.cpp` now skips VRAM arguments and keeps the acquire only on each address's first packet.
+Window hashes bitwise equal to the pre-ReBAR build. An AQL ring in VRAM (`HSA_ALLOCATE_QUEUE_DEV_MEM=1`) gave nothing.
+
+## 2026-12-10: `qwen4` hands the 4070 its layers without the host and reads HC weights as the file's Q8_0
+Patches 0012-0017 (engine `27ea011c5477`): `STRATA_NV_DIRECT=1`, `STRATA_FFNX=7` (bitwise equal); `STRATA_HC_Q8=1 STRATA_HC_Q8_FUSED=1` reads the GGUF's own Q8_0 HC blocks (the 12-05 "lossy" label was wrong: the pack's BF16 copy is their rounding).
+Server, 5 runs, temperature 1, ReBAR: prose 168.8 -> 187.7, code 271.0 -> 302.3, edit 361.6 -> 387.0 t/s.
