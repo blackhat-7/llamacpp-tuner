@@ -278,3 +278,7 @@ Rounding-level: teacher-forced 5,000 tokens after 4K prompts, PPL within 1 SE of
 ## 2026-12-10: `qwen4` reads prompts in 16K chunks
 `--prefill 16384` (was 4096): reads 4K 4,400 -> 5,000, 64K 4,982 -> 5,760, 197K in 38 s; each request still borrows only the slots its own prompt needs.
 Decode the same over 2+2 fresh servers (prose 185-191, code 298-305, edit 375-383 t/s either way), 876 MiB VRAM left at a 197K read. The live prompt path is bitwise chunk-invariant.
+
+## 2026-12-10: `qwen4` picks experts and samples with fewer launches (patches 0020-0021)
+`STRATA_ROUTER_E256=1` (one-block 256-expert top-k), `STRATA_ARGMAX_ROWS=1` and `STRATA_EARLY_SAMPLE=1`, engine `37338da048cd`: window hashes bitwise equal to `40c5b4700d3d`.
+Replayed prose 196.8 -> 198.6 / 200.2 t/s; server A/B of the two sampling switches: prose +1.7%, code and edit within noise.

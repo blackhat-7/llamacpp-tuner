@@ -1,0 +1,485 @@
+From 62a6419d7dc010c8051efcd23ae2b40724b6056d Mon Sep 17 00:00:00 2001
+From: blackhat-7 <palshaunak7@gmail.com>
+Date: Thu, 10 Dec 2026 08:22:13 +0530
+Subject: [PATCH] router: STRATA_ROUTER_E256=1, a 256-expert top-k by bitonic
+ networks (HIP, bitwise)
+
+router_e256_kernel (256 experts, k <= 8; Qwen4): one expert per thread. Each wave
+sorts its 32 keys (p bits + 1, 255 - index) with a DPP bitonic network and wave 0
+merges the 8 waves' top 8; keys are distinct and order as (p desc, index asc), the
+fast kernel's order. Exponentials, tree sum, bracket and renormalisation are the
+fast kernel's expressions; its serial path and selection (wave0_select) run when the
+bracket does not decide. Used by router_top10() (MTP) and router_top10_tail()
+(the window, with the doorbell and plan in tail_publish()).
+
+Bitwise: hip_router_fast PASS, e256 vs the portable kernel 0 of 65,536 (k 8) and
+8,192 (k 6) rows differ. On the adopted 40c5b4700d3d env (exact.sh prose, dec7,
+min-p 0.6): window hashes of this build with E256 unset and with E256=1 are both
+equal to the adopted engine's.
+Single call 9.6 -> 5.3 us; in the window with the tail 12.4 -> 8.9 us.
+Replay prose (run4, adopted env, alternating, 2 runs each): adopted engine
+9.693 / 9.798 ms/round (196.8 / 196.8 tok/s) -> E256=1 9.586 / 9.633
+(197.9 / 199.6 tok/s): -0.14 ms/round, -1.4%.
+Not on gfx906 (wave32, DPP row_xmask, permlanex16).
+---
+ engine/src/kernels/cuda/router_top10.cu | 307 +++++++++++++++++++-----
+ engine/tests/hip/router_fast.cpp        |  29 ++-
+ 2 files changed, 258 insertions(+), 78 deletions(-)
+
+diff --git a/engine/src/kernels/cuda/router_top10.cu b/engine/src/kernels/cuda/router_top10.cu
+index d4c6a89..41cbe4f 100644
+--- a/engine/src/kernels/cuda/router_top10.cu
++++ b/engine/src/kernels/cuda/router_top10.cu
+@@ -285,6 +285,81 @@ __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __re
+ // One count for every TAIL launch: they must not overlap (the verify window runs them in order on its stream).
+ __device__ unsigned int g_route_tail_done;   // 0 between launches: the last block resets it
+ 
++// wave 0 of router_top10_fast_kernel (and router_e256_kernel's serial path): the selection from the exponentials and the
++// renormalisation, writing this token's ranks at ids_t / w_t
++__device__ __forceinline__ void wave0_select(const double* s_ex, float inv, int n_expert, int k, int lane, int* __restrict__ ids_t,
++                                             float* __restrict__ w_t) {
++    // wave 0: lane holds experts lane + 32 j; p is router_top10_kernel's expression
++    constexpr int PER = 16;
++    float pv[PER];
++    unsigned live = 0;
++#pragma unroll
++    for (int j = 0; j < PER; ++j) {
++        const int e = lane + 32 * j;
++        pv[j] = -INFINITY;
++        if (e < n_expert) { pv[j] = (float) (s_ex[e] * inv); live |= 1u << j; }
++    }
++    float my_w = 0.0f;
++    int my_id = 0, nsel = 0;
++    for (int i = 0; i < k; ++i) {
++        float bv = -INFINITY;
++        int bi = n_expert;   // a sentinel that loses to every real index
++#pragma unroll
++        for (int j = 0; j < PER; ++j)
++            if (((live >> j) & 1u) && pv[j] > bv) { bv = pv[j]; bi = lane + 32 * j; }
++        for (int off = 16; off > 0; off >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
++            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
++            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
++        }
++        if (bi >= n_expert) break;   // as router_top10_kernel: no rank i or later is written (every p left is NaN)
++        if ((bi & 31) == lane) live &= ~(1u << (bi >> 5));
++        if (lane == i) { my_w = bv; my_id = bi; }
++        nsel = i + 1;
++    }
++    if (nsel == k) {
++        double s = 0.0;
++        for (int i = 0; i < k; ++i) s += (double) __shfl_sync(0xffffffffu, my_w, i);
++        const double sc = fmax(s, 6.103515625e-05);       // 2**-14
++        if (lane < k) {
++            ids_t[lane] = my_id;
++            w_t[lane] = (float) ((double) my_w / sc);
++        }
++    } else {   // router_top10_kernel's tail exactly: unwritten ranks keep what the buffer held and are renormalised too
++        if (lane < nsel) { ids_t[lane] = my_id; w_t[lane] = my_w; }
++        __threadfence();
++        if (lane == 0) {
++            double s = 0.0;
++            for (int i = 0; i < k; ++i) s += (double) w_t[i];
++            const double sc = fmax(s, 6.103515625e-05);
++            for (int i = 0; i < k; ++i)
++                w_t[i] = (float) ((double) w_t[i] / sc);
++        }
++    }
++}
++
++// TAIL (above): the count, and the last block's doorbell and plan with all its 256 threads
++__device__ __forceinline__ void tail_publish(const int* ids, const float* weights, int n_tokens, int k, const RouteTail& tail) {
++    const int tid = threadIdx.x;
++    __shared__ bool s_last;
++    if (tail.x_copied) __threadfence_system();   // (STRATA_FFNX bit 0) this block's x row too, at system scope
++    else __threadfence();   // this block's ids before its count
++    __syncthreads();
++    if (tid == 0) s_last = atomicAdd(&g_route_tail_done, 1u) == gridDim.x - 1;
++    __syncthreads();
++    if (!s_last) return;
++    if (tid == 0) g_route_tail_done = 0;
++    __threadfence();   // the other blocks' ids after their counts
++    const int n = n_tokens * k;
++    // doorbell_publish_res first (its fence_after: 1 on HIP), so the host starts on the misses while the plan is
++    // made.  (The fence after the ring stays: the verifier's mapped words are not coherent by default, and without
++    // it the XTX held the ring back - the 4070's copy wait grew 9.6 us a layer.)
++    hits_publish::doorbell(tail.x, ids, tail.res_layer, tail.n_expert, (int) tail.n_x, n, tail.x_out, tail.ids_out,
++                           tail.seq, 1, weights, tail.w_out, tail.hit_out, tail.ring, tail.x_copied);
++    hits_publish::plan<256>(ids, n, k, tail.res_layer, tail.n_expert, tail.cache_base, tail.slot_off, tail.blob,
++                            tail.plan, tail.capx);
++}
++
+ template <bool FORCE_SERIAL, bool TAIL = false>
+ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
+                                          int* __restrict__ ids, float* __restrict__ weights, RouteTail tail) {
+@@ -347,78 +422,160 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
+         inv = s_inv;
+     }
+     if (!TAIL && warp != 0) return;
+-    if (warp == 0) {
+-        // wave 0: lane holds experts lane + 32 j; p is router_top10_kernel's expression
+-        constexpr int PER = 16;
+-        float pv[PER];
+-        unsigned live = 0;
+-#pragma unroll
+-        for (int j = 0; j < PER; ++j) {
+-            const int e = lane + 32 * j;
+-            pv[j] = -INFINITY;
+-            if (e < n_expert) { pv[j] = (float) (s_ex[e] * inv); live |= 1u << j; }
++    if (warp == 0) wave0_select(s_ex, inv, n_expert, k, lane, ids + (size_t) t * k, weights + (size_t) t * k);
++    if constexpr (TAIL) tail_publish(ids, weights, n_tokens, k, tail);
++}
++
++#if !defined(STRATA_HIP_GFX906)
++// The 256-expert router (Qwen4: 256 experts, top 8), STRATA_ROUTER_E256=1: one expert per thread, bitwise
++// router_top10_fast_kernel at about a third of its time (11 -> 3.8 us a call alone; most of the 11 was wave 0's k serial
++// selection passes, each a 5-step butterfly of a value and an index).  Wave32 and RDNA lane moves (DPP row_xmask,
++// v_permlanex16), so not on gfx906:
++//   * the max and the tree sum are xor butterflies, one barrier each (fmaxf is exact and order-free; the sum, in
++//     router_top10_fast_kernel's order, only feeds its bracket);
++//   * when the bracket decides inv, every p is finite and >= +0, so its bits order like its value: the 64-bit keys
++//     (bits + 1, 255 - index) are distinct and order as (p desc, index asc), the fast kernel's order.  Each wave sorts
++//     its 32 keys with a bitonic network and wave 0 merges the 8 waves' top 8 in three bitonic merges.  The
++//     renormalisation is the fast kernel's expression (rank-order double sum, the clamp, the division);
++//   * otherwise (the serial sum, ~1 row in 1000, or a non-finite row) the fast kernel's own selection runs.
++template <int CTRL> __device__ __forceinline__ unsigned dpp_mov(unsigned v) {
++    return (unsigned) __builtin_amdgcn_update_dpp(0, (int) v, CTRL, 0xF, 0xF, false);
++}
++template <int J> __device__ __forceinline__ unsigned lane_xor(unsigned v) {   // lane ^ J's v
++    if constexpr (J == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
++    else return dpp_mov<0x160 + J>(v);   // row_xmask:J
++}
++template <int J> __device__ __forceinline__ unsigned long long lane_xor64(unsigned long long v) {
++    return ((unsigned long long) lane_xor<J>((unsigned) (v >> 32)) << 32) | lane_xor<J>((unsigned) v);
++}
++template <int J> __device__ __forceinline__ double lane_xor_f64(double v) {
++    return __longlong_as_double((long long) lane_xor64<J>((unsigned long long) __double_as_longlong(v)));
++}
++// a compare-exchange of the bitonic sort into descending order: blocks of K lanes, partner lane ^ J
++template <int K, int J> __device__ __forceinline__ unsigned long long bitonic_step(unsigned long long key, int lane) {
++    const unsigned long long other = lane_xor64<J>(key);
++    const bool keep_max = ((lane & J) == 0) == (K >= 32 || (lane & K) == 0);
++    return (key > other) == keep_max ? key : other;
++}
++// every 8 lanes: the top 8 of their descending list and `rev`, another descending list reversed onto them, descending
++__device__ __forceinline__ unsigned long long merge8(unsigned long long key, unsigned long long rev, int lane) {
++    key = key > rev ? key : rev;
++    key = bitonic_step<8, 4>(key, lane & 7);
++    key = bitonic_step<8, 2>(key, lane & 7);
++    return bitonic_step<8, 1>(key, lane & 7);
++}
++template <int CTRL> __device__ __forceinline__ unsigned long long dpp_mov64(unsigned long long v) {
++    return ((unsigned long long) dpp_mov<CTRL>((unsigned) (v >> 32)) << 32) | dpp_mov<CTRL>((unsigned) v);
++}
++__device__ __forceinline__ unsigned long long rev8_from_16(unsigned long long v) {   // lane i < 8: lane 23 - i's v
++    const unsigned hi = (unsigned) (v >> 32), lo = (unsigned) v;
++    return ((unsigned long long) __builtin_amdgcn_permlanex16(hi, hi, 0x01234567u, 0xfedcba98u, false, false) << 32) |
++           __builtin_amdgcn_permlanex16(lo, lo, 0x01234567u, 0xfedcba98u, false, false);
++}
++
++template <bool TAIL>
++__global__ void __launch_bounds__(256) router_e256_kernel(const float* __restrict__ logits, int n_tokens, int k,
++                                                          int* __restrict__ ids, float* __restrict__ weights,
++                                                          RouteTail tail) {
++    __shared__ double s_ex[256];
++    __shared__ float s_mx[8];
++    __shared__ double s_part[8];
++    __shared__ unsigned long long s_top[64];
++    __shared__ float s_inv;
++    const int t = blockIdx.x;
++    if (t >= n_tokens) return;
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    if constexpr (TAIL) {
++        if (tail.x_copied) {   // as router_top10_fast_kernel (STRATA_FFNX bit 0)
++            const int64_t row4 = tail.n_x / n_tokens / 4;
++            const float4* src = reinterpret_cast<const float4*>(tail.x) + (int64_t) t * row4;
++            float4* dst = reinterpret_cast<float4*>(tail.x_out) + (int64_t) t * row4;
++            for (int64_t i = tid; i < row4; i += 256) dst[i] = src[i];
+         }
+-        float my_w = 0.0f;
+-        int my_id = 0, nsel = 0;
+-        for (int i = 0; i < k; ++i) {
+-            float bv = -INFINITY;
+-            int bi = n_expert;   // a sentinel that loses to every real index
++    }
++    const float lv = logits[(size_t) t * 256 + tid];
++    float mx = lv;
++    mx = fmaxf(mx, __uint_as_float(lane_xor<16>(__float_as_uint(mx))));
++    mx = fmaxf(mx, __uint_as_float(lane_xor<8>(__float_as_uint(mx))));
++    mx = fmaxf(mx, __uint_as_float(lane_xor<4>(__float_as_uint(mx))));
++    mx = fmaxf(mx, __uint_as_float(lane_xor<2>(__float_as_uint(mx))));
++    mx = fmaxf(mx, __uint_as_float(lane_xor<1>(__float_as_uint(mx))));
++    if (lane == 0) s_mx[warp] = mx;
++    __syncthreads();
++    mx = s_mx[0];
+ #pragma unroll
+-            for (int j = 0; j < PER; ++j)
+-                if (((live >> j) & 1u) && pv[j] > bv) { bv = pv[j]; bi = lane + 32 * j; }
+-            for (int off = 16; off > 0; off >>= 1) {
+-                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+-                const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+-            }
+-            if (bi >= n_expert) break;   // as router_top10_kernel: no rank i or later is written (every p left is NaN)
+-            if ((bi & 31) == lane) live &= ~(1u << (bi >> 5));
+-            if (lane == i) { my_w = bv; my_id = bi; }
+-            nsel = i + 1;
+-        }
+-        if (nsel == k) {
++    for (int w = 1; w < 8; ++w) mx = fmaxf(mx, s_mx[w]);
++    const double ex = exp((double) lv - (double) mx);
++    s_ex[tid] = ex;
++    double part = ex;
++    part += lane_xor_f64<16>(part);
++    part += lane_xor_f64<8>(part);
++    part += lane_xor_f64<4>(part);
++    part += lane_xor_f64<2>(part);
++    part += lane_xor_f64<1>(part);
++    if (lane == 0) s_part[warp] = part;
++    __syncthreads();
++    double tot = 0.0;
++#pragma unroll
++    for (int w = 0; w < 8; ++w) tot += s_part[w];
++    const double lo = tot * (1.0 - 0x1p-40), hi = tot * (1.0 + 0x1p-40);
++    const float f_lo = (float) (1.0 / hi), f_hi = (float) (1.0 / lo);
++    if (tot >= 1.0 && hi < 1e300 && f_lo == f_hi) {   // block-uniform
++        unsigned long long key =
++            ((unsigned long long) (__float_as_uint((float) (ex * (double) f_lo)) + 1u) << 32) | (unsigned) (255 - tid);
++        key = bitonic_step<2, 1>(key, lane);
++        key = bitonic_step<4, 2>(key, lane);
++        key = bitonic_step<4, 1>(key, lane);
++        key = bitonic_step<8, 4>(key, lane);
++        key = bitonic_step<8, 2>(key, lane);
++        key = bitonic_step<8, 1>(key, lane);
++        key = bitonic_step<16, 8>(key, lane);
++        key = bitonic_step<16, 4>(key, lane);
++        key = bitonic_step<16, 2>(key, lane);
++        key = bitonic_step<16, 1>(key, lane);
++        key = bitonic_step<32, 16>(key, lane);
++        key = bitonic_step<32, 8>(key, lane);
++        key = bitonic_step<32, 4>(key, lane);
++        key = bitonic_step<32, 2>(key, lane);
++        key = bitonic_step<32, 1>(key, lane);
++        if (lane < 8) s_top[warp * 8 + lane] = key;   // this wave's top 8, descending
++        __syncthreads();
++        if (warp == 0) {   // lanes 8 j .. 8 j + 7 of a: wave j's list, of b: wave 4 + j's
++            unsigned long long a = s_top[lane], b = s_top[32 + lane];
++            a = merge8(a, dpp_mov64<0x140>(a), lane);   // row_mirror: waves 0 + 1 at lanes 0-7, 2 + 3 at 16-23
++            b = merge8(b, dpp_mov64<0x140>(b), lane);
++            a = merge8(a, rev8_from_16(a), lane);       // lanes 0-7: waves 0-3
++            b = merge8(b, rev8_from_16(b), lane);       // lanes 0-7: waves 4-7
++            a = merge8(a, dpp_mov64<0x141>(b), lane);   // row_half_mirror: lanes 0-7, the top 8 of all 256
+             double s = 0.0;
+-            for (int i = 0; i < k; ++i) s += (double) __shfl_sync(0xffffffffu, my_w, i);
+-            const double sc = fmax(s, 6.103515625e-05);       // 2**-14
++            for (int r = 0; r < k; ++r)
++                s += (double) __uint_as_float((unsigned) __builtin_amdgcn_readlane((int) (unsigned) (a >> 32), r) - 1u);
++            const double sc = fmax(s, 6.103515625e-05);   // 2**-14
+             if (lane < k) {
+-                ids[(size_t) t * k + lane] = my_id;
+-                weights[(size_t) t * k + lane] = (float) ((double) my_w / sc);
+-            }
+-        } else {   // router_top10_kernel's tail exactly: unwritten ranks keep what the buffer held and are renormalised too
+-            if (lane < nsel) { ids[(size_t) t * k + lane] = my_id; weights[(size_t) t * k + lane] = my_w; }
+-            __threadfence();
+-            if (lane == 0) {
+-                double s = 0.0;
+-                for (int i = 0; i < k; ++i) s += (double) weights[(size_t) t * k + i];
+-                const double sc = fmax(s, 6.103515625e-05);
+-                for (int i = 0; i < k; ++i)
+-                    weights[(size_t) t * k + i] = (float) ((double) weights[(size_t) t * k + i] / sc);
++                ids[(size_t) t * k + lane] = 255 - (int) (unsigned) a;
++                weights[(size_t) t * k + lane] = (float) ((double) __uint_as_float((unsigned) (a >> 32) - 1u) / sc);
+             }
+         }
+-    }
+-    if constexpr (TAIL) {
+-        __shared__ bool s_last;
+-        if (tail.x_copied) __threadfence_system();   // (STRATA_FFNX bit 0) this block's x row too, at system scope
+-        else __threadfence();   // this block's ids before its count
+-        __syncthreads();
+-        if (tid == 0) s_last = atomicAdd(&g_route_tail_done, 1u) == gridDim.x - 1;
++    } else {   // the serial sum, exactly as router_top10_kernel, and the fast kernel's selection
++        if (tid == 0) {
++            double sum = 0.0;
++            for (int e = 0; e < 256; ++e) sum += s_ex[e];
++            s_inv = (float) (1.0 / sum);
++        }
+         __syncthreads();
+-        if (!s_last) return;
+-        if (tid == 0) g_route_tail_done = 0;
+-        __threadfence();   // the other blocks' ids after their counts
+-        const int n = n_tokens * k;
+-        // doorbell_publish_res first (its fence_after: 1 on HIP), so the host starts on the misses while the plan is
+-        // made.  (The fence after the ring stays: the verifier's mapped words are not coherent by default, and without
+-        // it the XTX held the ring back - the 4070's copy wait grew 9.6 us a layer.)
+-        hits_publish::doorbell(tail.x, ids, tail.res_layer, tail.n_expert, (int) tail.n_x, n, tail.x_out, tail.ids_out,
+-                               tail.seq, 1, weights, tail.w_out, tail.hit_out, tail.ring, tail.x_copied);
+-        hits_publish::plan<256>(ids, n, k, tail.res_layer, tail.n_expert, tail.cache_base, tail.slot_off, tail.blob,
+-                                tail.plan, tail.capx);
++        if (warp == 0) wave0_select(s_ex, s_inv, 256, k, lane, ids + (size_t) t * k, weights + (size_t) t * k);
+     }
++    if constexpr (TAIL) tail_publish(ids, weights, n_tokens, k, tail);
++}
++
++bool e256_on() {
++    static const bool on = [] { const char* v = std::getenv("STRATA_ROUTER_E256"); return v != nullptr && std::atoi(v) != 0; }();
++    return on;
+ }
++#endif  // !STRATA_HIP_GFX906
+ 
+ void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream,
+-                    int mode) {   // mode 0: router_top10_kernel, 1: the HIP fast kernel, 2: the fast kernel's serial path
++                    int mode) {   // mode 0: router_top10_kernel, 1: the HIP fast kernel, 2: the fast kernel's serial path, 3: e256
+     int threads = n_expert < RT_MAX_THREADS ? n_expert : RT_MAX_THREADS;
+     threads = (threads + 31) & ~31;
+     const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
+@@ -428,6 +585,13 @@ void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int*
+             logits, n_tokens, n_expert, k, ids, weights, RouteTail{});
+         return;
+     }
++#if !defined(STRATA_HIP_GFX906)
++    if (mode == 3) {
++        router_e256_kernel<false><<<(unsigned) n_tokens, 256, 0, (cudaStream_t) stream>>>(logits, n_tokens, k, ids, weights,
++                                                                                      RouteTail{});
++        return;
++    }
++#endif
+     if (mode == 2) {
+         router_top10_fast_kernel<true><<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
+             logits, n_tokens, n_expert, k, ids, weights, RouteTail{});
+@@ -444,7 +608,10 @@ bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k
+                           void* stream, int variant) {
+ #if defined(__HIPCC__)
+     if (n_tokens <= 0 || n_expert <= 64 || n_expert > 512 || k <= 0 || k > 32) return false;
+-    if (variant < 0 || variant > 2) return false;
++    if (variant < 0 || variant > 3 || (variant == 3 && (n_expert != 256 || k > 8))) return false;
++#if defined(STRATA_HIP_GFX906)
++    if (variant == 3) return false;   // router_e256_kernel is wave32
++#endif
+     launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, variant);
+     return cudaGetLastError() == cudaSuccess;
+ #else
+@@ -460,10 +627,14 @@ bool router_top10_tail(const float* logits, int n_tokens, int n_expert, int k, i
+     static const bool old = std::getenv("STRATA_HIP_ROUTER_OLD") != nullptr;   // router_top10 takes the portable kernel then
+     if (old || stream == nullptr || n_tokens <= 0 || n_expert <= 224 || n_expert > 256 || k <= 0 || k > 32 || n_tokens * k > 256)
+         return false;
+-    const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
+-    const size_t smem = taken_bytes + (size_t) n_expert * sizeof(double) + (size_t) n_expert * sizeof(float);
+-    router_top10_fast_kernel<false, true><<<(unsigned) n_tokens, 256, smem, (cudaStream_t) stream>>>(
+-        logits, n_tokens, n_expert, k, ids, weights, tail);
++    if (e256_on() && n_expert == 256 && k <= 8) {
++        router_e256_kernel<true><<<(unsigned) n_tokens, 256, 0, (cudaStream_t) stream>>>(logits, n_tokens, k, ids, weights, tail);
++    } else {
++        const size_t taken_bytes = ((size_t) n_expert + 15u) & ~(size_t) 15u;
++        const size_t smem = taken_bytes + (size_t) n_expert * sizeof(double) + (size_t) n_expert * sizeof(float);
++        router_top10_fast_kernel<false, true><<<(unsigned) n_tokens, 256, smem, (cudaStream_t) stream>>>(
++            logits, n_tokens, n_expert, k, ids, weights, tail);
++    }
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) {
+         std::fprintf(stderr, "router_top10_tail launch: %s\n", cudaGetErrorString(e));
+@@ -488,7 +659,11 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
+         static const bool old = std::getenv("STRATA_HIP_ROUTER_OLD") != nullptr;
+ #endif
+         if (!old && n_tokens > 0 && n_expert > 64 && n_expert <= 512 && k > 0 && k <= 32) {
++#if !defined(STRATA_HIP_GFX906)
++            launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, e256_on() && n_expert == 256 && k <= 8 ? 3 : 1);
++#else
+             launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1);
++#endif
+             const cudaError_t e = cudaGetLastError();
+             if (e != cudaSuccess) {
+                 std::fprintf(stderr, "router_top10 launch: %s\n", cudaGetErrorString(e));
+diff --git a/engine/tests/hip/router_fast.cpp b/engine/tests/hip/router_fast.cpp
+index d0db85e..dac0bd0 100644
+--- a/engine/tests/hip/router_fast.cpp
++++ b/engine/tests/hip/router_fast.cpp
+@@ -1,7 +1,8 @@
+ // S6: the AMD fast router (router_top10's default on HIP for 64 < n_expert <= 512, k <= 32) against the portable
+ // kernel, BITWISE: ids and weights of 65,536 rows of 512 logits - normal rows, rows with many exact ties, near-ties,
+ // a wide spread (tiny probabilities), all-equal rows and rows with a NaN - plus the fast kernel forced onto its
+-// serial-sum path, and a 256-expert / k=8 geometry. Then the time per single-token call of each.
++// serial-sum path, and the 256-expert geometry (k 8 and 6, + the e256 kernel, STRATA_ROUTER_E256). Then the time per
++// single-token call of each.
+ #include <hip/hip_runtime.h>
+ #include "strata/kernels/router_top10.hpp"
+ 
+@@ -36,18 +37,20 @@ static int compare(int n_expert, int topk, int rows, unsigned seed) {
+         lg[i] = x;
+     }
+     const size_t out = (size_t) rows * topk;
+-    float *d_l = nullptr, *d_w[3] = {};
+-    int* d_i[3] = {};
++    int nv = n_expert == 256 && topk <= 8 ? 4 : 3;   // variant 3: router_e256_kernel (not on a gfx906 build)
++    float *d_l = nullptr, *d_w[4] = {};
++    int* d_i[4] = {};
+     CHECK(hipMalloc(&d_l, lg.size() * 4));
+     CHECK(hipMemcpy(d_l, lg.data(), lg.size() * 4, hipMemcpyHostToDevice));
+-    std::vector<int> ids[3];
+-    std::vector<float> w[3];
+-    for (int v = 0; v < 3; ++v) {
++    std::vector<int> ids[4];
++    std::vector<float> w[4];
++    for (int v = 0; v < nv; ++v) {
+         CHECK(hipMalloc(&d_w[v], out * 4));
+         CHECK(hipMalloc(&d_i[v], out * 4));
+         CHECK(hipMemset(d_w[v], 0x3c, out * 4));   // what an unwritten rank keeps (NaN rows)
+         CHECK(hipMemset(d_i[v], 0x11, out * 4));
+         if (!k::router_top10_variant(d_l, rows, n_expert, topk, d_i[v], d_w[v], nullptr, v)) {
++            if (v == 3) { std::printf("  no e256 kernel on this build\n"); nv = 3; break; }
+             std::fprintf(stderr, "router_top10_variant %d refused\n", v);
+             return 2;
+         }
+@@ -58,7 +61,7 @@ static int compare(int n_expert, int topk, int rows, unsigned seed) {
+         CHECK(hipMemcpy(w[v].data(), d_w[v], out * 4, hipMemcpyDeviceToHost));
+     }
+     int fails = 0;
+-    for (int v = 1; v < 3; ++v) {
++    for (int v = 1; v < nv; ++v) {
+         int bad = 0;
+         for (int r = 0; r < rows; ++r)
+             if (std::memcmp(&ids[0][(size_t) r * topk], &ids[v][(size_t) r * topk], topk * 4) ||
+@@ -69,14 +72,14 @@ static int compare(int n_expert, int topk, int rows, unsigned seed) {
+                 ++bad;
+             }
+         std::printf("%s %d experts, k %d, %d rows: %s vs the portable kernel: %d rows differ\n", bad ? "FAIL" : "PASS",
+-                    n_expert, topk, rows, v == 1 ? "fast kernel" : "fast kernel, serial path", bad);
++                    n_expert, topk, rows, v == 1 ? "fast kernel" : v == 2 ? "fast kernel, serial path" : "e256 kernel", bad);
+         fails += bad != 0;
+     }
+     // time: single-token calls back to back
+     hipEvent_t e0, e1;
+     CHECK(hipEventCreate(&e0));
+     CHECK(hipEventCreate(&e1));
+-    for (int v = 0; v < 2; ++v) {
++    for (int v = 0; v < nv; v += v == 1 ? 2 : 1) {   // (not the forced serial path)
+         const int reps = 2000;
+         CHECK(hipEventRecord(e0));
+         for (int i = 0; i < reps; ++i)
+@@ -85,9 +88,10 @@ static int compare(int n_expert, int topk, int rows, unsigned seed) {
+         CHECK(hipEventSynchronize(e1));
+         float ms = 0;
+         CHECK(hipEventElapsedTime(&ms, e0, e1));
+-        std::printf("  %s: %.2f us per single-token call\n", v ? "fast" : "portable", 1000.0f * ms / reps);
++        std::printf("  %s: %.2f us per single-token call\n", v == 0 ? "portable" : v == 1 ? "fast" : "e256",
++                    1000.0f * ms / reps);
+     }
+-    for (int v = 0; v < 3; ++v) { (void) hipFree(d_w[v]); (void) hipFree(d_i[v]); }
++    for (int v = 0; v < 4; ++v) { (void) hipFree(d_w[v]); (void) hipFree(d_i[v]); }
+     (void) hipFree(d_l);
+     return fails;
+ }
+@@ -95,7 +99,8 @@ static int compare(int n_expert, int topk, int rows, unsigned seed) {
+ int main() {
+     int fails = 0;
+     fails += compare(512, 10, 65536, 17);
+-    fails += compare(256, 8, 8192, 5);
++    fails += compare(256, 8, 65536, 5);
++    fails += compare(256, 6, 8192, 11);
+     std::printf("FAILURES: %d\n", fails);
+     return fails ? 1 : 0;
+ }
+-- 
+2.56.0
+

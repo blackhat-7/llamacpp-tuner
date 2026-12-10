@@ -1,0 +1,87 @@
+From fcb85cde8cba1d120bc4ed19dd677da84db68488 Mon Sep 17 00:00:00 2001
+From: blackhat-7 <44942105+blackhat-7@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 13:06:11 +0530
+Subject: [PATCH 21/21] verify: STRATA_ARGMAX_ROWS=1 on gfx11 and
+ STRATA_EARLY_SAMPLE=1 (default off)
+
+STRATA_ARGMAX_ROWS=1 now takes the multi-block greedy pick on gfx11 too (it
+was gfx12 only). A pick is the same token from either kernel.
+
+STRATA_EARLY_SAMPLE=1 queues the solo window's sampled draw right after the
+window, before the host waits for the 4070, so the host syncs once per window
+instead of twice. Same call, stream and draw counter: the same tokens.
+---
+ engine/src/core/verify.cpp                | 24 +++++++++++++++++++++--
+ engine/src/kernels/cuda/verify_kernels.cu |  6 ++++++
+ 2 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 6a20a0a..68f7168 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -212,6 +212,10 @@ inline int g_ffn_fuse() { static const int v = [] { const char* e = std::getenv(
+ // STRATA_FFN_FUSE bit 0's fusions too (the shared gate row in the router launch, its sigmoid in the hits combine, gate
+ // + up in one launch) and the hits in the combine.
+ inline int g_ffnx() { static const int v = [] { const char* e = std::getenv("STRATA_FFNX"); return e != nullptr ? std::atoi(e) : 0; }(); return v; }
++// STRATA_EARLY_SAMPLE=1: the solo window's sampled draw is queued behind the window as soon as the host has served its
++// last layer, so the GPU runs it as the head ends and the host syncs once (window + draw), not twice.  Same call, same
++// stream, same draw counter: the same tokens.
++inline bool g_early_sample() { static const bool v = [] { const char* e = std::getenv("STRATA_EARLY_SAMPLE"); return e != nullptr && std::atoi(e) != 0; }(); return v; }
+ // STRATA_ATTN_FUSE (HIP, the solo window, FP16 KV): fewer launches in the attention halves, each bitwise the launches
+ // it replaces (checked on gfx1100 only).  Bit 0: a QSA layer's K norm + RoPE + K/V append, query and indexer-query norm +
+ // RoPE, indexer tail snapshot + key append in one launch (native_qsa_post_project).  Bit 1: the QSA attention's merge,
+@@ -5098,6 +5102,23 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+         return false;
+     }
+ #endif
++    // STRATA_EARLY_SAMPLE: the plain draw of the sampled-request block below, queued now (no proposal, no drafter q lists)
++    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
++#ifdef STRATA_WITH_LOOP
++    const bool last_stage = cvis == nullptr && le_ == g.n_layers;
++#else
++    const bool last_stage = le_ == g.n_layers;
++#endif
++    const bool early_sample = g_early_sample() && last_stage && head_sampling_ && !measure &&
++                              (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr) &&
++                              spec_q_ == nullptr;
++    if (early_sample) {
++        ensure_full_logits(T, false);
++        ensure_head_logits(T);
++        SamplerParams sp = sampling_;
++        sp.counter = (uint64_t) pos0;
++        sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
++    }
+     if (nvd_guard.nv != nullptr) {
+         if (!nv_direct_wait(steps, err)) return false;
+         nvd_guard.nv = nullptr;
+@@ -5145,8 +5166,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+         if (tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);
+         return true;
+     }
+-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
++    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr) && !early_sample) {
+         ensure_full_logits(T, false);
+         ensure_head_logits(T);
+         SamplerParams sp = sampling_;
+diff --git a/engine/src/kernels/cuda/verify_kernels.cu b/engine/src/kernels/cuda/verify_kernels.cu
+index f2bae4b..c7f47b8 100644
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -1173,7 +1173,13 @@ bool argmax_rows_wanted() {
+         const char* v = std::getenv("STRATA_ARGMAX_ROWS");
+         return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+     }();
++#if defined(__HIPCC__)
++    // =1 takes the pick on every RDNA card, gfx11 too: a pick is the same token from any kernel.  It leaves
++    // multi_block_head_ops() (gfx12) alone, which also splits the drafter's top-probability sum (summation order)
++    if (env >= 0) return env != 0;
++#else
+     if (env >= 0) return env != 0 && multi_block_head_ops();
++#endif
+ #if defined(__HIPCC__)
+     static int arch[64] = {};   // 0 unknown, 1 gfx12 (RDNA4), 2 other
+     int dev = 0;
+-- 
+2.56.0
+

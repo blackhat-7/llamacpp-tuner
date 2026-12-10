@@ -217,6 +217,8 @@ Profiles and vocabulary:
 - **Patches** `0018`-`0019` (2026-12-10, prompt path, rounding-level): Q6_K experts on the gfx11 FP16 matrix-core
   expert kernel; fp16-KV prompt attention on matrix cores (`STRATA_PA_F16KV=1`). With the hipBLASLt table
   `qwen4/gfx1100-hipblaslt-100202.txt` (`STRATA_HIPBLASLT_TUNING`): prompt reads ~2.5x (4K 1,766 -> 4,400 tok/s).
+- **Patches** `0020`-`0021` (2026-12-10, exact): a 256-expert router top-k (`STRATA_ROUTER_E256=1`); argmax rows on
+  gfx11 and early sampling (`STRATA_ARGMAX_ROWS=1`, `STRATA_EARLY_SAMPLE=1`). Window hashes bitwise equal.
 - **Launch path** (`qwen4/kmirror.cpp`, `qwen4/selfacq.cpp`): without large BAR, HIP keeps kernel arguments in host
   RAM. `libkmirror-qwen4-<id>.so`, loaded by ROCr as `HSA_TOOLS_LIB` (`KMIRROR=1`), copies them to VRAM once.
   `selfacq.cpp` is an LLVM pass (`-fpass-plugin`) that starts every engine kernel with its own cache invalidation and
@@ -230,7 +232,7 @@ Profiles and vocabulary:
   `terminal/`. It needs `nvcc` (`NVCC=~/cuda-13.4/opt/cuda/bin/nvcc` here) and the system `/usr/bin/g++`.
   Outputs in `$STRATA_DATA/engines/`, named by an id of the patched tree and the two hook sources, so older builds
   stay as rollback: `strata-qwen4-gfx1100-<id>`, `strata-vision-qwen4-<id>`, `libstrata_nvhelper-qwen4-<id>.so`,
-  `libkmirror-qwen4-<id>.so` (now `40c5b4700d3d`; `27ea011c5477`; `bd3cae5c19f6` before 2026-12-10, `12cf0c83525e` before
+  `libkmirror-qwen4-<id>.so` (now `37338da048cd`; `40c5b4700d3d`, `27ea011c5477`; `bd3cae5c19f6` before 2026-12-10, `12cf0c83525e` before
   2026-12-09; before 2026-12-05 the id was the tree's, `3ab8db26dd8f`).
 - **Model:** `lct pull unsloth/Qwen4-35B-A3B-GGUF --file UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf`
   (Hub revision `85a51187`; it also fetches shard 2 and `mmproj-F16.gguf`). sha256: shard 1 `078773c0…`, shard 2
