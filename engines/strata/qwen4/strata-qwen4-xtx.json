@@ -54,6 +54,7 @@
     "max_tokens": 1024,
     "threads": 10
   },
+  "reasoning_loop_recovery": "wrap",
   "sampling": {
     "temperature": 1.0,
     "top_p": 0.95,

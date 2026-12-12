@@ -286,3 +286,7 @@ Replayed prose 196.8 -> 198.6 / 200.2 t/s; server A/B of the two sampling switch
 ## 2026-12-11: `local-qwen4-abl` serves SC117's abliterated UD-Q6_K_XL instead of stock Qwen4
 The user asked for an uncensored Qwen4 of the same quality. SC117 edits only 78 tensors of our exact Unsloth file (ΔPPL +0.24%, refusals 97-99% -> 5-10% soft, maker's numbers); most-downloaded abliterated build, good r/LocalLLaMA reports.
 Rejected: Unbound v1.2 (a fine-tune, reported weaker at coding), Heretic V2 (GPQA -4 pp), plain-Q6_K builds (not our quant). Stock `qwen4` kept as the fallback.
+
+## 2026-12-12: Qwen4 closes a looping thinking early (`reasoning_loop_recovery: "wrap"`, patch 0022; the user OK'd)
+Qwen4 loops before acting on any engine (r/LocalLLaMA: Q8 llama.cpp, FP8 vLLM). It ran to the 24K answer-room wrap-up; "wrap" gives the same wrap-up once 70% of recent reasoning words repeat. Sampling unchanged; non-looping turns identical.
+Rejected: presence/repeat penalty or DRY (changes every token; the card warns of language mixing), thinking caps, lower effort, Strata's "stop"/"recover" (cut reply; penalty 1.5) and its 0.25 level (fired on 20 of 1,067 reworded drafts).
