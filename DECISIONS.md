@@ -290,3 +290,7 @@ Rejected: Unbound v1.2 (a fine-tune, reported weaker at coding), Heretic V2 (GPQ
 ## 2026-12-12: Qwen4 closes a looping thinking early (`reasoning_loop_recovery: "wrap"`, patch 0022; the user OK'd)
 Qwen4 loops before acting on any engine (r/LocalLLaMA: Q8 llama.cpp, FP8 vLLM). It ran to the 24K answer-room wrap-up; "wrap" gives the same wrap-up once 70% of recent reasoning words repeat. Sampling unchanged; non-looping turns identical.
 Rejected: presence/repeat penalty or DRY (changes every token; the card warns of language mixing), thinking caps, lower effort, Strata's "stop"/"recover" (cut reply; penalty 1.5) and its 0.25 level (fired on 20 of 1,067 reworded drafts).
+
+## 2026-12-13: `local-qwen4-swift-abl` serves Swift-Qwen4 LiberShift at our UD-Q6_K_XL recipe instead of `qwen4-abl`
+The user asked for the best model. Full Forseti board (25 tasks x 2): 82% ±7 fully solved (basic 100, standard 95, hard 50) vs stock Qwen4's pooled 81% ±3, with 32K vs 45K tokens per correct result (Swift thinks less). Same engine and speed (code 277, prose 204 t/s).
+File: ukisai's Swift Q6_K_XL with LiberShift's 120 edited tensors (all `ffn_down*`, attention out) grafted at the same types (`qwen4/swift_abl_graft.py`, sha-checked); LiberShift's own Q6_K drops attention and shared experts to Q6_K. `qwen4-abl` (no full board) stays as rollback.

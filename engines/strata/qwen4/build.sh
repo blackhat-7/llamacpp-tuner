@@ -38,6 +38,9 @@ SHARD1=$LCT_HOME/models/unsloth%2FQwen4-35B-A3B-GGUF/UD-Q6_K_XL/Qwen4-35B-A3B-UD
 # SC117's abliteration of that same file (78 tensors in layers 8-33 edited, the rest byte-identical; its shard 2 is
 # Unsloth's), for the qwen4-abl profile.  The draft layer and n-gram table are untouched, so it reuses ours.
 SHARD1_ABL=$LCT_HOME/models/SC117%2FQwen4-35B-A3B-abliterated-UD-GGUF/UD-Q6_K_XL/Qwen4-35B-A3B-abliterated-UD-Q6_K_XL-00001-of-00002.gguf
+# ukisai's Swift post-train of Qwen4 in the same Unsloth recipe (its shard 2, the n-gram table, is Unsloth's byte for
+# byte), for the qwen4-swift-abl profile: swift_abl_graft.py writes LiberShift's 120 edited tensors into it.
+SHARD1_SWIFT=$LCT_HOME/models/ukisai%2FSwift-Qwen4-35B-A3B-GGUF/Q6_K_XL/Swift-Qwen4-35B-A3B-Q6_K_XL-00001-of-00002.gguf
 # Qwen's 2026-12-07 draft layer (the main weights did not change), as Unsloth's standalone Q8_0 file
 MTP7=$LCT_HOME/models/unsloth%2FQwen4-35B-A3B-GGUF/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
 DATA=$STRATA_DATA/qwen4
@@ -168,6 +171,7 @@ install_file "$HERE/gfx1100-hipblaslt-100202.txt" "$DATA/gfx1100-hipblaslt-10020
 [[ -f $SHARD1 ]] || die "missing $SHARD1; get it with: lct pull unsloth/Qwen4-35B-A3B-GGUF --file UD-Q6_K_XL/${SHARD1##*/}"
 [[ -f $SHARD1_ABL ]] || die "missing $SHARD1_ABL; get it with: lct pull SC117/Qwen4-35B-A3B-abliterated-UD-GGUF --file UD-Q6_K_XL/${SHARD1_ABL##*/}"
 [[ -f $MTP7 ]] || die "missing $MTP7; get it with: lct pull unsloth/Qwen4-35B-A3B-GGUF --file MTP/${MTP7##*/}"
+[[ -f $SHARD1_SWIFT ]] || die "missing $SHARD1_SWIFT; get it with: lct pull ukisai/Swift-Qwen4-35B-A3B-GGUF --file Q6_K_XL/${SHARD1_SWIFT##*/}"
 make_once() {
   local out=$1 tool=$2
   if [[ -e $out ]]; then
@@ -185,6 +189,17 @@ make_once "$DATA/pack-q6kxl" iq_pack.py --gguf "$TRUNK" --compat-bf16
 TRUNK_ABL=$DATA/qwen4-35b-a3b-abl-q6kxl-trunk40.gguf
 make_once "$TRUNK_ABL" qwen4_split_gguf.py --gguf "$SHARD1_ABL"
 make_once "$DATA/pack-abl-q6kxl" iq_pack.py --gguf "$TRUNK_ABL" --compat-bf16
+SWIFT_ABL=$DATA/Swift-Qwen4-35B-A3B-LiberShift-UD-Q6_K_XL-00001-of-00002.gguf
+if [[ ! -e $SWIFT_ABL ]]; then
+  "$PYTHON" -I "$HERE/swift_abl_graft.py" --base "$SHARD1_SWIFT" --out "$SWIFT_ABL.new"
+  echo "6055574ac6ab2419421b0d0fc195db1109fa9e88b9e57dbe20fbacc5bb8c5791  $SWIFT_ABL.new" | sha256sum -c --quiet ||
+    die "$SWIFT_ABL.new is not the adopted file"
+  mv -T "$SWIFT_ABL.new" "$SWIFT_ABL"
+  MADE+=("$SWIFT_ABL")
+fi
+TRUNK_SWIFT=$DATA/swift-qwen4-abl-q6kxl-trunk40.gguf
+make_once "$TRUNK_SWIFT" qwen4_split_gguf.py --gguf "$SWIFT_ABL"
+make_once "$DATA/pack-swift-abl-q6kxl" iq_pack.py --gguf "$TRUNK_SWIFT" --compat-bf16
 make_once "$DATA/mtp-lean" mtp_qwen4_rt.py --gguf "$SHARD1"
 make_once "$DATA/mtp-lean-dec7" mtp_qwen4_rt.py --gguf "$MTP7"
 

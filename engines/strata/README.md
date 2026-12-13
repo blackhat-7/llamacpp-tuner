@@ -240,6 +240,11 @@ Profiles and vocabulary:
 - **Draft layer:** `lct pull unsloth/Qwen4-35B-A3B-GGUF --file MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.0 GB, sha256
   `09ee7bbe…`, last changed in Hub commit `00b08184`). Qwen's 2026-12-07 retrain of the draft layer; the main
   weights did not change. It drafts longer runs that match: code +14% on the server.
+- **Swift-abl model** (`qwen4-swift-abl`, served since 2026-12-13): `lct pull ukisai/Swift-Qwen4-35B-A3B-GGUF --file
+  Q6_K_XL/Swift-Qwen4-35B-A3B-Q6_K_XL-00001-of-00002.gguf` (Hub revision `660ec6cb`, sha256 `f9b59c41…`; its shard 2
+  is Unsloth's `537fac73…`). `qwen4/swift_abl_graft.py` copies it and writes LiberShift's 120 edited tensors (Hub
+  `akumaburn/Swift-Qwen4-35B-A3B-LiberShift-MACaQ-GGUF@da8a5dc6`: Q8_0 ones from its Q8_0 file, `ffn_down_exps` from
+  its MACaQ-R Q6_K) at the same types; `build.sh` checks the result's sha256 `6055574a…`.
 - **Model files,** made once into `$STRATA_DATA/qwen4/` by upstream's tools (skipped when present):
   `qwen4-35b-a3b-q6kxl-trunk40.gguf` (29.5 GB, `qwen4_split_gguf.py`: the 40-layer trunk with the merged tensors
   split; byte slices, no requantizing), `pack-q6kxl/` (`iq_pack.py --compat-bf16`; 302 small tensors rounded to
