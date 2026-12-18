@@ -5,6 +5,10 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+### Muse Glimmer 1.5 30B (`docs/muse-glimmer15-research.md`)
+
+- [~] **Muse Glimmer 1.5 INT4 with 200K+ context, prose above 150 t/s.** Done when the best trained quant exceeds 150 prose t/s at temperature 1, with prompt reads, code and edit also measured at 200K; compare the real agent task quality with Qwen4. Paused at user request 2026-12-19: `muse-glimmer15` serves Vulkan FP16 KV, 256K, code/prose/edit short 114/98/130; 200K code/prose 68/75, recall 3/3. Approved hybrid Q4_1/F16 was slower at 200K prose (50), not served. Next: exact draft temperature calibration, native RDNA Q4_1 kernel, Q8 reference quality check.
+
 ### Qwen4-35B-A3B (released 2026-12-03; `docs/qwen4-research.md`)
 
 - [x] **Qwen4-35B-A3B, fast, several slots, longest context.** Done 2026-12-04: profile `qwen4` = Strata PR #7774 on the XTX (4 slots x 256K, images; `engines/strata/qwen4/build.sh` rebuilds it from scratch in ~2 min), `qwen4-1m` (one slot x 1M), `qwen4-vk` (llama.cpp b12974 on both GPUs, the fallback; replaces the planned `qwen4-xtx`). Short, two-user and 100K/200K/418K speed and recall (3/3) measured at temperature 1.

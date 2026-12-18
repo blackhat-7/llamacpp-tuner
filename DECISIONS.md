@@ -294,3 +294,6 @@ Rejected: presence/repeat penalty or DRY (changes every token; the card warns of
 ## 2026-12-13: `local-qwen4-swift-abl` serves Swift-Qwen4 LiberShift at our UD-Q6_K_XL recipe instead of `qwen4-abl`
 The user asked for the best model. Full Forseti board (25 tasks x 2): 82% ±7 fully solved (basic 100, standard 95, hard 50) vs stock Qwen4's pooled 81% ±3, with 32K vs 45K tokens per correct result (Swift thinks less). Same engine and speed (code 277, prose 204 t/s).
 File: ukisai's Swift Q6_K_XL with LiberShift's 120 edited tensors (all `ffn_down*`, attention out) grafted at the same types (`qwen4/swift_abl_graft.py`, sha-checked); LiberShift's own Q6_K drops attention and shared experts to Q6_K. `qwen4-abl` (no full board) stays as rollback.
+
+## 2026-12-19: serve Muse Glimmer 1.5 INT4 with FP16 KV for the trial
+The user approved the trained hybrid Q4_1/F16 cache test. At 200K it gave 67/50/128 t/s code/prose/edit, versus FP16 68/75 code/prose and recall 3/3. Serve the full official INT4 target and drafter, 256K, b13467 Vulkan, four exact probabilistic drafts; 150 prose and Q8 quality comparison remain open.
