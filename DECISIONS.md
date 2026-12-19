@@ -301,3 +301,7 @@ The user approved the trained hybrid Q4_1/F16 cache test. At 200K it gave 67/50/
 ## 2026-12-19: serve Muse r563 with Q8 DFlash2 and full F16 cache
 Original Meta INT4 target unchanged, 262K, exact probabilistic verification with a trained full block and five proposals. Validated cold 200K 752 vs original Vulkan 523, code79/edit123, comparable prose 51–60 vs Vulkan54–63, recall3/3.
 `muse-glimmer15-vk` stays as rollback. Loom text pilot read915/prose78 at 200K, full tool interface and deep recall pending. Native official ROCm test pending.
+
+## 2026-12-19: retain the tested RDNA profile after the official native ROCm trial
+Meta Muse Inference rc4 with the correct 1.5 tokenizer, official native INT4/PTN and trained hybrid KV loaded 262K. At T=1 its short prose was 31 and 32K read751/prose41.
+The original validated r563 F16/Q8 profile was restored on port6868. Reproducible temporary test downloads were freed after rejecting the trial.
