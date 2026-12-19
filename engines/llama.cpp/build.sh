@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Recreate one of the named llama.cpp builds the profiles use, at the path they use. See README.md.
-# Usage: engines/llama.cpp/build.sh NAME [--force]     NAME: b12415-vk | b12974-vk | b13467-vk | h2o | hip
+# Usage: engines/llama.cpp/build.sh NAME [--force]     NAME: b12415-vk | b12974-vk | b13467-vk | rdna-r563 | h2o | hip
 # Env: LCT_HOME (default <repo>/tmp), HIP_ARCH (default gfx1100), ROCM_PATH (default /opt/rocm), JOBS (default 8).
 set -euo pipefail
 
@@ -40,6 +40,44 @@ vulkan_release() {
   tar -xzf "$tmp/$asset" -C "$tmp" --strip-components=1
   rm "$tmp/$asset"
   "$tmp/llama-server" --version 2>&1 | grep -q "build $build, commit $commit" || die "$asset is not commit $commit"
+  rm -rf "$out"
+  mv "$tmp" "$out"
+  trap - EXIT
+  echo "built $out"
+}
+
+# Extract the gfx1100 runtime from the official RDNA container's two application layers.
+# This avoids downloading its multi-architecture ROCm base image.
+rdna_release() {
+  local out=$LCT_HOME/llama.cpp-rdna-r563
+  local cache=$out.layers tmp=$out.partial
+  local repo=stew675/llama-cpp-rdna-boosts
+  local hip_layer=9a238025699a6fcd7b1a3c81ec9b8a88a4e9670db3a5285772cd9537a874cf58
+  local server_layer=a92151274f5a8dd35c98e2288805aa33507f3fbb02bbcc842d848ab93bd00c53
+  local pin="$hip_layer $server_layer" digest token archive
+  if [[ -e $out ]]; then
+    if [[ -x $out/llama-server && -f $out/libggml-hip-gfx1100.so && $(cat "$out/.layers" 2>/dev/null || true) == "$pin" ]]; then
+      echo "$out is up to date"
+      return
+    fi
+    ((force)) || die "$out is not the pinned RDNA release; rerun with --force to replace it"
+  fi
+  rm -rf "$tmp"
+  mkdir -p "$cache" "$tmp"
+  trap 'rm -rf "$tmp"' EXIT
+  for digest in "$hip_layer" "$server_layer"; do
+    archive=$cache/$digest.tar.gz
+    if [[ ! -f $archive ]]; then
+      token=$(curl -fsSL "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull" | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')
+      printf 'header = "Authorization: Bearer %s"\n' "$token" | curl -fsSL --retry 3 --config - -o "$archive.partial" "https://ghcr.io/v2/$repo/blobs/sha256:$digest"
+      echo "$digest  $archive.partial" | sha256sum -c --quiet
+      mv "$archive.partial" "$archive"
+    fi
+    echo "$digest  $archive" | sha256sum -c --quiet
+  done
+  tar -xzf "$cache/$hip_layer.tar.gz" -C "$tmp" --strip-components=1 app/libggml-hip-gfx1100.so app/libggml-hip-arch.so
+  tar -xzf "$cache/$server_layer.tar.gz" -C "$tmp" --strip-components=1 --wildcards 'app/lib*.so*' app/llama-server app/llama-cli app/llama-bench
+  echo "$pin" > "$tmp/.layers"
   rm -rf "$out"
   mv "$tmp" "$out"
   trap - EXIT
@@ -113,6 +151,8 @@ case $name in
   b13467-vk)
     vulkan_release 13467 ef5421c58 edeedee5e539846d621f11b57e1c7812a7efabea979d695b65f2174ff43a8c5d \
       "$LCT_HOME/llama.cpp-b13467-vk" ;;
+  rdna-r563)
+    rdna_release ;;
   h2o)
     hip_build https://github.com/pseudotensor/llama.cpp 6245df86208e383bd12ffeee374c52b0c0f94a3a \
       "$LCT_HOME/llama.cpp-h2o" b11713 ;;
@@ -120,5 +160,5 @@ case $name in
     hip_build https://github.com/ggml-org/llama.cpp.git 17197474510622a3b4ea7d0909d70b606f542b96 \
       "$LCT_HOME/llama.cpp" ;;
   -h | --help) sed -n '2,4p' "$0" ;;
-  *) die "usage: build.sh b12415-vk|b12974-vk|b13467-vk|h2o|hip [--force]" ;;
+  *) die "usage: build.sh b12415-vk|b12974-vk|b13467-vk|rdna-r563|h2o|hip [--force]" ;;
 esac

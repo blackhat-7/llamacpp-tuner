@@ -297,3 +297,7 @@ File: ukisai's Swift Q6_K_XL with LiberShift's 120 edited tensors (all `ffn_down
 
 ## 2026-12-19: serve Muse Glimmer 1.5 INT4 with FP16 KV for the trial
 The user approved the trained hybrid Q4_1/F16 cache test. At 200K it gave 67/50/128 t/s code/prose/edit, versus FP16 68/75 code/prose and recall 3/3. Serve the full official INT4 target and drafter, 256K, b13467 Vulkan, four exact probabilistic drafts; 150 prose and Q8 quality comparison remain open.
+
+## 2026-12-19: serve Muse r563 with Q8 DFlash2 and full F16 cache
+Original Meta INT4 target unchanged, 262K, exact probabilistic verification with a trained full block and five proposals. Validated cold 200K 752 vs original Vulkan 523, code79/edit123, comparable prose 51–60 vs Vulkan54–63, recall3/3.
+`muse-glimmer15-vk` stays as rollback. Loom text pilot read915/prose78 at 200K, full tool interface and deep recall pending. Native official ROCm test pending.

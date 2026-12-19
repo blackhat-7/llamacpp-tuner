@@ -1,0 +1,53 @@
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1582 +1582,8 @@
+-    auto kv_native_of = [](const ggml_tensor * t, const int kv_native_cap) {
++    auto kv_native_of = [](const ggml_tensor * t, const int kv_native_cap) -> int {
++        // Only the separately compiled Muse Q4_1 kernel can reach this arm.
++        // The stock allocation policy stays unchanged and reserves its F16 scratch.
++        if (kv_native_cap == FATTN_KV_NATIVE_MUSE_Q4_1 &&
++            t->type == GGML_TYPE_Q4_1 && t->ne[0] == 128 &&
++            t->nb[0] == sizeof(block_q4_1)) {
++            return FATTN_KV_NATIVE_MUSE_Q4_1;
++        }
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -29 +29,4 @@
+-    return !Q_in_reg && DKQ == 256 && DV == 256 && ncols == 64 && ncols2 >= 2 && ncols2 <= 4;
++    // The exact same compiler-only scheduling fence for the scratch h128 LDS rows.
++    return !Q_in_reg &&
++        ((DKQ == 256 && DV == 256 && ncols == 64 && ncols2 >= 2 && ncols2 <= 4) ||
++         (DKQ == 128 && DV == 128 && ncols2 == 16));
+@@ -168,0 +172,22 @@
++    // Scratch RDNA3 discrete Glimmer h128: Q in LDS, not registers. The
++    // inherited 4x8/2x16/4x16 kernels all spill at 256 VGPR. The prefill
++    // 8x16 tile spills too. Select a fixed row for the entire verify width
++    // band (or entire prefill tile), as the proven head-256 LDS remedy does.
++    // A smaller KV-row tile lowers pressure further at a rounding-only
++    // reduction-order difference, and may restore resident workgroups.
++    if (!is_rdna3_5 && !is_rdna4 && DKQ == 128 && DV == 128 && ncols2 == 16) {
++        if (ncols == 16) {
++            return fattn_mma_config(64, 2, 32, MUSE_LDS_KV2, MUSE_LDS_KV2, 64, 1, false);
++        }
++        if (ncols == 32) {
++            return fattn_mma_config(128, 2, MUSE_LDS_NBATCH, MUSE_LDS_KV2, MUSE_LDS_KV2, 64, 1, false);
++        }
++        if (ncols == 64) {
++            return fattn_mma_config(128, MUSE_LDS_NBATCH == 32 || MUSE_LDS_KV2 == 32 ? 2 : 1,
++                                    MUSE_LDS_NBATCH, MUSE_LDS_KV2, MUSE_LDS_KV2, 64, 1, false);
++        }
++        if (ncols == 128) {
++            return fattn_mma_config(256, 1, MUSE_LDS_NBATCH, MUSE_LDS_KV2, MUSE_LDS_KV2, 64, 1, false);
++        }
++    }
++
+@@ -235,0 +261,2 @@
++    // Scratch Glimmer h128 8-query x 16-head prefill tile.
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128,128, 256, 1,  64,  64,  64,  64, 1, true);
+--- a/ggml/src/ggml-cuda/fattn-rdna.cuh
++++ b/ggml/src/ggml-cuda/fattn-rdna.cuh
+@@ -50,0 +51,2 @@
++    FATTN_KV_NATIVE_MUSE_Q4_1 = 6, // scratch: Glimmer trained global Q4_1
++
+@@ -65,0 +68 @@
++    if constexpr (type_KV == GGML_TYPE_Q4_1)   { return FATTN_KV_NATIVE_MUSE_Q4_1; }

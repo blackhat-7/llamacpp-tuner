@@ -22,3 +22,7 @@
   for HIP) with the pin and stops. A different output is replaced only with `--force`.
 - **Check a build:** `CONFIGURE_ONLY=1 build.sh h2o` stops after cmake's configure. A full `h2o` compile of
   `llama-server` took 4 minutes with `nice -n 10`, 8 jobs.
+
+## RDNA r563 Muse
+
+`build.sh rdna-r563` extracts the checksum-pinned AMD gfx1100 runtime. `muse/build.sh` rebuilds the selected full-F16 Muse attention and exact proposal shims from the pinned source and ROCm 10.2 SDK. See `muse/README.md`.

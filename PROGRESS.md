@@ -2,7 +2,7 @@
 
 Handoff note. Rewritten at the end of every session, never appended to. Cap 40 lines. Next task: `PLAN.md`. Rules: `AGENTS.md`.
 
-**Last session:** 2026-12-19 (Muse Glimmer 1.5 INT4 trial served; user paused optimization with prose 150 t/s goal still open. See `docs/muse-glimmer15-research.md` and `PLAN.md`). **Serving now:** `muse-glimmer15` (:6868) + `embed`; Meta trained INT4, full drafter, full fp16 KV, 262K one slot, Vulkan b13467, four-token exact probabilistic DFlash2. Final short code/prose/edit 114/98/130, 200K code/prose 68/75, cold read 523 t/s, 3/3 recall; 19.5 GiB VRAM. Q8 baseline partially downloaded to `/tmp/lct-muse-glimmer15-q8-reference/`, stopped. Resume 150 t/s prose work from the research doc.
+**Last session:** 2026-12-19 (Muse deep tuning, user wants 150+ prose at 200K, native release quality and faster reads, weekly cutoff 90%). **Serving now:** `muse-glimmer15` (:6868) + `embed`, r563 native HIP, original official INT4 target, Q8 DFlash2 drafter, F16 KV, 262K, full trained 16-position backbone with five exact probabilistic proposals. `engines/llama.cpp/muse/build.sh` rebuilt the pinned shims. At 200K T=1: cold read 752, reasoning prose 51–60 (four prompts), visible prose 44, code 79, edit 123, recall 3/3, matched logits top1 9/9 and KL ~.00164. Original `muse-glimmer15-vk` rollback read 523, cached comparable prose 54–63. Loom experimental read 915/prose 78, tool interface and deep recall pending. Official native ROCm export download/test pending. 150 prose remains open. See `docs/muse-glimmer15-research.md`; scratch tests `tmp/scratch/muse-glimmer15/` and saved states `/tmp/lct-muse-slots/`.
 
 ## State
 
