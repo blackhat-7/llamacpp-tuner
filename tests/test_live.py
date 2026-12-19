@@ -174,6 +174,20 @@ def test_llama_server_prompt_progress_estimates_the_prompt_length():
     assert request.read == 2098
     # The log gives no prompt length, only how far reading it has got: 2098 / 0.24.
     assert request.prompt == round(2098 / 0.24)
+    assert request.phase == "prompt"
+
+
+def test_llama_server_dual_gpu_prefill_shows_prompt_progress():
+    monitor = Monitor("muse-glimmer15")
+    feed(
+        monitor,
+        SWARM_REQUEST_TIMINGS[0],
+        "0.18.756.905 I slot parallel_pre: id  0 | task 2 | dual GPU prefill: 8192/196555 tokens submitted",
+    )
+
+    request = monitor.active[0]
+    assert request.phase == "prompt"
+    assert request.read == 8192 and request.prompt == 196555
 
 
 def test_llama_server_generation_progress_shows_the_rate_before_the_end():
@@ -186,6 +200,20 @@ def test_llama_server_generation_progress_shows_the_rate_before_the_end():
 
     request = monitor.active[0]
     assert request.tokens == 208 and request.rate == pytest.approx(68.72)
+    assert request.phase == "answering"
+
+
+def test_llama_server_progress_lines_record_each_phase_once():
+    monitor = Monitor("side")
+    feed(
+        monitor,
+        SIDE_SLOT_LINES[1],
+        SIDE_PROMPT_PROGRESS,
+        "1.22.726.101 I slot print_timing: id  1 | task 0 | n_gen =    208, tg =  68.72 t/s, tg_3s =  69.06 t/s",
+        "1.25.000.000 I slot      release: id  1 | task 0 | stop processing: n_tokens = 9000, truncated = 0",
+    )
+
+    assert one_done(monitor).steps == [("prompt", ""), ("answering", "")]
 
 
 def test_live_samples_history_and_ranks_finished_requests_newest_first():

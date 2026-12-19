@@ -25,6 +25,9 @@ DONE = re.compile(
 SLOTS = re.compile(r"n_slots = (\d+)")
 SLOT = re.compile(r"slot +(\w+): id +(\d+) \| task -?\d+ \| (.*)")
 PROGRESS = re.compile(r"prompt processing, n_tokens = +(\d+), progress = ([\d.]+)")
+# Our Muse prefill patch (engines/llama.cpp/muse-turbo/prefill.patch) reads a long cold
+# prompt's prefix on two GPUs first, logging only these lines until it finishes.
+PREFILL = re.compile(r"dual GPU prefill: (\d+)/(\d+) tokens submitted")
 GENERATING = re.compile(r"n_gen = +(\d+), tg = +([\d.]+) t/s")
 TIMING = re.compile(r"\s*(prompt eval|eval|total) time = +([\d.]+) ms / +(\d+) tokens")
 DRAFT = re.compile(r"draft acceptance = ([\d.]+)")
@@ -207,17 +210,25 @@ class Monitor:
         if request is None:
             return
         if event == "release":
-            if request.prompt:
+            # Short requests finish before any progress line names their phases.
+            if request.prompt and not request.steps:
                 request.enter("prompt")
             if request.tokens:
                 request.enter("answering")
             if not request.steps:  # embeddings and other prompt-only work
                 request.enter("busy")
             self.close(lane)
+        elif found := PREFILL.match(text):
+            request.enter("prompt")
+            # Only a lower bound: the rest of the prompt is read after this prefix.
+            request.read, request.prompt = int(found[1]), int(found[2])
         elif found := PROGRESS.match(text):
+            request.enter("prompt")
             request.read, progress = int(found[1]), float(found[2])
             request.prompt = round(request.read / progress) if progress else 0
         elif found := GENERATING.match(text):
+            # llama-server does not say whether it is thinking or answering.
+            request.enter("answering")
             request.tokens, request.rate = int(found[1]), float(found[2])
         elif found := TIMING.match(text):
             seconds, tokens = float(found[2]) / 1000, int(found[3])
