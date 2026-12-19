@@ -313,3 +313,7 @@ Keep `-ub 2048`, seven proposals for balanced cached results and edit gains. Cap
 ## 2026-12-19: Serve Glimmer Turbo's RDNA3 port with the official INT4 draft
 `engines/llama.cpp/muse-turbo/build.sh` rebuilds the pinned source and HIP patch. F16 cache, FP16 verification, exact probabilistic tree32, trained K16 and ub2048. Clean 200K read728, median reasoning74/visible49.5, code82/edit127 (saved-context edit275); recall3/3, top1 9/9 KL .000379 and tool call pass.
 Adopt for faster prose and strong edit/coding acceptance. K32 fused, wider trees, Q8 draft and ub4096 were screened. The r563 rollback remains available. Cold prefill is 4% slower, and 200K visible prose is under the 150 target.
+
+## 2026-12-19: Muse computes cold prompts concurrently on the XTX and 4070
+`build.sh prefill` builds the exact FP16 matrix/attention kernels and the temporary replica, 52% CUDA at ub1536, two pinned-copy slots, draft tail guards. Keep target and KV precision, release replica before decoding. Live cold read1,509 vs728 t/s (2.07×), logits9/9 KL .000355, recall3/3.
+The 43% split and serial fallback were slower. `muse-glimmer15-turbo` keeps the prior single-GPU build. Visible prose remains around50 t/s at200K.

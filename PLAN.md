@@ -7,7 +7,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ### Muse Glimmer 1.5 30B (`docs/muse-glimmer15-research.md`)
 
-- [~] **Muse Glimmer 1.5 INT4 with 200K+ context, prose above 150 t/s.** Glimmer Turbo HIP port with official INT4 target/draft, F16 cache, FP16 verification and exact tree32 serves at 262K. Fresh 200K read728, reasoning median74/visible49.5, code82/edit127 (saved 200K edit275), recall3/3, logits9/9, tool call works. Public overall122/25K coding253. r563 rollback read759/57/41/73/143. Next: improve draft conditioning and dense prefill. Proposal refinement plan in `tmp/scratch/muse-glimmer15/glimmer-turbo/refinement-plan.md`. Done when 150 visible prose at T=1 and 200K with native release quality.
+- [x] **Muse cold prefill 2× at 200K.** Done 2026-12-19: `build.sh prefill` builds wide FP16 matrix/attention, exact draft window and concurrent GPU pipeline. Live 204,747 cold tokens at 1,509 t/s (2.07×), full F16 KV, replica released at handoff, logits9/9/recall3/3. Prior single-GPU profile `muse-glimmer15-turbo`.
+- [~] **Muse Glimmer 1.5 INT4 with 200K+ context, prose above 150 t/s.** Glimmer Turbo with dual-GPU prefill serves at 262K, official INT4 target/draft, F16 KV, exact tree32. Live 200K read1509, rebuilt reasoning median67.6/visible50.3/code78/edit91. Prior single-GPU rollback read728/74/49.5/82/127 and public overall122/25K coding253. Next: improve draft conditioning and verifier throughput. Proposal refinement plan in `tmp/scratch/muse-glimmer15/glimmer-turbo/refinement-plan.md`. Done when 150 visible prose at T=1 and 200K with native release quality.
 
 ### Qwen4-35B-A3B (released 2026-12-03; `docs/qwen4-research.md`)
 

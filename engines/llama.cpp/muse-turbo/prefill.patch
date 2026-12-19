@@ -1,0 +1,1554 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index c4b63ad..364751a 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1208,6 +1208,10 @@ public:
+     }
+ 
+     bool process(const common_batch & batch_in) override {
++        return process_from(batch_in, -1);
++    }
++
++    bool process_from(const common_batch & batch_in, llama_pos dflash_keep_from) {
+         if (batch_in.size() <= 0) {
+             return true;
+         }
+@@ -1242,6 +1246,10 @@ public:
+         auto * ctx_dft = this->params.ctx_dft;
+ 
+         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
++        const llama_model * model_dft = llama_get_model(ctx_dft);
++        const bool skip_prefix = dflash_keep_from >= 0 && type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 &&
++            n_seq == 1 && has_tokens && !has_embeddings && llama_model_n_swa(model_dft) > 0 &&
++            llama_model_n_layer_swa(model_dft) == llama_model_n_layer(model_dft);
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             if (i_batch_beg[seq_id] < 0) {
+@@ -1257,7 +1265,30 @@ public:
+             }
+ 
+             int32_t start_offset = 0;
+-            if (swa_bound > 0) {
++            if (skip_prefix) {
++                while (start_offset < n_rows && batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0] < dflash_keep_from) {
++                    ++start_offset;
++                }
++                if (start_offset > 0) {
++                    LOG_DBG("%s: skipped %d of %d DFlash2 injection rows before position %d\n",
++                            __func__, start_offset, n_rows, (int) dflash_keep_from);
++                }
++                if (start_offset == n_rows) {
++                    continue;
++                }
++
++                // A skipped interval must not leave an apparent continuous
++                // cache spanning both sides of a gap. A suffix is independent
++                // of earlier injected features for this all-SWA draft.
++                const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
++                auto * mem = llama_get_memory(ctx_dft);
++                const llama_pos p_last = llama_memory_seq_pos_max(mem, seq_id);
++                if (p_last >= 0 && p_first != p_last + 1) {
++                    if (!llama_memory_seq_rm(mem, seq_id, -1, -1)) {
++                        return false;
++                    }
++                }
++            } else if (swa_bound > 0) {
+                 const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                 start_offset = n_rows;
+                 while (start_offset > 0 &&
+@@ -3659,7 +3690,7 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+     }
+ }
+ 
+-bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
++bool common_speculative_process(common_speculative * spec, const common_batch & batch, llama_pos dflash_keep_from) {
+     bool result = true;
+ 
+     if (spec == nullptr) {
+@@ -3667,7 +3698,11 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
+     }
+ 
+     for (auto & impl : spec->impls) {
+-        result = result && impl->process(batch);
++        if (dflash_keep_from >= 0 && impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
++            result = result && static_cast<common_speculative_impl_draft_dflash2 *>(impl.get())->process_from(batch, dflash_keep_from);
++        } else {
++            result = result && impl->process(batch);
++        }
+     }
+ 
+     return result;
+diff --git a/common/speculative.h b/common/speculative.h
+index b40c171..bf3b142 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -93,7 +93,9 @@ common_speculative_draft_params & common_speculative_get_draft_params(common_spe
+ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
+ 
+ // process the batch and update the internal state of the speculative context
+-bool common_speculative_process(common_speculative * spec, const common_batch & batch);
++// dflash_keep_from >= 0 limits injection to the suffix starting at that
++// position, only for the independent all-SWA DFlash2 text draft cache.
++bool common_speculative_process(common_speculative * spec, const common_batch & batch, llama_pos dflash_keep_from = -1);
+ 
+ // generate drafts for the sequences specified with `common_speculative_get_draft_params`
+ void common_speculative_draft(common_speculative * spec);
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 2321ebc..94e6d55 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1207,6 +1207,11 @@ struct ggml_backend_sched_split {
+     struct ggml_cgraph graph;
+ };
+ 
++struct ggml_sched_staging {
++    ggml_backend_buffer_t buffer;
++    ggml_backend_event_t event;
++};
++
+ struct ggml_backend_sched {
+     bool is_reset; // true if the scheduler has been reset since the last graph split
+     bool is_alloc;
+@@ -1242,6 +1247,8 @@ struct ggml_backend_sched {
+     int cur_copy;
+     int next_copy;
+     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
++    // A destination-owned pinned buffer keeps the cross-vendor upload asynchronous.
++    ggml_sched_staging staging[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
+     struct ggml_tensor ** graph_inputs;
+     int n_graph_inputs;
+     int graph_inputs_capacity;
+@@ -2253,6 +2260,58 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+     return true;
+ }
+ 
++// Both drivers cannot exchange native events. Wait only for the producing
++// stream, then enqueue a pinned host upload behind the consumer's work.
++static bool ggml_backend_sched_stage_cross_vendor(ggml_backend_sched_t sched,
++        int dst_id, ggml_backend_t src_backend, const ggml_tensor * src, ggml_tensor * dst) {
++    if (sched->n_copies <= 1 || !getenv("MUSE_GPU_PIPELINE")) {
++        return false;
++    }
++    auto * dst_backend = sched->backends[dst_id];
++    auto * src_dev = ggml_backend_get_device(src_backend);
++    auto * dst_dev = ggml_backend_get_device(dst_backend);
++    if (ggml_backend_dev_type(src_dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
++        ggml_backend_dev_type(dst_dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
++        ggml_backend_dev_backend_reg(src_dev) == ggml_backend_dev_backend_reg(dst_dev) ||
++        !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) ||
++        !dst_backend->iface.set_tensor_async) {
++        return false;
++    }
++    auto * buft = ggml_backend_dev_host_buffer_type(dst_dev);
++    if (!buft) {
++        return false;
++    }
++    auto & stage = sched->staging[dst_id][sched->cur_copy];
++    if (stage.event) {
++        ggml_backend_event_synchronize(stage.event);
++    } else {
++        stage.event = ggml_backend_event_new(dst_dev);
++        if (!stage.event) {
++            return false;
++        }
++    }
++    const size_t size = ggml_nbytes(src);
++    if (!stage.buffer || ggml_backend_buffer_get_size(stage.buffer) < size) {
++        ggml_backend_buffer_free(stage.buffer);
++        stage.buffer = ggml_backend_buft_alloc_buffer(buft, size);
++        if (stage.buffer) {
++            GGML_LOG_INFO("%s: %s -> %s pinned staging slot %d, %.1f MiB\n", __func__,
++                ggml_backend_dev_name(src_dev), ggml_backend_dev_name(dst_dev), sched->cur_copy, size/1048576.0);
++        }
++        if (!stage.buffer) {
++            ggml_backend_event_free(stage.event);
++            stage.event = nullptr;
++            return false;
++        }
++    }
++    void * data = ggml_backend_buffer_get_base(stage.buffer);
++    ggml_backend_synchronize(src_backend);
++    ggml_backend_tensor_get(src, data, 0, size);
++    ggml_backend_tensor_set_async(dst_backend, dst, data, 0, size);
++    ggml_backend_event_record(stage.event, dst_backend);
++    return true;
++}
++
+ // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
+ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
+     const int split_backend_id = split->backend_id;
+@@ -2306,6 +2365,9 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
+     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
+     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
++        if (ggml_backend_sched_stage_cross_vendor(sched, split_backend_id, input_backend, input, input_cpy)) {
++            return false;
++        }
+         ggml_backend_synchronize(input_backend);
+         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+@@ -2585,7 +2647,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
+     sched->debug_realloc = GGML_SCHED_DEBUG_REALLOC ? atoi(GGML_SCHED_DEBUG_REALLOC) : sched->debug_realloc;
+ 
+     sched->n_backends = n_backends;
+-    sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
++    // Two staging slots suffice for the two-device prefill pipeline. Four
++    // copies of a 262K attention mask consume several extra GiB.
++    sched->n_copies = parallel ? (getenv("MUSE_GPU_PIPELINE") ? std::min(2, GGML_SCHED_MAX_COPIES) : GGML_SCHED_MAX_COPIES) : 1;
+ 
+     ggml_backend_sched_set_graph_size(sched, graph_size);
+ 
+@@ -2629,6 +2693,12 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+     }
+     for (int b = 0; b < sched->n_backends; b++) {
+         for (int c = 0; c < sched->n_copies; c++) {
++            auto & stage = sched->staging[b][c];
++            if (stage.event) {
++                ggml_backend_event_synchronize(stage.event);
++                ggml_backend_event_free(stage.event);
++            }
++            ggml_backend_buffer_free(stage.buffer);
+             ggml_backend_event_free(sched->events[b][c]);
+         }
+         ggml_backend_event_free(sched->prefetch_events[b]);
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 7b502c4..d7b443c 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -5,6 +5,7 @@
+ #include "common-fastdiv.cuh"
+ #include "fattn-common.cuh"
+ #include "fattn-mma-f16.cuh"
++#include "muse-wide-prefill.cuh"
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
+ #include "dflash2.cuh"
+@@ -1240,12 +1241,43 @@ static bool muse_global_f16_attention(int device, const ggml_tensor * dst) {
+     memcpy(&logit_softcap, dst->op_params + 2, sizeof(float));
+     return max_bias == 0.0f && logit_softcap == 0.0f;
+ }
++
++static bool muse_wide_prefill_supported(const ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3];
++    if (q->ne[1] < 128 || m->ne[1] < q->ne[1] || m->ne[2] != 1 || m->ne[3] != 1 ||
++        q->nb[0] != sizeof(float) || k->nb[0] != sizeof(half) || v->nb[0] != sizeof(half) ||
++        m->nb[0] != sizeof(half) || !ggml_is_contiguous(dst)) {
++        return false;
++    }
++    // Vector K/V loads need 16-byte alignment of the base and each head/row.
++    for (const ggml_tensor * t : { k, v }) {
++        if (!ggml_cuda_is_aligned(t, 16)) {
++            return false;
++        }
++    }
++    return true;
++}
+ #endif
+ 
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
+ #ifdef GGML_USE_HIP
+     static const bool wide_f16 = !getenv("MUSE_WIDE_F16") || atoi(getenv("MUSE_WIDE_F16")) != 0;
++    static const int prefill_attention = [] {
++        const char * value = getenv("MUSE_PREFILL_ATTENTION");
++        return value ? atoi(value) : 0;
++    }();
++    if (prefill_attention > 0 && muse_global_f16_attention(ctx.device, dst) && muse_wide_prefill_supported(dst)) {
++        // Native F16 experiments: 1 = 16 queries x 64 KV, 2 = 16 x 32, 3 = 8 x 64.
++        if (prefill_attention == 2) {
++            muse_prefill::dispatch<16,32>(ctx, dst);
++        } else if (prefill_attention == 3) {
++            muse_prefill::dispatch<8,64>(ctx, dst);
++        } else {
++            muse_prefill::dispatch<16,64>(ctx, dst);
++        }
++        return;
++    }
+     if (wide_f16 && muse_global_f16_attention(ctx.device, dst)) {
+         ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 16, GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
+         return;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d90ac4a..e5d8727 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3348,7 +3348,11 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+ };
+ 
+ static ggml_guid_t ggml_backend_cuda_guid() {
++#if defined(GGML_USE_HIP)
++    static ggml_guid guid = { 0x2c, 0xdd, 0xe8, 0x1c, 0x65, 0xb3, 0x65, 0x73, 0x6a, 0x12, 0x88, 0x61, 0x1c, 0xc9, 0xdc, 0x26 };
++#else
+     static ggml_guid guid = { 0x2c, 0xdd, 0xe8, 0x1c, 0x65, 0xb3, 0x65, 0x73, 0x6a, 0x12, 0x88, 0x61, 0x1c, 0xc9, 0xdc, 0x25 };
++#endif
+     return &guid;
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/muse-wide-prefill.cuh b/ggml/src/ggml-cuda/muse-wide-prefill.cuh
+new file mode 100644
+index 0000000..dd9b1ab
+--- /dev/null
++++ b/ggml/src/ggml-cuda/muse-wide-prefill.cuh
+@@ -0,0 +1,276 @@
++#pragma once
++
++#if defined(GGML_USE_HIP)
++#include "common-context.cuh"
++#include <algorithm>
++
++namespace muse_prefill {
++
++constexpr int D = 128, H = 16, KH = 2;
++constexpr float MIN_SCORE = -1.0e30f;
++constexpr float LOG2_E = 1.4426950408889634f;
++using frag = _Float16 __attribute__((ext_vector_type(16), aligned(2)));
++using acc = float __attribute__((ext_vector_type(8)));
++using half8 = _Float16 __attribute__((ext_vector_type(8)));
++
++struct args {
++    const float * q;
++    const _Float16 * k, * v, * mask;
++    int64_t q1, q2, k1, k2, v1, v2, m1;
++    int * bounds;
++    float * dst, * parts;
++    float2 * meta;
++    int nq, nkv, n_parts;
++    float scale;
++};
++
++// Scan the actual mask, not the logical positions. This also handles a cache
++// containing holes and non-monotone masks. A partially visible tile stays live.
++template <int W>
++static __global__ void mask_bounds(const _Float16 * mask, int64_t stride, int nq, int nkv, int * bounds) {
++    const int q0 = blockIdx.x*W;
++    for (int end = nkv; end > 0; end -= 256) {
++        const int cell = end - 256 + threadIdx.x;
++        bool visible = false;
++#pragma unroll
++        for (int w = 0; w < W; ++w) {
++            if (q0 + w < nq && float(mask[(q0 + w)*stride + cell]) != -INFINITY) {
++                visible = true;
++            }
++        }
++        if (__syncthreads_count(visible)) {
++            if (threadIdx.x == 0) {
++                bounds[blockIdx.x] = end;
++            }
++            return;
++        }
++    }
++    if (threadIdx.x == 0) {
++        bounds[blockIdx.x] = 0;
++    }
++}
++
++static __device__ __forceinline__ float row_max(float v) {
++#pragma unroll
++    for (int s = 8; s > 0; s >>= 1) {
++        v = fmaxf(v, __shfl_xor(v, s, 16));
++    }
++    return v;
++}
++
++static __device__ __forceinline__ float row_sum(float v) {
++#pragma unroll
++    for (int s = 8; s > 0; s >>= 1) {
++        v += __shfl_xor(v, s, 16);
++    }
++    return v;
++}
++
++// A wave owns all 16 query heads of one position. The workgroup shares each
++// K/V tile across W positions; Q is retained in registers instead of LDS.
++// All dot products, online-softmax sums and output accumulators are FP32.
++// Like the stock F16 MMA attention, Q and the softmax MMA operand round to F16.
++template <int W, int C>
++static __global__ void __launch_bounds__(W*32, 1) wide_attention(args a) {
++#if defined(AMD_WMMA_256B_AVAILABLE)
++    static_assert(C % 16 == 0 && 256 % C == 0, "bad KV tile");
++    struct alignas(16) storage {
++        union {
++            _Float16 k[C][D+8];
++            _Float16 p[W][H][C+8];
++        };
++        _Float16 v[D][C+8];
++    };
++    __shared__ storage sm;
++    const int tid = threadIdx.x, wave = tid/32, lane = tid%32, l16 = lane%16, hi = lane/16;
++    const int token = blockIdx.x*W + wave, kh = blockIdx.y, part = blockIdx.z;
++    const bool active = token < a.nq;
++    const int steps = a.bounds[blockIdx.x]/C;
++    const int step0 = part*steps/a.n_parts, step1 = (part+1)*steps/a.n_parts;
++
++    // Q_A's rows are query heads; the two physical half waves hold the
++    // duplicated AMD WMMA input operands.
++    frag Q[D/16]{};
++    if (active) {
++        const float * q = a.q + token*a.q1 + (kh*H + l16)*a.q2;
++#pragma unroll
++        for (int d = 0; d < D/16; ++d) {
++#pragma unroll
++            for (int r = 0; r < 16; ++r) {
++                Q[d][r] = (_Float16) q[16*d+r];
++            }
++        }
++    }
++
++    acc O[D/16]{}, m, sum{};
++#pragma unroll
++    for (int e = 0; e < 8; ++e) {
++        m[e] = MIN_SCORE;
++    }
++
++    for (int step = step0; step < step1; ++step) {
++        // Coalesced 16-byte global loads; V is transposed in LDS for PV.
++        for (int i = tid; i < C*(D/8); i += W*32) {
++            const int c = i/(D/8), d = 8*(i%(D/8));
++            const int64_t cell = step*C + c;
++            const _Float16 * k = a.k + cell*a.k1 + kh*a.k2 + d;
++            const _Float16 * v = a.v + cell*a.v1 + kh*a.v2 + d;
++            *reinterpret_cast<uint4 *>(&sm.k[c][d]) = *reinterpret_cast<const uint4 *>(k);
++            const uint4 uv = *reinterpret_cast<const uint4 *>(v);
++            const half8 values = __builtin_bit_cast(half8, uv);
++#pragma unroll
++            for (int r = 0; r < 8; ++r) {
++                sm.v[d+r][c] = values[r];
++            }
++        }
++        __syncthreads();
++
++        acc S[C/16]{};
++#pragma unroll
++        for (int d = 0; d < D/16; ++d) {
++#pragma unroll
++            for (int ct = 0; ct < C/16; ++ct) {
++                const frag K = *reinterpret_cast<frag *>(&sm.k[16*ct+l16][16*d]);
++                S[ct] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(Q[d], K, S[ct]);
++                __builtin_amdgcn_sched_barrier(0);
++            }
++        }
++
++        float masks[C/16];
++#pragma unroll
++        for (int ct = 0; ct < C/16; ++ct) {
++            masks[ct] = active ? float(a.mask[token*a.m1 + step*C + 16*ct + l16]) : -INFINITY;
++        }
++        // All K operands are consumed before its LDS storage is reused for P.
++        __syncthreads();
++
++#pragma unroll
++        for (int e = 0; e < 8; ++e) {
++            const int head = 2*e + hi;
++            float mn = m[e];
++#pragma unroll
++            for (int ct = 0; ct < C/16; ++ct) {
++                S[ct][e] = (S[ct][e]*a.scale + masks[ct])*LOG2_E;
++                mn = fmaxf(mn, S[ct][e]);
++            }
++            mn = row_max(mn);
++            const float f = exp2f(m[e] - mn);
++            m[e] = mn;
++            sum[e] *= f;
++#pragma unroll
++            for (int d = 0; d < D/16; ++d) {
++                O[d][e] *= f;
++            }
++            float added = 0.0f;
++#pragma unroll
++            for (int ct = 0; ct < C/16; ++ct) {
++                const float p = exp2f(S[ct][e] - mn);
++                added += p;
++                sm.p[wave][head][16*ct+l16] = (_Float16) p;
++            }
++            sum[e] += row_sum(added);
++        }
++        __syncthreads();
++
++#pragma unroll
++        for (int ct = 0; ct < C/16; ++ct) {
++            const frag P = *reinterpret_cast<frag *>(&sm.p[wave][l16][16*ct]);
++#pragma unroll
++            for (int d = 0; d < D/16; ++d) {
++                const frag V = *reinterpret_cast<frag *>(&sm.v[16*d+l16][16*ct]);
++                O[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(P, V, O[d]);
++                __builtin_amdgcn_sched_barrier(0);
++            }
++        }
++        __syncthreads();
++    }
++
++    if (!active) {
++        return;
++    }
++#pragma unroll
++    for (int e = 0; e < 8; ++e) {
++        const int h = kh*H + 2*e + hi;
++        const int64_t row = (int64_t) token*KH*H + h;
++        if (a.n_parts == 1) {
++            const float inv = sum[e] > 0.0f ? 1.0f/sum[e] : 0.0f;
++#pragma unroll
++            for (int d = 0; d < D/16; ++d) {
++                a.dst[row*D + 16*d + l16] = O[d][e]*inv;
++            }
++        } else {
++            const int64_t pr = (int64_t) part*a.nq*KH*H + row;
++            if (l16 == 0) {
++                a.meta[pr] = make_float2(m[e], sum[e]);
++            }
++#pragma unroll
++            for (int d = 0; d < D/16; ++d) {
++                a.parts[pr*D + 16*d + l16] = O[d][e];
++            }
++        }
++    }
++#else
++    GGML_UNUSED(a);
++    NO_DEVICE_CODE;
++#endif
++}
++
++// Recombine independent KV ranges using their FP32 softmax normalizers.
++static __global__ void combine(const float * parts, const float2 * meta, float * dst, int n_parts, int n_rows) {
++    const int row = blockIdx.x, d = threadIdx.x;
++    float m = MIN_SCORE;
++    for (int p = 0; p < n_parts; ++p) {
++        m = fmaxf(m, meta[(int64_t) p*n_rows + row].x);
++    }
++    float o = 0.0f, s = 0.0f;
++    for (int p = 0; p < n_parts; ++p) {
++        const int64_t pr = (int64_t) p*n_rows + row;
++        const float2 ms = meta[pr];
++        const float f = exp2f(ms.x - m);
++        o += f*parts[pr*D + d];
++        s += f*ms.y;
++    }
++    dst[(int64_t) row*D + d] = s > 0.0f ? o/s : 0.0f;
++}
++
++template <int W, int C>
++static void launch(args a, cudaStream_t stream) {
++    const int groups = (a.nq + W - 1)/W;
++    mask_bounds<W><<<groups, 256, 0, stream>>>(a.mask, a.m1, a.nq, a.nkv, a.bounds);
++    wide_attention<W,C><<<dim3(groups, KH, a.n_parts), W*32, 0, stream>>>(a);
++    if (a.n_parts > 1) {
++        combine<<<a.nq*KH*H, D, 0, stream>>>(a.parts, a.meta, a.dst, a.n_parts, a.nq*KH*H);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
++#ifndef MUSE_PREFILL_GATE
++// The caller already checks the full-F16 Muse attention geometry. Restrict
++// this opt-in to global prefill, leaving normal decode and other models alone.
++template <int W, int C>
++static void dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3];
++    const int nq = q->ne[1], nkv = k->ne[1], groups = (nq + W - 1)/W;
++    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
++    const int n_parts = std::min(16, std::max(1, (2*nsm + groups*KH - 1)/(groups*KH)));
++    const size_t rows = (size_t) nq*KH*H;
++    ggml_cuda_pool_alloc<int> bounds(ctx.pool(), groups);
++    ggml_cuda_pool_alloc<float> parts(ctx.pool());
++    ggml_cuda_pool_alloc<float2> meta(ctx.pool());
++    if (n_parts > 1) {
++        parts.alloc((size_t) n_parts*rows*D);
++        meta.alloc((size_t) n_parts*rows);
++    }
++    const args a {
++        (const float *) q->data, (const _Float16 *) k->data, (const _Float16 *) v->data, (const _Float16 *) m->data,
++        (int64_t) q->nb[1]/4, (int64_t) q->nb[2]/4,
++        (int64_t) k->nb[1]/2, (int64_t) k->nb[2]/2,
++        (int64_t) v->nb[1]/2, (int64_t) v->nb[2]/2, (int64_t) m->nb[1]/2,
++        bounds.ptr, (float *) dst->data, n_parts > 1 ? parts.ptr : nullptr, n_parts > 1 ? meta.ptr : nullptr,
++        nq, nkv, n_parts, ggml_get_op_params_f32(dst, 0),
++    };
++    launch<W,C>(a, ctx.stream());
++}
++#endif
++} // namespace muse_prefill
++#endif // GGML_USE_HIP
+diff --git a/ggml/src/ggml-cuda/u4-prefill.cuh b/ggml/src/ggml-cuda/u4-prefill.cuh
+new file mode 100644
+index 0000000..d2512fa
+--- /dev/null
++++ b/ggml/src/ggml-cuda/u4-prefill.cuh
+@@ -0,0 +1,188 @@
++#pragma once
++
++// Wide W4A16 GEMM for gfx1100's compact Q4_U layout. The original affine
++// weights are dequantized in FP32 and rounded to FP16 in LDS; activations
++// are converted once per matrix. WMMA accumulates into FP32. A wide output
++// tile reuses each packed weight strip across 128 or 256 prompt tokens.
++#if defined(GGML_USE_HIP)
++#include <hip/hip_fp16.h>
++#include <hip/hip_runtime.h>
++#include <cstdint>
++
++// Each 256-value unit has 16 K16 strips, in the same permutation as the
++// compact weights. Transpose eight prompt rows into strip-major order so
++// all subsequent GEMM CTAs load coalesced activation fragments.
++static __global__ void __launch_bounds__(256) u4_wide_pack_x(
++        const float * x, uint4 * packed, const int64_t stride, const int T) {
++    __shared__ uint4 sh[16][8][2];
++    const int tid = threadIdx.x, lane = tid%32, col = tid/32;
++    const int token = 8*blockIdx.y + col;
++    const int j = lane/8, word = (lane/4)%2, t = lane%4;
++    const int strip = j*4 + word*2 + t/2;
++    uint4 v{};
++    if (token < T) {
++        const float * a = x + (int64_t) token*stride + (int64_t) blockIdx.x*256 + j*64 + word*16 + t*4;
++        const float4 f = *reinterpret_cast<const float4 *>(a);
++        const float4 g = *reinterpret_cast<const float4 *>(a + 32);
++        v = {
++            __builtin_bit_cast(uint32_t, __floats2half2_rn(f.x, f.y)),
++            __builtin_bit_cast(uint32_t, __floats2half2_rn(f.z, f.w)),
++            __builtin_bit_cast(uint32_t, __floats2half2_rn(g.x, g.y)),
++            __builtin_bit_cast(uint32_t, __floats2half2_rn(g.z, g.w))
++        };
++    }
++    sh[strip][col][t%2] = v;
++    __syncthreads();
++    const int out_strip = tid/16, out_col = (tid/2)%8, pair = tid%2;
++    const int out_token = 8*blockIdx.y + out_col;
++    if (out_token < T) {
++        packed[((int64_t) (blockIdx.x*16 + out_strip)*T + out_token)*2 + pair] =
++            sh[out_strip][out_col][pair];
++    }
++}
++
++#if defined(__gfx1100__)
++using u4_wide_frag = _Float16 __attribute__((ext_vector_type(16)));
++using u4_wide_acc = float __attribute__((ext_vector_type(8)));
++using u4_wide_bits = uint32_t __attribute__((ext_vector_type(8)));
++
++// LDS stores the four 8-byte stripes across rows. Sixteen distinct rows
++// occupy exactly 32 banks per b64 read rather than repeatedly hitting the
++// same four banks with a row-major FP16 fragment.
++template<int R, int KS>
++struct u4_wide_lds {
++    uint2 v[KS][4][R];
++
++    __device__ __forceinline__ void store(int s, int r, uint2 a, uint2 b, uint2 c, uint2 d) {
++        v[s][0][r] = a;
++        v[s][1][r] = b;
++        v[s][2][r] = c;
++        v[s][3][r] = d;
++    }
++
++    __device__ __forceinline__ u4_wide_frag load(int s, int r) const {
++        const uint2 a = v[s][0][r], b = v[s][1][r], c = v[s][2][r], d = v[s][3][r];
++        return __builtin_bit_cast(u4_wide_frag, u4_wide_bits{a.x,a.y,b.x,b.y,c.x,c.y,d.x,d.y});
++    }
++};
++
++static __device__ __forceinline__ uint32_t u4_wide_half_pair(uint32_t q, float d, float m) {
++    return __builtin_bit_cast(uint32_t, __floats2half2_rn(
++        fmaf(d, float(q & 15u), -m), fmaf(d, float((q >> 8) & 15u), -m)));
++}
++
++// Four FP16 values from either the low or high nibble of each byte.
++static __device__ __forceinline__ uint2 u4_wide_dequant4(uint32_t q, float d, float m) {
++    return {u4_wide_half_pair(q,d,m), u4_wide_half_pair(q >> 16,d,m)};
++}
++#endif
++
++// BK=32 with two LDS buffers. Eight or sixteen waves cover one 16-row
++// weight tile and four to eight 16-token tiles per wave. The next stripe
++// is staged before consuming this stripe; only one workgroup barrier is
++// needed per K iteration. Swizzle nearby weight tiles for L2 reuse.
++template<int BM, int BN, int NW, bool CHUNKED = false>
++static __global__ void __launch_bounds__(32*NW, 1) u4_wide_gemm(
++        const char * __restrict__ w, const uint4 * __restrict__ x,
++        float * __restrict__ dst, int M, int K, int T) {
++#if defined(__gfx1100__)
++    constexpr int KS = 2, WM = BM/16, WN = NW/WM, TN = BN/(16*WN);
++    constexpr int SWZ = 8, THREADS = NW*32;
++    static_assert(BM % 16 == 0 && BN % (16*WN) == 0 && NW % WM == 0);
++    const int nm = gridDim.x, nn = gridDim.y;
++    const int linear = int(blockIdx.y)*nm + blockIdx.x;
++    const int first = (linear/(SWZ*nn))*SWZ;
++    const int swz = min(SWZ,nm-first), rem = linear-first*nn;
++    const int m0 = (first + rem%swz)*BM, t0 = (rem/swz)*BN;
++    const int tid = threadIdx.x, wave = tid/32, lane = tid%32;
++    const int l16 = lane%16, hi = lane/16, wm = wave/WN, wn = wave%WN;
++    const int nu = K/256;
++    const int64_t blocks = (int64_t) M*nu;
++    const uint2 * qw = reinterpret_cast<const uint2 *>(w);
++    const half2 * dm = reinterpret_cast<const half2 *>(w + blocks*128);
++    const uint8_t * mincode = reinterpret_cast<const uint8_t *>(w + blocks*132);
++
++    __shared__ u4_wide_lds<BM,KS> As[2];
++    __shared__ u4_wide_lds<BN,KS> Bs[2];
++    u4_wide_acc sums[TN] = {};
++    u4_wide_acc totals[CHUNKED ? TN : 1] = {};
++
++    const auto stage = [&](int buf, int first_strip) {
++        for (int i = tid; i < BM*KS; i += THREADS) {
++            const int s = i/BM, r = i%BM, row = m0+r, ks = first_strip+s;
++            uint2 a{}, b{}, c{}, d{};
++            if (row < M) {
++                const int u = ks/16, strip = ks%16;
++                const int64_t tile = (int64_t) (row/16)*nu + u;
++                const int64_t block = tile*16 + row%16;
++                const uint2 raw = qw[tile*256 + strip*16 + row%16];
++                const uint32_t q0 = raw.x ^ 0x88888888u, q1 = raw.y ^ 0x88888888u;
++                const float2 sc = __half22float2(dm[block]);
++                const float min = sc.y*float(mincode[block]);
++                a = u4_wide_dequant4(q0,sc.x,min);
++                b = u4_wide_dequant4(q0 >> 4,sc.x,min);
++                c = u4_wide_dequant4(q1,sc.x,min);
++                d = u4_wide_dequant4(q1 >> 4,sc.x,min);
++            }
++            As[buf].store(s,r,a,b,c,d);
++        }
++        for (int i = tid; i < BN*KS; i += THREADS) {
++            const int s = i/BN, c = i%BN, token = t0+c, ks = first_strip+s;
++            uint4 a{}, b{};
++            if (token < T) {
++                const uint4 * p = x + ((int64_t) ks*T + token)*2;
++                a = p[0];
++                b = p[1];
++            }
++            Bs[buf].store(s,c,{a.x,a.y},{a.z,a.w},{b.x,b.y},{b.z,b.w});
++        }
++    };
++
++    stage(0,0);
++    __syncthreads();
++    for (int first_strip = 0; first_strip < K/16; first_strip += KS) {
++        const int buf = (first_strip/KS)%2;
++        if (first_strip+KS < K/16) {
++            stage(buf^1,first_strip+KS);
++        }
++#pragma unroll
++        for (int s = 0; s < KS; ++s) {
++            const u4_wide_frag a = As[buf].load(s,wm*16+l16);
++#pragma unroll
++            for (int n = 0; n < TN; ++n) {
++                const u4_wide_frag b = Bs[buf].load(s,(wn*TN+n)*16+l16);
++                sums[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b,a,sums[n]);
++            }
++        }
++        if constexpr (CHUNKED) {
++            // Long FFN down projections have over a thousand consecutive
++            // WMMA contributions. Reduce finite FP32 rounding error by
++            // periodically folding short dot products into the result.
++            const int next = first_strip + KS;
++            if (next%64 == 0 || next == K/16) {
++#pragma unroll
++                for (int n = 0; n < TN; ++n) {
++                    totals[n] += sums[n];
++                    sums[n] = {};
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    const int row = m0 + wm*16 + l16;
++    if (row < M) {
++#pragma unroll
++        for (int n = 0; n < TN; ++n) {
++#pragma unroll
++            for (int e = 0; e < 8; ++e) {
++                const int token = t0 + (wn*TN+n)*16 + 2*e + hi;
++                if (token < T) {
++                    dst[(int64_t) token*M + row] = CHUNKED ? totals[n][e] : sums[n][e];
++                }
++            }
++        }
++    }
++#endif
++}
++#endif
+diff --git a/ggml/src/ggml-cuda/u4.cu b/ggml/src/ggml-cuda/u4.cu
+index bc21b70..488a57b 100644
+--- a/ggml/src/ggml-cuda/u4.cu
++++ b/ggml/src/ggml-cuda/u4.cu
+@@ -2,6 +2,7 @@
+ #include "u4-kernels.cuh"
+ #if defined(GGML_USE_HIP)
+ #include "mm.cuh"
++#include "u4-prefill.cuh"
+ #endif
+ 
+ #include <algorithm>
+@@ -87,6 +88,57 @@ static bool u4_wide_prefill(const ggml_tensor * x) {
+     return threshold > 0 && ggml_nrows(x) >= threshold;
+ }
+ 
++enum class u4_wide_mode { off, auto_tile, m64n128, m64n256, m128n128, m128n256 };
++
++static u4_wide_mode u4_wide_setting() {
++    static const auto mode = [] {
++        const char * env = getenv("GGML_HIP_U4_WIDE");
++        if (!env || std::strcmp(env, "0") == 0) return u4_wide_mode::off;
++        if (std::strcmp(env, "64x128") == 0) return u4_wide_mode::m64n128;
++        if (std::strcmp(env, "64x256") == 0) return u4_wide_mode::m64n256;
++        if (std::strcmp(env, "128x128") == 0) return u4_wide_mode::m128n128;
++        if (std::strcmp(env, "128x256") == 0) return u4_wide_mode::m128n256;
++        return u4_wide_mode::auto_tile;
++    }();
++    return mode;
++}
++
++template<int BM, int BN, int NW>
++static void u4_prefill_wide_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const uint4 * packed,
++                                    ggml_tensor * dst, int K, int M, int T) {
++    const dim3 grid((M+BM-1)/BM,(T+BN-1)/BN);
++    if (K > 8192) {
++        u4_wide_gemm<BM,BN,NW,true><<<grid,32*NW,0,ctx.stream()>>>(
++            static_cast<const char *>(w->data), packed, static_cast<float *>(dst->data), M,K,T);
++    } else {
++        u4_wide_gemm<BM,BN,NW><<<grid,32*NW,0,ctx.stream()>>>(
++            static_cast<const char *>(w->data), packed, static_cast<float *>(dst->data), M,K,T);
++    }
++}
++
++static bool u4_prefill_wide(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    auto mode = u4_wide_setting();
++    if (mode == u4_wide_mode::off) return false;
++    const ggml_tensor * w = dst->src[0];
++    const ggml_tensor * x = dst->src[1];
++    if (x->nb[0] != sizeof(float) || x->nb[1] % 16 || !ggml_is_contiguous(dst) || w->ne[0]%256 || w->ne[1]%16) return false;
++    const int K = w->ne[0], M = w->ne[1], T = ggml_nrows(x);
++    if (mode == u4_wide_mode::auto_tile) mode = u4_wide_mode::m64n128;
++    ggml_cuda_pool_alloc<uint4> packed(ctx.pool(), (size_t) K*T/8);
++    u4_wide_pack_x<<<dim3(K/256,(T+7)/8),256,0,ctx.stream()>>>(
++        static_cast<const float *>(x->data), packed.get(), x->nb[1]/sizeof(float), T);
++    CUDA_CHECK(cudaGetLastError());
++    switch (mode) {
++        case u4_wide_mode::m64n128:  u4_prefill_wide_launch<64,128,8>(ctx,w,packed.get(),dst,K,M,T); break;
++        case u4_wide_mode::m64n256:  u4_prefill_wide_launch<64,256,16>(ctx,w,packed.get(),dst,K,M,T); break;
++        case u4_wide_mode::m128n128: u4_prefill_wide_launch<128,128,16>(ctx,w,packed.get(),dst,K,M,T); break;
++        case u4_wide_mode::m128n256: u4_prefill_wide_launch<128,256,16>(ctx,w,packed.get(),dst,K,M,T); break;
++        default: GGML_ABORT("invalid compact GEMM tile");
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++
+ static void u4_prefill_q4k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * w = dst->src[0];
+     const int nu = w->ne[0]/256, tiles = w->ne[1]/16;
+@@ -313,7 +365,9 @@ void ggml_cuda_u4_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
+     }
+ #if defined(GGML_USE_HIP)
+     if (!source && u4_wide_prefill(dst->src[1])) {
+-        u4_prefill_q4k(ctx, dst);
++        if (!u4_prefill_wide(ctx, dst)) {
++            u4_prefill_q4k(ctx, dst);
++        }
+         return;
+     }
+ #endif
+diff --git a/include/llama.h b/include/llama.h
+index a827f52..1580a34 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -366,6 +366,7 @@ extern "C" {
+         bool no_host;         // bypass host buffer allowing extra buffers to be used
+         bool no_alloc;        // only load metadata and simulate memory allocations
+         bool load_mtp;        // whether to load MTP layers
++        const struct llama_model * borrow_weights; // optional same-model, read-only weights on matching devices
+     };
+ 
+     struct llama_sampler_seq_config {
+@@ -437,6 +438,7 @@ extern "C" {
+         // a source/target/parent context
+         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
+         struct llama_context * ctx_other;
++        struct llama_context * borrow_prefill_kv; // same-model context, borrow matching layer storage only
+     };
+ 
+     struct llama_model_tensor_override {
+@@ -1239,6 +1241,8 @@ extern "C" {
+ 
+     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
+     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
++    // Commit a completed prefill from a context borrowing this target's matching KV layers.
++    LLAMA_API bool llama_adopt_prefill(struct llama_context * target, struct llama_context * prefill);
+ 
+     //
+     // backend sampling API [EXPERIMENTAL]
+diff --git a/llama-context.cpp b/src/llama-context.cpp
+index 44d0ece..94ec0a7 100644
+--- a/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -8,6 +8,7 @@
+ #include "llama-batch.h"
+ #include "llama-io.h"
+ #include "llama-memory.h"
++#include "llama-kv-cache-iswa.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+@@ -574,6 +575,7 @@ llama_context::llama_context(
+             /*.swa_full  =*/ params.swa_full,
+             /*.ctx_type  =*/ cparams.ctx_type,
+             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
++            /*.borrow_prefill_kv =*/ params.borrow_prefill_kv ? llama_get_memory(params.borrow_prefill_kv) : nullptr,
+             /*.no_alloc  =*/ model.no_alloc(),
+         };
+ 
+@@ -5009,6 +5011,7 @@ llama_context_params llama_context_default_params() {
+         /*.sampler                     =*/ nullptr,
+         /*.n_sampler                   =*/ 0,
+         /*.ctx_other                   =*/ nullptr,
++        /*.borrow_prefill_kv           =*/ nullptr,
+     };
+ 
+     return result;
+@@ -5777,6 +5780,14 @@ bool llama_get_compute_shareable(const struct llama_context * ctx) {
+     return ctx->sched_shareable();
+ }
+ 
++bool llama_adopt_prefill(struct llama_context * target, struct llama_context * prefill) {
++    llama_synchronize(prefill);
++    llama_synchronize(target);
++    auto * dst = dynamic_cast<llama_kv_cache_iswa *>(llama_get_memory(target));
++    auto * src = dynamic_cast<llama_kv_cache_iswa *>(llama_get_memory(prefill));
++    return dst && src && dst->adopt_prefill(*src);
++}
++
+ llama_context * llama_get_ctx_other(struct llama_context * ctx) {
+     return ctx->get_cparams().ctx_other;
+ }
+diff --git a/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 4feab9e..f2944f3 100644
+--- a/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -26,9 +26,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+            llama_memory_t   mem_other,
+     const layer_filter_cb & filter,
+     const  layer_reuse_cb & reuse,
+-    const  layer_share_cb & share) :
++    const  layer_share_cb & share,
++      llama_kv_cache_iswa * borrow_prefill) :
+     llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
+-            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share) {
++            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share, borrow_prefill) {
+ }
+ 
+ llama_kv_cache_iswa::llama_kv_cache_iswa(
+@@ -47,7 +48,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+            llama_memory_t   mem_other,
+     const layer_filter_cb & filter,
+     const  layer_reuse_cb & reuse,
+-    const  layer_share_cb & share) : unified(unified) {
++    const  layer_share_cb & share,
++      llama_kv_cache_iswa * borrow_prefill) : unified(unified) {
+ 
+     // chain filters
+     const layer_filter_cb filter_base = [&](int32_t il) {
+@@ -80,6 +82,11 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+         size_swa = size_base;
+     }
+ 
++    // A smaller physical prefill batch can still share the serving cache ring.
++    if (borrow_prefill) {
++        size_swa = borrow_prefill->kv_swa->get_size();
++    }
++
+     LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, size_base);
+ 
+     llama_memory_t mem_other_base = nullptr;
+@@ -95,14 +102,20 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+     kv_base = std::make_unique<llama_kv_cache>(
+             model, no_alloc, hparams, type_k, type_v,
+             v_trans, offload, unified, size_base, n_seq_max,
+-            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
++            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share, "", false,
++            borrow_prefill ? borrow_prefill->get_base() : nullptr);
+ 
+     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
+ 
+     kv_swa = std::make_unique<llama_kv_cache>(
+             model, no_alloc, hparams, type_k, type_v,
+             v_trans, offload, unified, size_swa, n_seq_max,
+-            hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
++            hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share, "", false,
++            borrow_prefill ? borrow_prefill->kv_swa.get() : nullptr);
++}
++
++bool llama_kv_cache_iswa::adopt_prefill(llama_kv_cache_iswa & source) {
++    return kv_base->adopt_prefill(*source.kv_base) && kv_swa->adopt_prefill(*source.kv_swa);
+ }
+ 
+ void llama_kv_cache_iswa::clear(bool data) {
+diff --git a/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
+index 240b684..056a614 100644
+--- a/llama-kv-cache-iswa.h
++++ b/src/llama-kv-cache-iswa.h
+@@ -28,7 +28,8 @@ public:
+                llama_memory_t   mem_other,
+         const layer_filter_cb & filter,
+         const  layer_reuse_cb & reuse,
+-        const  layer_share_cb & share);
++        const  layer_share_cb & share,
++          llama_kv_cache_iswa * borrow_prefill = nullptr);
+ 
+     llama_kv_cache_iswa(
+             const llama_model & model,
+@@ -46,10 +47,13 @@ public:
+                llama_memory_t   mem_other,
+         const layer_filter_cb & filter,
+         const  layer_reuse_cb & reuse,
+-        const  layer_share_cb & share);
++        const  layer_share_cb & share,
++          llama_kv_cache_iswa * borrow_prefill = nullptr);
+ 
+     ~llama_kv_cache_iswa() = default;
+ 
++    bool adopt_prefill(llama_kv_cache_iswa & source);
++
+     //
+     // llama_memory_i
+     //
+diff --git a/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 4d2fdc4..9320cb5 100644
+--- a/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -81,7 +81,8 @@ llama_kv_cache::llama_kv_cache(
+     const  layer_reuse_cb & reuse,
+     const  layer_share_cb & share,
+                const char * name_tag,
+-                     bool   is_indexer) :
++                     bool   is_indexer,
++           llama_kv_cache * borrow_prefill) :
+     model(model), hparams(hparams), v_trans(v_trans),
+     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
+     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
+@@ -223,6 +224,17 @@ llama_kv_cache::llama_kv_cache(
+ 
+         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
+ 
++        if (borrow_prefill) {
++            const auto & src = borrow_prefill->layers.at(borrow_prefill->map_layer_ids.at(il));
++            if (ggml_backend_buffer_get_type(src.k->buffer) == buft &&
++                kv_size == borrow_prefill->get_size() && n_stream == borrow_prefill->n_stream &&
++                type_k == src.k->type && type_v == src.v->type) {
++                map_layer_ids[il] = layers.size();
++                layers.push_back(src);
++                continue;
++            }
++        }
++
+         ggml_context * ctx = ctx_for_buft(buft);
+         if (!ctx) {
+             throw std::runtime_error("failed to create ggml context for kv cache");
+@@ -422,6 +434,32 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
+     }
+ }
+ 
++// The prefill and serving caches own independent cell metadata. Matching
++// layers already share storage, while the other GPU's layers need a copy.
++bool llama_kv_cache::adopt_prefill(llama_kv_cache & source) {
++    if (get_size() != source.get_size() || n_stream != source.n_stream ||
++        layers.size() != source.layers.size() || other || source.other) {
++        return false;
++    }
++    for (auto & dst : layers) {
++        auto it = source.map_layer_ids.find(dst.il);
++        if (it == source.map_layer_ids.end()) return false;
++        const auto & src = source.layers[it->second];
++        if (dst.k->type != src.k->type || dst.v->type != src.v->type ||
++            !ggml_are_same_shape(dst.k, src.k) || !ggml_are_same_shape(dst.v, src.v) ||
++            !ggml_are_same_stride(dst.k, src.k) || !ggml_are_same_stride(dst.v, src.v)) return false;
++    }
++    for (auto & dst : layers) {
++        const auto & src = source.layers[source.map_layer_ids.at(dst.il)];
++        if (dst.k != src.k) ggml_backend_tensor_copy(src.k, dst.k);
++        if (dst.v != src.v) ggml_backend_tensor_copy(src.v, dst.v);
++    }
++    v_cells = source.v_cells;
++    v_heads = source.v_heads;
++    seq_to_stream = source.seq_to_stream;
++    return true;
++}
++
+ void llama_kv_cache::clear(bool data) {
+     for (uint32_t s = 0; s < n_stream; ++s) {
+         v_cells[s].reset();
+diff --git a/llama-kv-cache.h b/src/llama-kv-cache.h
+index 4b6f501..4bf5556 100644
+--- a/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -116,7 +116,8 @@ public:
+         // a model can hold more than one cache, so the tensor names have to stay unique
+                  const char *   name_tag = "",
+         // lightning indexer keys are rotated with the indexer RoPE parameters
+-                       bool   is_indexer = false);
++                       bool   is_indexer = false,
++            llama_kv_cache * borrow_prefill = nullptr);
+ 
+     ~llama_kv_cache() = default;
+ 
+@@ -158,6 +159,8 @@ public:
+     // llama_kv_cache specific API
+     //
+ 
++    bool adopt_prefill(llama_kv_cache & source);
++
+     uint32_t get_size()     const;
+     uint32_t get_n_seq_max() const;
+     uint32_t get_n_stream() const;
+diff --git a/llama-memory.h b/src/llama-memory.h
+index e9e5773..c5cbdf5 100644
+--- a/llama-memory.h
++++ b/src/llama-memory.h
+@@ -26,6 +26,7 @@ struct llama_memory_params {
+     llama_context_type ctx_type;
+ 
+     llama_memory_t mem_other;
++    llama_memory_t borrow_prefill_kv = nullptr;
+ 
+     // only simulate the memory allocations
+     bool no_alloc;
+diff --git a/llama-model.cpp b/src/llama-model.cpp
+index 74a1036..c013346 100644
+--- a/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2076,6 +2076,34 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+             pimpl->lazy_size += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft);
+         }
+ 
++        // A prefill-only replica may share the read-only weights of the serving model.
++        // Buffer types are backend-specific (including the compact Q4_U layout).
++        if (params.borrow_weights && !ml.no_alloc) {
++            bool shared = true;
++            for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
++                const auto * src = params.borrow_weights->get_tensor(t->name);
++                if (!src || !src->buffer || ggml_backend_buffer_get_type(src->buffer) != buft ||
++                    (src->type != t->type || !ggml_are_same_shape(src, t) || !ggml_are_same_stride(src, t))) {
++                    shared = false;
++                    break;
++                }
++            }
++            if (shared) {
++                size_t bytes = 0;
++                for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
++                    const auto * src = params.borrow_weights->get_tensor(t->name);
++                    t->data = src->data;
++                    t->buffer = src->buffer;
++                    t->extra = src->extra;
++                    bytes += ggml_nbytes(t);
++                }
++                ml.size_done += bytes;
++                LLAMA_LOG_INFO("%s: borrowed %zu MiB of %s weights\n", __func__, bytes >> 20, ggml_backend_buft_name(buft));
++                pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::vector<ggml_backend_buffer_ptr>{});
++                continue;
++            }
++        }
++
+         // check if it is possible to use buffer_from_host_ptr with this buffer type
+         ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+         if (!dev) {
+@@ -3215,7 +3243,8 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
+                 layers.share ? llama_get_memory(cparams.ctx_other) : nullptr,
+                 filter,
+                 layers.reuse,
+-                layers.share);
++                layers.share,
++                static_cast<llama_kv_cache_iswa *>(params.borrow_prefill_kv));
+     }
+ 
+     GGML_ASSERT(!hparams.is_swa_any());
+@@ -3299,6 +3328,7 @@ llama_model_params llama_model_default_params() {
+         /*.no_host                     =*/ false,
+         /*.no_alloc                    =*/ false,
+         /*.load_mtp                    =*/ false,
++        /*.borrow_weights              =*/ nullptr,
+     };
+ 
+     return result;
+diff --git a/tests/test-tree-sampling.cpp b/tests/test-tree-sampling.cpp
+index 8fe5f43..4cbad51 100644
+--- a/tests/test-tree-sampling.cpp
++++ b/tests/test-tree-sampling.cpp
+@@ -11,6 +11,7 @@
+ static const int D = 3; // tokens compared
+ 
+ int main(int argc, char ** argv) {
++    ggml_backend_load_all();
+     const int  n_trials = argc > 1 ? atoi(argv[1]) : 100000;
+     const int  N        = argc > 2 ? atoi(argv[2]) : 8;
+     const bool fitted   = argc > 3 ? atoi(argv[3]) : true;
+diff --git a/tests/test-tree.cpp b/tests/test-tree.cpp
+index 0f8a72f..21f20ce 100644
+--- a/tests/test-tree.cpp
++++ b/tests/test-tree.cpp
+@@ -27,6 +27,7 @@ static llama_context_ptr make_ctx(llama_model * model, ggml_type kt, uint32_t n_
+ static void dec(llama_context * c, common_batch & b) { const int r = llama_process(c, LLAMA_PROCESS_TYPE_DECODE, b.get()); if (r) { printf("decode failed %d\n", r); exit(1); } llama_synchronize(c); }
+ 
+ int main(int argc, char ** argv) {
++    ggml_backend_load_all();
+     const int seed = argc > 1 ? atoi(argv[1]) : 1;
+     const int N      = argc > 2 ? atoi(argv[2]) : 16;   // tree nodes incl. root
+     const int rounds = argc > 3 ? atoi(argv[3]) : 200;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 888ab07..45e758e 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -19,6 +19,7 @@
+ #include "fit.h"
+ #include "llama.h"
+ #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
++#include "../../src/llama-kv-cache-iswa.h" // inspect draft window positions on prefix reuse
+ #include "log.h"
+ #include "sampling.h"
+ #include "speculative.h"
+@@ -1195,6 +1196,10 @@ private:
+ 
+     // note: keep these alive - they determine the lifetime of the model, context, etc.
+     common_init_result_ptr llama_init;
++    // The prefill replica borrows the target's immutable weights and same-device KV.
++    llama_model_ptr model_prefill;
++    llama_context_ptr ctx_prefill;
++    bool prefill_init_tried = false;
+ 
+     llama_context * ctx_tgt = nullptr;
+ 
+@@ -1286,6 +1291,9 @@ private:
+         ctx_dft   = nullptr;
+         model_dft = nullptr;
+ 
++        ctx_prefill.reset();
++        model_prefill.reset();
++        prefill_init_tried = false;
+         llama_init.reset();
+ 
+         ctx_tgt = nullptr;
+@@ -3003,8 +3011,71 @@ private:
+         return true;
+     }
+ 
++    // Only the DFlash2 text draft has independent per-position injection and
++    // a fixed sliding window in every layer. Keep other draft models on the
++    // ordinary path. The guard also applies when restoring saved slots.
++    int32_t dflash_prefill_window() const {
++        if (!spec || !ctx_dft || !model_dft || slots.size() != 1 ||
++                ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART ||
++                ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART ||
++                llama_model_dflash_variant(model_dft) != LLAMA_DFLASH_VARIANT_DFLASH2 ||
++                llama_model_n_layer_swa(model_dft) != llama_model_n_layer(model_dft)) {
++            return 0;
++        }
++        return llama_model_n_swa(model_dft);
++    }
++
++    // Only the overlap of a reused prefix and the final draft window needs
++    // to be present in the old draft cache. The new prompt supplies the rest.
++    // pos_next and final_pos_next are exclusive text-token positions.
++    bool dflash_window_ready(const server_slot & slot, llama_pos pos_next, llama_pos final_pos_next) const {
++        const int32_t window = dflash_prefill_window();
++        if (window <= 0 || slot.prompt.tokens.has_mtmd || slot.task->tokens.has_mtmd) {
++            return true;
++        }
++        // The next draft anchor is at final_pos_next. Standard SWA masks
++        // any source position whose distance is at least window.
++        const llama_pos need_from = std::max<llama_pos>(0, final_pos_next - window + 1);
++        if (pos_next <= need_from) {
++            return true;
++        }
++        auto * mem = llama_get_memory(ctx_dft);
++        const llama_pos p_min = llama_memory_seq_pos_min(mem, slot.id);
++        const llama_pos p_max = llama_memory_seq_pos_max(mem, slot.id);
++        if (p_min < 0 || p_min > need_from || p_max < pos_next - 1) {
++            return false;
++        }
++
++        // Speculative tree rollback can leave old SWA cells out of order.
++        // Check every needed position rather than assuming that min/max
++        // alone prove the older part of the ring is still contiguous.
++        const auto * iswa = dynamic_cast<const llama_kv_cache_iswa *>(mem);
++        if (!iswa) {
++            return false;
++        }
++        const auto & cells = iswa->get_swa()->get_cells(slot.id);
++        std::vector<uint8_t> present(pos_next - need_from, 0);
++        for (uint32_t i = 0; i < cells.size(); ++i) {
++            if (cells.is_empty(i) || !cells.seq_has(i, slot.id)) {
++                continue;
++            }
++            const llama_pos p = cells.pos_get(i);
++            if (p >= need_from && p < pos_next) {
++                present[p - need_from] = 1;
++            }
++        }
++        return std::all_of(present.begin(), present.end(), [](uint8_t p) { return p != 0; });
++    }
++
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
++        // An interrupted cold prefill or a phase handoff may not yet have
++        // reconstructed the draft window. Do not publish a checkpoint that
++        // would restore an incomplete draft cache.
++        if (!dflash_window_ready(slot, pos_max + 1, pos_max + 1)) {
++            SLT_TRC(slot, "skipping checkpoint with incomplete DFlash2 window at pos=%d\n", (int) pos_max);
++            return;
++        }
+         const int id_task = slot.task->id;
+ 
+         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
+@@ -4094,6 +4165,133 @@ private:
+         });
+     }
+ 
++    bool init_parallel_prefill() {
++        if (prefill_init_tried) {
++            return ctx_prefill != nullptr;
++        }
++        prefill_init_tried = true;
++        auto * nv = ggml_backend_dev_by_name("CUDA0");
++        auto * amd = ggml_backend_dev_by_name("ROCm0");
++        if (!nv || !amd) {
++            SRV_WRN("%s: both CUDA0 and ROCm0 are required\n", __func__);
++            return false;
++        }
++        ggml_backend_dev_t devices[] = { nv, amd, nullptr };
++        float split[] = { 0.43f, 0.57f };
++        if (const char * env = getenv("MUSE_PREFILL_CUDA_FRACTION")) {
++            const float frac = strtof(env, nullptr);
++            if (frac > 0.0f && frac < 1.0f) {
++                split[0] = frac;
++                split[1] = 1.0f - frac;
++            }
++        }
++        auto mp = common_model_params_to_llama(params_base);
++        mp.devices = devices;
++        mp.n_gpu_layers = 999;
++        mp.split_mode = LLAMA_SPLIT_MODE_LAYER;
++        mp.tensor_split = split;
++        mp.borrow_weights = model_tgt;
++        mp.progress_callback = nullptr;
++        mp.progress_callback_user_data = nullptr;
++        model_prefill.reset(llama_model_load_from_file(params_base.model.path.c_str(), mp));
++        if (!model_prefill) return false;
++        auto cp = common_context_params_to_llama(params_base);
++        cp.n_seq_max = 1;
++        cp.n_ctx = llama_n_ctx(ctx_tgt);
++        uint32_t prefill_ubatch = 1024;
++        if (const char * env = getenv("MUSE_PREFILL_UBATCH")) {
++            const int value = atoi(env);
++            if (value >= 128) prefill_ubatch = value;
++        }
++        cp.n_ubatch = std::min(cp.n_ubatch, prefill_ubatch);
++        cp.ctx_other = nullptr;
++        cp.borrow_prefill_kv = ctx_tgt;
++        cp.samplers = nullptr;
++        cp.n_samplers = 0;
++        ctx_prefill.reset(llama_init_from_model(model_prefill.get(), cp));
++        if (!ctx_prefill) {
++            model_prefill.reset();
++            return false;
++        }
++        SRV_INF("%s: prefill replica ready, CUDA fraction %.2f\n", __func__, split[0]);
++        return true;
++    }
++
++    // A cold, single-slot text completion can compute its early prefix on
++    // both GPUs. The normal serving context reads the final draft window.
++    void parallel_prefill(server_slot & slot, const server_tokens & input_tokens) {
++        if (!getenv("MUSE_GPU_PIPELINE") || slots.size() != 1 || slot.prompt.n_tokens() != 0 ||
++            slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->n_tokens() < 16384 ||
++            slot.need_embd() || !slot.lora.empty() || !params_base.control_vectors.empty() || input_tokens.has_mtmd || mctx ||
++            slot.task->is_parent() || slot.task->is_child()) {
++            return;
++        }
++        char arch[64] = {};
++        llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
++        if (strcmp(arch, "muse-glimmer") != 0) return;
++        const int32_t tail = 8192;
++        const int32_t prefix = slot.task->n_tokens() - tail;
++        int32_t done = 0;
++        bool ok = false;
++        const int64_t start = ggml_time_us();
++        bool initialized = false;
++        const int task_id = slot.task->id;
++        queue_tasks.yield_to_queue([&]() { initialized = init_parallel_prefill(); });
++        if (initialized) {
++            llama_memory_clear(llama_get_memory(ctx_prefill.get()), false);
++            const int32_t n_batch = llama_n_batch(ctx_prefill.get());
++            llama_batch pb = llama_batch_init(n_batch, 0, 1);
++            while (done < prefix && slot.task && slot.task->id == task_id) {
++                const int32_t count = std::min(n_batch, prefix - done);
++                pb.n_tokens = count;
++                for (int32_t j = 0; j < count; ++j) {
++                    pb.token[j] = input_tokens[done+j];
++                    pb.pos[j] = done+j;
++                    pb.n_seq_id[j] = 1;
++                    pb.seq_id[j][0] = slot.id;
++                    pb.logits[j] = 0;
++                }
++                int rc = 0;
++                queue_tasks.yield_to_queue([&]() { rc = llama_decode(ctx_prefill.get(), pb); });
++                if (rc != 0) break;
++                done += count;
++                if (!slot.task || slot.task->id != task_id) break;
++                SLT_INF(slot, "dual GPU prefill: %d/%d tokens submitted\n", done, prefix);
++            }
++            llama_batch_free(pb);
++            queue_tasks.yield_to_queue([&]() {
++                llama_synchronize(ctx_prefill.get());
++                ok = done == prefix && slot.task && slot.task->id == task_id && llama_adopt_prefill(ctx_tgt, ctx_prefill.get());
++                // Do not reserve the two prefill compute arenas during decoding.
++                // All serving KV now belongs to the target context.
++                ctx_prefill.reset();
++                model_prefill.reset();
++                prefill_init_tried = false;
++            });
++        }
++        if (!slot.task || slot.task->id != task_id) return;
++        if (!ok) {
++            // Shared storage may have been partly written, but the cold
++            // target has no valid cells. Read the prompt normally.
++            slot.mem.seq_rm(slot.id, 0, -1);
++            SRV_WRN("%s: parallel prefill unavailable after %d tokens\n", __func__, done);
++            return;
++        }
++        if (ctx_dft) {
++            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
++        }
++        for (int32_t j = 0; j < prefix; ++j) slot.prompt.tokens.push_back(input_tokens[j]);
++        slot.stats.n_prompt_processed += prefix;
++        slot.stats.update_prompt_last();
++        const int64_t elapsed = ggml_time_us() - start;
++        metrics.add_prompt(prefix, elapsed);
++        SLT_INF(slot, "parallel prefill: %d tokens in %.2f s (%.1f t/s), continuing on target\n",
++                prefix, elapsed/1e6, prefix*1e6/elapsed);
++        if (slot.task->params.stream && slot.task->params.return_progress) {
++            send_partial_response(slot, {}, true);
++        }
++    }
++
+     void pre_decode() {
+         start_waiting_slots();
+         // the recomputed tokens of a paused request are decoded by now, it goes on where it was
+@@ -4643,7 +4841,14 @@ private:
+                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
+                                 }
+ 
+-                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
++                                // A shortened draft cache can have a later
++                                // lower bound than the target's SWA cache.
++                                // If that old prefix cannot supply the final
++                                // draft window, try an earlier checkpoint.
++                                const llama_pos final_pos = slot.task->tokens.pos_next();
++                                const bool draft_ready = dflash_window_ready(slot, pos_next, final_pos);
++                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse,
++                                        draft_ready ? pos_min : INT32_MAX);
+ 
+                                 if (reuse.ckpt) {
+                                     const auto & cur = *reuse.ckpt;
+@@ -4665,6 +4870,15 @@ private:
+                                     }
+                                 }
+ 
++                                // Old slot files may contain a target-only
++                                // or incompatible draft checkpoint. Fall
++                                // back to a full replay if restoring it cannot
++                                // reconstruct the required draft window.
++                                if (!dflash_window_ready(slot, reuse.pos_next, final_pos)) {
++                                    SLT_TRC(slot, "%s", "cached prefix cannot reconstruct DFlash2 window; replaying prompt\n");
++                                    reuse = {};
++                                }
++
+                                 if (reuse.n_past == 0 && !reuse.ckpt) {
+                                     SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
+                                             "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
+@@ -4736,6 +4950,9 @@ private:
+ 
+                     if (p0 == 0) {
+                         slot.shares_cells = false;
++                        const int task_id = slot.task->id;
++                        parallel_prefill(slot, input_tokens);
++                        if (!slot.task || slot.task->id != task_id) return;
+                     }
+ 
+                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
+@@ -5119,6 +5336,60 @@ private:
+         return true;
+     }
+ 
++    // Select the part of this cold text batch that needs draft injection.
++    // Earlier target features still produce exactly the same target logits.
++    // Keep the draft's window and cache padding before user-message
++    // checkpoints, and a conservative tail for the end-of-prompt checkpoints.
++    llama_pos dflash_prefill_keep_from(int32_t off) const {
++        static const bool enabled = [] {
++            const char * env = std::getenv("LCT_DFLASH2_SHORT_PREFILL");
++            return env && std::atoi(env) != 0;
++        }();
++        const int32_t window = dflash_prefill_window();
++        if (!enabled || window <= 0 || batch.view.size() <= 0 ||
++                params_base.swa_full || params_base.n_cache_reuse != 0) {
++            return -1;
++        }
++        const auto & slot = slots.front();
++        if (!slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
++                !slot.can_speculate() || slot.stats.n_prompt_cached != 0 ||
++                slot.prompt.tokens.has_mtmd || slot.task->tokens.has_mtmd ||
++                slot.task->n_tokens_shared != 0 || slot.n_tokens_split >= 0 || slot.shares_cells) {
++            return -1;
++        }
++        const auto begin = batch.tokens.begin() + off;
++        const auto end = begin + batch.view.size();
++        if (std::any_of(begin, end, [&](const auto & t) {
++                    return t.id_slot != slot.id || !t.is_prompt || t.i_embd >= 0;
++                })) {
++            return -1;
++        }
++        const llama_pos first = begin->pos[0];
++        const llama_pos next  = (end - 1)->pos[0] + 1;
++        const llama_pos final_pos = slot.task->tokens.pos_next();
++        const bool checkpoints = params_base.n_ctx_checkpoints > 0 && n_swa > 0;
++
++        // The extra ubatch of draft cells supports rolling a recent prompt
++        // back without re-reading it. The terminal margin covers checkpoints
++        // before the last 4 + ubatch and 4 tokens, including split retries.
++        const llama_pos retain = window + llama_n_ubatch(ctx_dft);
++        const llama_pos tail = retain + (checkpoints ? 2*llama_n_ubatch(ctx_tgt) + 4 : 0);
++        llama_pos keep = std::clamp<llama_pos>(final_pos - tail, first, next);
++
++        if (checkpoints) {
++            for (const auto & span : slot.task->params.message_spans.spans) {
++                if (span.role != COMMON_CHAT_ROLE_USER) {
++                    continue;
++                }
++                const llama_pos pos = static_cast<llama_pos>(span.pos);
++                if (first < pos && next > pos - retain) {
++                    keep = std::min(keep, std::max(first, pos - retain));
++                }
++            }
++        }
++        return keep;
++    }
++
+     // returns true = success ; false = retry with smaller batch size
+     // throw std::runtime_error on fatal error
+     bool decode(int32_t & n_batch, int32_t off) {
+@@ -5151,6 +5422,7 @@ private:
+         for (int i = off; i < off + batch.view.size(); ++i) {
+             has_output |= batch.tokens[i].output;
+         }
++        const llama_pos dflash_keep_from = dflash_prefill_keep_from(off);
+ 
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
+@@ -5169,7 +5441,7 @@ private:
+             if (ret == 0 && has_output && spec && batch.view.size() <= 64 && (ggml_draftopt() & 32)) {
+                 ggml_lprof_scope lp3("srv", "3_inject");
+                 injected = true;
+-                inject_ok = common_speculative_process(spec.get(), batch.view);
++                inject_ok = common_speculative_process(spec.get(), batch.view, dflash_keep_from);
+             }
+             ggml_lprof_scope lp2("srv", "2b_tgt_sync");
+             if (ret == 0 && has_output) {
+@@ -5249,7 +5521,7 @@ private:
+             bool ok = inject_ok;
+             if (!injected) queue_tasks.yield_to_queue([&]() {
+                 ggml_lprof_scope lp("srv", "3_inject");
+-                ok = common_speculative_process(spec.get(), batch.view);
++                ok = common_speculative_process(spec.get(), batch.view, dflash_keep_from);
+             });
+ 
+             if (!ok) {

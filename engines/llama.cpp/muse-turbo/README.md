@@ -12,6 +12,23 @@ The loader checks the uniform Q4_K blocks and packs them into 133 bytes per 256 
 
 The tree verifies several possible continuations together. Rejection uses the actual proposal distribution, and accepted residual samples can continue along verified alternate branches. The draft lattice, convolution, selector and target norm/KV/top-k fusions use HIP kernels. `DFLASH2_TOP_K=32` expands the draft candidate set, including the rank256 fused selector. `SPEC_TREE_RESIDUAL_RANK` selects the experimental residual-based branch ranking. These options change proposal efficiency only.
 
+## Dual-GPU prefill
+
+```bash
+engines/llama.cpp/muse-turbo/build.sh prefill
+```
+
+The output is `$LCT_HOME/llama.cpp-glimmer-turbo-prefill`. This mode also needs the CUDA 13.4 toolkit and builds the CUDA backend for the RTX 4070 (`sm_89`). Set `NVCC` if the compiler is outside the default toolkit path. Both HIP and CUDA load as separate backend modules.
+
+The `prefill.patch` enables these options for the served profile.
+
+- `GGML_HIP_U4_WIDE=64x128` uses a dedicated wide FP16 matrix kernel with FP32 accumulation and the original compact weight codes.
+- `MUSE_PREFILL_ATTENTION=3` shares each F16 KV tile across eight query positions and all sixteen grouped heads.
+- `MUSE_GPU_PIPELINE=1` uses a second, prefill-only replica for cold text prompts of 16K tokens or more. The replica borrows the target's XTX weights and corresponding KV storage. `MUSE_PREFILL_CUDA_FRACTION=0.52` and `MUSE_PREFILL_UBATCH=1536` set the measured layer split and physical batch size. The target receives the other layers' KV at handoff, releases the replica and reads the final 8,192 tokens normally.
+- `LCT_DFLASH2_SHORT_PREFILL=1` limits draft injection to the required windows and checks KV availability at checkpoint reuse.
+
+The combined numerical gates are `prefill-u4-gate` and `prefill-attention-gate`. See `docs/muse-glimmer15-research.md` for the matched 200K tests. The single-GPU build remains available for rollback.
+
 Run the following tests with the GPU idle. Use the profile's `LD_LIBRARY_PATH` for the built runtime libraries. The tree sampler tests run on CPU.
 
 ```bash

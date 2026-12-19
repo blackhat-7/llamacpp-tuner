@@ -2,7 +2,7 @@
 
 Handoff note. Rewritten at the end of every session, never appended to. Cap 40 lines. Next task: `PLAN.md`. Rules: `AGENTS.md`.
 
-**Last session:** 2026-12-19 (Glimmer Turbo RDNA3 port, user approved completing beyond weekly90%). **Serving now:** `muse-glimmer15` (:6868) + `embed`, built by `engines/llama.cpp/muse-turbo/build.sh`; official INT4 target/matched draft, F16 KV, 262K, exact tree32 (trained K16, adaptive growth .01/.5/.8), FP16 verification, ub2048. Fresh 200K read728, reasoning median74 (59–84), visible49.5, code82, edit127 (saved-context edit275), recall3/3, logits9/9 KL .000379, valid tool call. Public 3-seed overall122, 25K code253, prose77. r563 rollback `muse-glimmer15-r563` (read759, reasoning57/visible41/code73/edit143), Vulkan rollback `muse-glimmer15-vk`. 150 prose and major prefill gains remain open. Research `docs/muse-glimmer15-research.md`, scratch `tmp/scratch/muse-glimmer15/glimmer-turbo/` and `/tmp/lct-muse-slots/`.
+**Last session:** 2026-12-19 (dual-GPU prefill). **Serving now:** `muse-glimmer15` (:6868) + `embed`, `engines/llama.cpp/muse-turbo/build.sh prefill`, official INT4 target/draft, full F16 KV, 262K, exact tree32 K16. The 4070 and XTX pipeline the first part of cold text prompts (`52%` CUDA, ub1536, two copies), then release the replica and decode on XTX. Fresh 204,747 cold read1509 (135.64 s) vs single-GPU728 (281.17 s), 2.07×; logits9/9 KL .000355, recall3/3. Rebuilt 200K reasoning median67.6, visible50.3, code78/edit91, exact sampler passes. `muse-glimmer15-turbo` rollback (read728, reasoning74/visible49.5/code82/edit127), r563 and Vulkan rollbacks retained. 150 visible prose remains open. Research `docs/muse-glimmer15-research.md`, scratch `tmp/scratch/muse-glimmer15/glimmer-turbo/`.
 
 ## State
 

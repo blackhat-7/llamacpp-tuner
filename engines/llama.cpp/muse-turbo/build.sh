@@ -3,12 +3,35 @@
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 LCT_HOME=${LCT_HOME:-$(cd "$here/../../.." && pwd)/tmp}
+mode=${1:-rdna3}
 out="$LCT_HOME/llama.cpp-glimmer-turbo-rdna3"
+backend_flags=(-DGGML_NATIVE=ON -DGGML_BACKEND_DL=OFF)
+gates=(u4-gate draft-gate lattice-gate)
+patches=(rdna3-port.patch)
+case "$mode" in
+  rdna3) ;;
+  prefill)
+    out="$LCT_HOME/llama.cpp-glimmer-turbo-prefill"
+    patches+=(prefill.patch)
+    gates+=(prefill-u4-gate prefill-attention-gate)
+    nvcc=${NVCC:-$(command -v nvcc || true)}
+    if [[ -z "$nvcc" ]]; then nvcc="$HOME/cuda-13.4/opt/cuda/bin/nvcc"; fi
+    [[ -x "$nvcc" ]] || { echo "Set NVCC to the CUDA toolkit compiler" >&2; exit 1; }
+    cuda_root=$(dirname "$(dirname "$nvcc")")
+    backend_flags=(-DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF
+      -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_AVX_VNNI=ON
+      -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON
+      "-DCUDAToolkit_ROOT=$cuda_root" "-DCMAKE_CUDA_COMPILER=$nvcc" -DCMAKE_CUDA_ARCHITECTURES=89-real
+      -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++ -DCMAKE_CUDA_FLAGS=--allow-unsupported-compiler
+      -DCMAKE_C_COMPILER=/usr/bin/gcc -DCMAKE_CXX_COMPILER=/usr/bin/g++)
+    ;;
+  *) echo "Usage: $0 [rdna3|prefill]" >&2; exit 2 ;;
+esac
 cache="$LCT_HOME/glimmer-turbo-cache"
 sdk_root="$LCT_HOME/rocm-10.2"
 revision=e922afc6eaafefa3aafe1ef5a806643171b46841
 turbo_revision=3e5dfe8808c09177b22c5d15e392531f2af3c576
-fingerprint=$(cd "$here" && sha256sum -- build.sh *.patch *.cu | sha256sum | cut -d' ' -f1)
+fingerprint=$(cd "$here" && sha256sum -- build.sh "${patches[@]}" "${gates[@]/%/.cu}" | sha256sum | cut -d' ' -f1)
 if [[ -x "$out/llama-server" && -f "$out/build.sha256" && $(cat "$out/build.sha256") == "$fingerprint" ]]; then
   echo "$out is up to date"
   exit 0
@@ -21,6 +44,10 @@ sdk="$sdk_root/lib/python3.12/site-packages"
 devel="$sdk/_rocm_sdk_devel"
 export ROCM_PATH="$devel"
 export LD_LIBRARY_PATH="$sdk/_rocm_sdk_core/lib:$sdk/_rocm_sdk_libraries/lib:$devel/lib:/usr/lib"
+if [[ "$mode" == prefill ]]; then
+  export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$cuda_root/lib64"
+  export PATH="$cuda_root/bin:$PATH"
+fi
 mkdir -p "$cache"
 fetch() {
   local url=$1 file=$2 digest=$3
@@ -45,21 +72,29 @@ src="$work/src"
 mkdir "$src" "$work/output"
 tar -xzf "$archive" --strip-components=1 -C "$src"
 patch -s -d "$src" -p1 < "$upstream_patch"
-patch -s -d "$src" -p1 < "$here/rdna3-port.patch"
-cmake -S "$src" -B "$work/build" -G 'Unix Makefiles' -DCMAKE_BUILD_TYPE=Release \
+for file in "${patches[@]}"; do patch -s -d "$src" -p1 < "$here/$file"; done
+build="$work/build"
+if [[ -n ${MUSE_BUILD_REUSE:-} ]]; then
+  build=$(realpath "$MUSE_BUILD_REUSE")
+  existing_src=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$build/CMakeCache.txt")
+  # Reuse compiled objects only from the exact pinned, patched source tree.
+  diff -qr "$src" "$existing_src"
+  src="$existing_src"
+fi
+cmake -S "$src" -B "$build" -G 'Unix Makefiles' -DCMAKE_BUILD_TYPE=Release \
   -DGGML_HIP=ON -DGPU_TARGETS=gfx1100 -DCMAKE_HIP_COMPILER="$devel/llvm/bin/clang++" \
   -DCMAKE_HIP_COMPILER_ROCM_ROOT="$devel" -DCMAKE_HIP_FLAGS="--rocm-path=$devel --rocm-device-lib-path=$devel/lib/llvm/amdgcn/bitcode" \
-  -DCMAKE_PREFIX_PATH="$devel" -DGGML_NATIVE=ON -DGGML_HIP_RCCL=OFF -DGGML_CUDA_FA_ALL_QUANTS=OFF \
-  '-DGGML_CUDA_FA_QUANTS=f16-f16;q8_0-q8_0' -DGGML_CUDA_GRAPHS=ON -DGGML_BACKEND_DL=OFF \
+  -DCMAKE_PREFIX_PATH="$devel" -DGGML_HIP_RCCL=OFF -DGGML_CUDA_FA_ALL_QUANTS=OFF \
+  '-DGGML_CUDA_FA_QUANTS=f16-f16;q8_0-q8_0' -DGGML_CUDA_GRAPHS=ON "${backend_flags[@]}" \
   -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON \
   -DLLAMA_BUILD_UI=OFF -DLLAMA_OPENSSL=OFF
-cmake --build "$work/build" -j "${JOBS:-12}" --target llama-server llama-bench test-tree test-tree-sampling test-tree-real test-smallops
-cp -a "$work/build/bin/." "$work/output/"
+cmake --build "$build" -j "${JOBS:-12}" --target llama-server llama-bench test-tree test-tree-sampling test-tree-real test-smallops
+cp -a "$build/bin/." "$work/output/"
 ggml="$src/ggml"
 cuda="$ggml/src/ggml-cuda"
 flags=(--rocm-path="$devel" --rocm-device-lib-path="$devel/lib/llvm/amdgcn/bitcode" --offload-arch=gfx1100 -O2 -DNDEBUG -std=gnu++17 -fPIC -Wno-pass-failed -mcmodel=large -ftls-model=initial-exec)
 definitions=(-DGGML_BACKEND_BUILD -DGGML_BACKEND_SHARED -DGGML_BACKEND_DL '-DGGML_CUDA_DEVICE_ARCHES="gfx1100"' -DGGML_HIP_GRAPHS -DGGML_HIP_NO_VMM -DGGML_SCHED_MAX_COPIES=4 -DGGML_SHARED -DGGML_USE_HIP -D_GNU_SOURCE -D_XOPEN_SOURCE=600 -D__HIP_PLATFORM_AMD__=1 -D__HIP_ROCclr__=1)
-for gate in u4-gate draft-gate lattice-gate; do
+for gate in "${gates[@]}"; do
   "$devel/llvm/bin/clang++" "${flags[@]}" "${definitions[@]}" -I"$ggml/include" -I"$ggml/src" -I"$cuda" -I"$src/src" \
     -include "$cuda/device-pass.h" -ffunction-sections -fdata-sections -x hip "$here/$gate.cu" -Wl,--gc-sections \
     -L"$devel/lib" -Wl,-rpath,"$sdk/_rocm_sdk_core/lib" -Wl,-rpath,"$sdk/_rocm_sdk_libraries/lib" \
