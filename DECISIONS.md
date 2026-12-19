@@ -317,3 +317,6 @@ Adopt for faster prose and strong edit/coding acceptance. K32 fused, wider trees
 ## 2026-12-19: Muse computes cold prompts concurrently on the XTX and 4070
 `build.sh prefill` builds the exact FP16 matrix/attention kernels and the temporary replica, 52% CUDA at ub1536, two pinned-copy slots, draft tail guards. Keep target and KV precision, release replica before decoding. Live cold read1,509 vs728 t/s (2.07×), logits9/9 KL .000355, recall3/3.
 The 43% split and serial fallback were slower. `muse-glimmer15-turbo` keeps the prior single-GPU build. Visible prose remains around50 t/s at200K.
+
+## 2026-12-20: Muse keeps 1 slot with a 24 GiB prompt cache (`--cache-ram 24576`) for 4 agents
+A saved 262K chat is ~7 GiB (13 full-attention layers x 13 KB a token + up to 32 x 118 MiB checkpoints), so 3 waiting chats fit and switches restore in seconds instead of re-reading. A second slot does not fit in VRAM.
