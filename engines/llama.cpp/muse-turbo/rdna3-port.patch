@@ -1,0 +1,2172 @@
+diff -ruN orig/common/spec-tree.cpp src/common/spec-tree.cpp
+--- orig/common/spec-tree.cpp	2026-12-19 18:44:00.382860111 +0530
++++ src/common/spec-tree.cpp	2026-12-19 18:52:12.123390894 +0530
+@@ -79,6 +79,7 @@
+     res.n_nodes = common_draft_tree_n();
+     res.fitted  = env_int("SPEC_TREE_FIT", 1) != 0;
+     res.suffix  = env_int("SPEC_TREE_SFX", 1) != 0;
++    res.residual_rank = env_int("SPEC_TREE_RESIDUAL_RANK", 1) != 0;
+     if (const char * e = getenv("SPEC_TREE_GROW")) {
+         if (sscanf(e, "%f,%f,%f", &res.grow[0], &res.grow[1], &res.grow[2]) != 3) {
+             fprintf(stderr, "%s: SPEC_TREE_GROW needs three numbers\n", __func__);
+@@ -374,14 +375,24 @@
+             queue.push({ reach[v]*acc, v, -1 });
+             return;
+         }
++        // Once a proposal has been drawn, a sibling can only be reached
++        // through the rejection distribution. Ranking by the original p
++        // can favor candidates that the first proposal already covers.
+         int best = -1;
++        float best_rank = 0.0f;
+         for (int k = 0; k < r.n; ++k) {
+-            if (!r.used[k] && (best < 0 || r.p[k] > r.p[best])) {
++            if (r.used[k] || r.p[k] <= 0.0f) {
++                continue;
++            }
++            const float score = r.drawn >= 0 && opt.residual_rank ? p_residual(opt, r, r.drawn, k, r.acc) : r.p[k];
++            if (score > best_rank) {
+                 best = k;
++                best_rank = score;
+             }
+         }
+-        if (best >= 0 && r.p[best] > 0.0f) {
+-            queue.push({ reach[v]*(r.drawn >= 0 ? p_residual(opt, r, r.drawn, best, r.acc) : r.p[best]), v, best });
++        if (best >= 0) {
++            const float chance = r.drawn >= 0 && !opt.residual_rank ? p_residual(opt, r, r.drawn, best, r.acc) : best_rank;
++            queue.push({ reach[v]*chance, v, best });
+         }
+     };
+ 
+diff -ruN orig/common/spec-tree.h src/common/spec-tree.h
+--- orig/common/spec-tree.h	2026-12-19 18:44:00.382935924 +0530
++++ src/common/spec-tree.h	2026-12-19 18:52:12.123219601 +0530
+@@ -47,6 +47,7 @@
+         bool    draw      = true;  // false: fixed candidates only (greedy targets)
+         bool    fitted    = true;  // env SPEC_TREE_FIT: fitted probabilities, false: lattice softmax and a small table
+         bool    suffix    = true;  // env SPEC_TREE_SFX: candidate from the longest earlier match of the path (fitted only)
++        bool    residual_rank = true; // env SPEC_TREE_RESIDUAL_RANK: prioritize siblings by rejection reach
+         float   temp      = 1.0f;
+         float   entropy   = 0.3f;  // mean entropy of the target over the last 8 tokens
+ 
+diff -ruN orig/ggml/src/ggml-cuda/bf16.cu src/ggml/src/ggml-cuda/bf16.cu
+--- orig/ggml/src/ggml-cuda/bf16.cu	2026-12-19 18:44:00.384431886 +0530
++++ src/ggml/src/ggml-cuda/bf16.cu	2026-12-19 18:37:23.486200288 +0530
+@@ -5,6 +5,11 @@
+ bool ggml_cuda_bf16_supported(const ggml_tensor * mm) {
+     const ggml_tensor * w = mm->src[0];
+     const ggml_tensor * x = mm->src[1];
++#if defined(GGML_USE_HIP)
++    if (!GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
++        return false;
++    }
++#endif
+     return (ggml_draftopt() & 512) && mm->op == GGML_OP_MUL_MAT && w->type == GGML_TYPE_BF16 && ggml_is_contiguous(w) && ggml_is_matrix(w) && w->ne[0] % 64 == 0 && w->ne[1] % 16 == 0 &&
+         x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ggml_nrows(x) <= 16 && (uintptr_t) w->data % 16 == 0 && (uintptr_t) x->data % 16 == 0 &&
+         mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm);
+@@ -19,10 +24,18 @@
+     ggml_cuda_pool_alloc<bf16_act> tmp(ctx.pool());
+     if (!act) {
+         act = tmp.alloc(nu);
++#if defined(GGML_USE_HIP)
++        bf16_convert<<<dim3((nu*64 + 255)/256, 16), 256, 0, ctx.stream()>>>((const float *) x->data, w->ne[0], tmp.ptr, nu, ncol);
++#else
+         bf16_convert<<<dim3((nu + 3)/4, 2), dim3(32, 8), 0, ctx.stream()>>>((const float *) x->data, w->ne[0], tmp.ptr, nu, ncol);
++#endif
+     }
++#if defined(GGML_USE_HIP)
++    bf16_mul_mat<8><<<w->ne[1]/16, dim3(32, 8), 0, ctx.stream()>>>((const short *) w->data, act, (float *) mm->data, nu, (int) w->ne[1], ncol);
++#else
+     constexpr int nt = 1, nw = 8; // fastest of 1-4 and 4-16 on an RTX 3090
+     bf16_mul_mat<nt, nw><<<w->ne[1]/(16*nt), dim3(32, nw), (nw - 1)*nt*8*32*sizeof(float), ctx.stream()>>>(
+         (const char *) w->data, act, (float *) mm->data, nu, (int) w->ne[1], ncol);
++#endif
+     CUDA_CHECK(cudaGetLastError());
+ }
+diff -ruN orig/ggml/src/ggml-cuda/bf16.cuh src/ggml/src/ggml-cuda/bf16.cuh
+--- orig/ggml/src/ggml-cuda/bf16.cuh	2026-12-19 18:44:00.384449561 +0530
++++ src/ggml/src/ggml-cuda/bf16.cuh	2026-12-19 18:38:56.725478988 +0530
+@@ -1,5 +1,79 @@
+ #pragma once
+ 
++#if defined(GGML_USE_HIP)
++#include "common.cuh"
++
++// A 64-value unit, packed for the replicated lane layout of gfx11 WMMA.
++using bf16_frag = short __attribute__((ext_vector_type(16), aligned(2)));
++using bf16_acc = float __attribute__((ext_vector_type(8)));
++struct bf16_act {
++    short x[16][64];
++};
++
++static __device__ __forceinline__ short bf16_bits(float v) {
++    return __bfloat16_as_short(nv_bfloat16(v));
++}
++
++static __device__ __forceinline__ void bf16_store(bf16_act * act, int col, int i, const float4 & v) {
++    short * out = &act[i/64].x[col][i%64];
++    out[0] = bf16_bits(v.x); out[1] = bf16_bits(v.y);
++    out[2] = bf16_bits(v.z); out[3] = bf16_bits(v.w);
++}
++
++static __global__ void bf16_convert(const float * x, const int64_t stride, bf16_act * act, int nu, int ncol) {
++    const int i = blockIdx.x*blockDim.x + threadIdx.x;
++    const int col = blockIdx.y;
++    if (i >= nu*64) {
++        return;
++    }
++    act[i/64].x[col][i%64] = col < ncol ? bf16_bits(x[col*stride + i]) : 0;
++}
++
++template <int nw>
++static __global__ void __launch_bounds__(nw*32) bf16_mul_mat(
++        const short * w, const bf16_act * act, float * dst, int nu, int n_rows, int ncol) {
++#if defined(AMD_WMMA_256B_AVAILABLE)
++    const int lane = threadIdx.x, l16 = lane%16, hi = lane/16, iw = threadIdx.y;
++    const int row = blockIdx.x*16 + l16;
++    bf16_acc sum{};
++    for (int u = iw; u < nu; u += nw) {
++#pragma unroll
++        for (int k = 0; k < 64; k += 16) {
++            const auto a = l16 < ncol ? *reinterpret_cast<const bf16_frag *>(&act[u].x[l16][k]) : bf16_frag{};
++            const auto b = *reinterpret_cast<const bf16_frag *>(w + (int64_t) row*nu*64 + u*64 + k);
++            sum = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, sum);
++        }
++    }
++    __shared__ float partial[nw-1][8][32];
++    if (iw > 0) {
++#pragma unroll
++        for (int e = 0; e < 8; ++e) {
++            partial[iw-1][e][lane] = sum[e];
++        }
++    }
++    __syncthreads();
++    if (iw == 0) {
++#pragma unroll
++        for (int e = 0; e < 8; ++e) {
++            const int col = 2*e + hi;
++            float s = sum[e];
++#pragma unroll
++            for (int j = 0; j < nw-1; ++j) {
++                s += partial[j][e][lane];
++            }
++            if (col < ncol) {
++                dst[(int64_t) col*n_rows + row] = s;
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(w, act, dst, nu, n_rows, ncol);
++    NO_DEVICE_CODE;
++#endif
++}
++
++#else
++
+ // BF16 matrix times up to 16 columns for the projections of a DFlash2 drafter, self-contained so that the lab programs can include it.
+ // Each lane reads 8 neighboring weights of a row. That permutes the columns that the MMA sees, and the activations are permuted alike.
+ 
+@@ -107,3 +181,5 @@
+         }
+     }
+ }
++
++#endif
+diff -ruN orig/ggml/src/ggml-cuda/dflash2-attn.cu src/ggml/src/ggml-cuda/dflash2-attn.cu
+--- orig/ggml/src/ggml-cuda/dflash2-attn.cu	2026-12-19 18:44:00.384548176 +0530
++++ src/ggml/src/ggml-cuda/dflash2-attn.cu	2026-12-19 18:38:56.725423985 +0530
+@@ -1,3 +1,224 @@
++#if defined(GGML_USE_HIP)
++#include "common-launch.cuh"
++#include "dflash2.cuh"
++#include "u4-kernels.cuh"
++#include "u4.cuh"
++#include <algorithm>
++
++namespace {
++constexpr int DA_D = 128, DA_T = 16, DA_H = 4, DA_C = 32, DA_PARTS = 12;
++constexpr float DA_MIN = -1e30f;
++using da_frag = _Float16 __attribute__((ext_vector_type(16), aligned(2)));
++using da_acc = float __attribute__((ext_vector_type(8)));
++
++struct da_args {
++    const char * q; int64_t q1, q2;
++    const char * k; int64_t k1, k2;
++    const char * v; int64_t v1, v2;
++    const char * mask; int64_t m1;
++    float * parts;
++    float2 * meta;
++    float scale;
++    int n_tokens, n_steps, n_parts;
++};
++
++static __device__ __forceinline__ float da_row_max(float v) {
++    for (int s = 8; s > 0; s >>= 1) {
++        v = fmaxf(v, __shfl_xor(v, s, 16));
++    }
++    return v;
++}
++static __device__ __forceinline__ float da_row_sum(float v) {
++    for (int s = 8; s > 0; s >>= 1) {
++        v += __shfl_xor(v, s, 16);
++    }
++    return v;
++}
++
++// One workgroup shares a 32-cell K/V tile across the four query heads.
++// Each wave uses sixteen query positions in the row dimension of WMMA.
++static __global__ void __launch_bounds__(128, 1) dflash2_attn_hip(da_args a) {
++#if defined(AMD_WMMA_256B_AVAILABLE)
++    __shared__ _Float16 sk[DA_C][DA_D + 8];
++    __shared__ _Float16 sv[DA_D][DA_C + 8];
++    __shared__ _Float16 sp[DA_H][DA_T][DA_C];
++    const int tid = threadIdx.x, wave = tid/32, lane = tid%32, l16 = lane%16, hi = lane/16;
++    const int part = blockIdx.x, kh = blockIdx.y, head = kh*DA_H + wave;
++    const int step0 = part*a.n_steps/a.n_parts, step1 = (part+1)*a.n_steps/a.n_parts;
++
++    da_frag Q[DA_D/16]{};
++    if (l16 < a.n_tokens) {
++        const float * q = reinterpret_cast<const float *>(a.q + head*a.q2 + l16*a.q1);
++#pragma unroll
++        for (int d = 0; d < DA_D/16; ++d) {
++#pragma unroll
++            for (int r = 0; r < 16; ++r) {
++                Q[d][r] = (_Float16) q[d*16+r];
++            }
++        }
++    }
++    da_acc O[DA_D/16]{};
++    da_acc m, s{};
++    for (int e = 0; e < 8; ++e) {
++        m[e] = DA_MIN;
++    }
++    for (int step = step0; step < step1; ++step) {
++        for (int i = tid; i < DA_C*DA_D; i += 128) {
++            const int c = i/DA_D, d = i%DA_D;
++            const auto * k = reinterpret_cast<const _Float16 *>(a.k + kh*a.k2 + (int64_t)(step*DA_C + c)*a.k1);
++            const auto * v = reinterpret_cast<const _Float16 *>(a.v + kh*a.v2 + (int64_t)(step*DA_C + c)*a.v1);
++            sk[c][d] = k[d];
++            sv[d][c] = v[d];
++        }
++        __syncthreads();
++        da_acc S[DA_C/16]{};
++#pragma unroll
++        for (int d = 0; d < DA_D/16; ++d) {
++#pragma unroll
++            for (int ct = 0; ct < DA_C/16; ++ct) {
++                const auto K = *reinterpret_cast<da_frag *>(&sk[16*ct + l16][16*d]);
++                S[ct] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(Q[d], K, S[ct]);
++            }
++        }
++#pragma unroll
++        for (int e = 0; e < 8; ++e) {
++            const int t = 2*e + hi;
++            float mn = m[e];
++#pragma unroll
++            for (int ct = 0; ct < DA_C/16; ++ct) {
++                const int cell = step*DA_C + 16*ct + l16;
++                const float mask = t < a.n_tokens ? float(reinterpret_cast<const _Float16 *>(a.mask + t*a.m1)[cell]) : 0.0f;
++                S[ct][e] = S[ct][e]*a.scale + mask;
++                mn = fmaxf(mn, S[ct][e]);
++            }
++            mn = da_row_max(mn);
++            const float f = expf(m[e]-mn);
++            m[e] = mn;
++            s[e] *= f;
++#pragma unroll
++            for (int d = 0; d < DA_D/16; ++d) {
++                O[d][e] *= f;
++            }
++            float sum = 0;
++#pragma unroll
++            for (int ct = 0; ct < DA_C/16; ++ct) {
++                const float p = expf(S[ct][e]-mn);
++                sum += p;
++                sp[wave][t][16*ct + l16] = (_Float16) p;
++            }
++            s[e] += da_row_sum(sum);
++        }
++        __syncthreads();
++#pragma unroll
++        for (int ct = 0; ct < DA_C/16; ++ct) {
++            const auto P = *reinterpret_cast<da_frag *>(&sp[wave][l16][16*ct]);
++#pragma unroll
++            for (int d = 0; d < DA_D/16; ++d) {
++                const auto V = *reinterpret_cast<da_frag *>(&sv[16*d + l16][16*ct]);
++                O[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(P, V, O[d]);
++            }
++        }
++        __syncthreads();
++    }
++    for (int e = 0; e < 8; ++e) {
++        const int t = 2*e + hi;
++        if (l16 == 0) {
++            a.meta[(head*DA_T + t)*a.n_parts + part] = {m[e], s[e]};
++        }
++#pragma unroll
++        for (int d = 0; d < DA_D/16; ++d) {
++            a.parts[((head*a.n_parts + part)*DA_T + t)*DA_D + 16*d + l16] = O[d][e];
++        }
++    }
++#else
++    GGML_UNUSED(a);
++    NO_DEVICE_CODE;
++#endif
++}
++
++static __device__ __forceinline__ float da_combine(const float * parts, const float2 * meta, int n_parts, int head, int token, int d) {
++    float m = DA_MIN;
++    for (int p = 0; p < n_parts; ++p) {
++        m = fmaxf(m, meta[(head*DA_T + token)*n_parts + p].x);
++    }
++    float o = 0, s = 0;
++    for (int p = 0; p < n_parts; ++p) {
++        const float2 q = meta[(head*DA_T + token)*n_parts + p];
++        const float f = expf(q.x - m);
++        o += f*parts[((head*n_parts + p)*DA_T + token)*DA_D + d];
++        s += f*q.y;
++    }
++    return o/s;
++}
++
++static __global__ void dflash2_combine_hip(const float * parts, const float2 * meta, float * dst, int n_parts, int n_head) {
++    const int head = blockIdx.x, token = blockIdx.y, d = threadIdx.x;
++    dst[(token*n_head + head)*DA_D + d] = da_combine(parts, meta, n_parts, head, token, d);
++}
++
++template <int P>
++static __global__ void dflash2_combine_quantize_hip(
++        const float * parts, const float2 * meta, float * dst, int n_parts, int n_head,
++        u4_act<P> * act, int nu, int ncg, int n_tokens) {
++    const int u = blockIdx.x, token = blockIdx.y*8 + threadIdx.y;
++    float v[8]{};
++    if (token < n_tokens) {
++        const int off = u4_offset(threadIdx.x), head = 2*u + off/DA_D, d = off%DA_D;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            const int i = d + j%4 + (j/4)*32;
++            v[j] = da_combine(parts, meta, n_parts, head, token, i);
++            dst[(token*n_head + head)*DA_D + i] = v[j];
++        }
++    }
++    u4_store(v, nullptr, act, u, token, nu, ncg);
++}
++}
++
++bool ggml_cuda_dflash2_attn_supported(const ggml_tensor * dst) {
++    if (!GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
++        return false;
++    }
++    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3];
++    for (int i = 4; i < GGML_MAX_SRC; ++i) {
++        if (dst->src[i]) {
++            return false;
++        }
++    }
++    return m && q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && m->type == GGML_TYPE_F16 &&
++        q->ne[0] == DA_D && k->ne[0] == DA_D && v->ne[0] == DA_D && q->ne[1] <= DA_T && q->ne[2] == DA_H*k->ne[2] && v->ne[2] == k->ne[2] &&
++        q->ne[3] == 1 && k->ne[3] == 1 && m->ne[2]*m->ne[3] == 1 && k->ne[1] % DA_C == 0 && k->ne[1] <= 4096 && m->ne[0] == k->ne[1] &&
++        q->nb[0] == sizeof(float) && k->nb[0] == 2 && v->nb[0] == 2 && m->nb[0] == 2 && ggml_is_contiguous(dst) &&
++        ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f;
++}
++
++void ggml_cuda_dflash2_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mm) {
++    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3];
++    const int n_tokens = q->ne[1], n_head = q->ne[2], n_steps = k->ne[1]/DA_C, n_parts = std::min(DA_PARTS, n_steps);
++    ggml_cuda_pool_alloc<float> parts(ctx.pool(), (size_t) n_head*n_parts*DA_T*DA_D);
++    ggml_cuda_pool_alloc<float2> meta(ctx.pool(), (size_t) n_head*n_parts*DA_T);
++    const da_args args = {
++        (const char *) q->data, (int64_t) q->nb[1], (int64_t) q->nb[2],
++        (const char *) k->data, (int64_t) k->nb[1], (int64_t) k->nb[2],
++        (const char *) v->data, (int64_t) v->nb[1], (int64_t) v->nb[2],
++        (const char *) m->data, (int64_t) m->nb[1],
++        parts.get(), meta.get(), ggml_get_op_params_f32(dst, 0), n_tokens, n_steps, n_parts,
++    };
++    dflash2_attn_hip<<<dim3(n_parts, k->ne[2]), 128, 0, ctx.stream()>>>(args);
++    if (mm) {
++        const ggml_cuda_u4_source source = [&](void * act, int nu, int ncg, int n_groups) {
++            ggml_cuda_u4_dispatch(act, [&](auto * a, auto planes) {
++                dflash2_combine_quantize_hip<planes()><<<dim3(nu, n_groups), dim3(32,8), 0, ctx.stream()>>>(
++                    parts.get(), meta.get(), (float *) dst->data, n_parts, n_head, a, nu, ncg, n_tokens);
++            });
++        };
++        ggml_cuda_u4_mul_mat(ctx, mm, &source);
++    } else {
++        dflash2_combine_hip<<<dim3(n_head, n_tokens), DA_D, 0, ctx.stream()>>>(parts.get(), meta.get(), (float *) dst->data, n_parts, n_head);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++#else
+ // A block holds the 4 query heads of one K/V head (one warp each, 16 tokens = one MMA tile) and a part of the cache.
+ // Both matmuls then use the same 32 cells in shared memory, loaded one step ahead. A second kernel adds up the parts.
+ 
+@@ -336,3 +557,5 @@
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
++
++#endif
+diff -ruN orig/ggml/src/ggml-cuda/dflash2.cu src/ggml/src/ggml-cuda/dflash2.cu
+--- orig/ggml/src/ggml-cuda/dflash2.cu	2026-12-19 18:44:00.384647276 +0530
++++ src/ggml/src/ggml-cuda/dflash2.cu	2026-12-19 18:59:27.797293788 +0530
+@@ -1,7 +1,12 @@
+ #include "common-launch.cuh"
++#include "common-reduce.cuh"
+ #include "dflash2.cuh"
+ #include "u4-kernels.cuh"
+ #include "u4.cuh"
++#if defined(GGML_USE_HIP) && !defined(__grid_constant__)
++#define __grid_constant__
++#endif
++
+ 
+ #include <cmath>
+ #include <vector>
+@@ -48,14 +53,14 @@
+ static constexpr int DFLASH2_GROUP_P = 64;   // group size of ggml_cuda_u4_mul_mat_part
+ static constexpr int DFLASH2_MAX_GROUPS = 4096;
+ static constexpr int DFLASH2_REST    = 14;   // units of 256 columns that it leaves out
+-static constexpr int DFLASH2_MAX_K   = 16;
++static constexpr int DFLASH2_MAX_K   = 32;
+ static constexpr int DFLASH2_THREADS = 256;
+ 
+ using dflash2_best = u4_max;
+ 
+ static __device__ __forceinline__ dflash2_best dflash2_warp_max(dflash2_best b) {
+     for (int o = 16; o > 0; o >>= 1) {
+-        const dflash2_best c = { __shfl_xor_sync(0xffffffff, b.v, o), __shfl_xor_sync(0xffffffff, b.id, o) };
++        const dflash2_best c = { ggml_cuda_shfl_xor(b.v, o, 32), ggml_cuda_shfl_xor(b.id, o, 32) };
+         b = u4_greater(c, b) ? c : b;
+     }
+     return b;
+@@ -80,7 +85,7 @@
+ static __device__ __forceinline__ float dflash2_block_max(float v, float * tmp) {
+ #pragma unroll
+     for (int o = 16; o > 0; o >>= 1) {
+-        v = max(v, __shfl_xor_sync(0xffffffff, v, o));
++        v = max(v, ggml_cuda_shfl_xor(v, o, 32));
+     }
+     tmp[threadIdx.x/32] = v;
+     __syncthreads();
+@@ -122,12 +127,37 @@
+         }
+     }
+     __syncthreads();
+-    const int n   = min(n_list, DFLASH2_THREADS);
+     const int tid = threadIdx.x;
++    int n = min(n_list, DFLASH2_THREADS);
++    if (n_list > DFLASH2_THREADS) {
++        // A dense or tied group can overfill the bisection shortlist.
++        // Keep the best k per warp instead: the union still contains
++        // the global top k, and fits in the same shared scratch array.
++        uint32_t used = 0;
++        for (int i = 0; i < k; ++i) {
++            dflash2_best best = { -INFINITY, INT_MAX };
++            for (int j = 0; j < N; ++j) {
++                if (!(used & (uint32_t(1) << j)) && u4_greater(cur[j], best)) {
++                    best = cur[j];
++                }
++            }
++            best = dflash2_warp_max(best);
++            for (int j = 0; j < N; ++j) {
++                if (cur[j].id == best.id) {
++                    used |= uint32_t(1) << j;
++                }
++            }
++            if (tid%32 == 0) {
++                list[tid/32*k + i] = best;
++            }
++        }
++        __syncthreads();
++        n = DFLASH2_THREADS/32*k;
++    }
+     if (tid >= n && tid < k) {
+         out[tid] = { -INFINITY, 0 };
+     }
+-    if (tid < n) {
++    if (tid < n && list[tid].id != INT_MAX) {
+         int rank = 0;
+         for (int j = 0; j < n; ++j) {
+             rank += u4_greater(list[j], list[tid]);
+@@ -139,10 +169,11 @@
+     __syncthreads();
+ }
+ 
++template <int K_MAX>
+ static __global__ void dflash2_top_k(const float * logits, const dflash2_best * maxima, dflash2_best * top, const int n_vocab, const int n_groups, const int k) {
+     __shared__ dflash2_best list[DFLASH2_THREADS];
+     __shared__ int n_list;
+-    __shared__ dflash2_best sel[DFLASH2_MAX_K];
++    __shared__ dflash2_best sel[K_MAX];
+ 
+     const int t = blockIdx.x;
+     {
+@@ -158,9 +189,9 @@
+         dflash2_select(cur, sel, list, n_list, k);
+     }
+     {
+-        dflash2_best cur[DFLASH2_MAX_K];
++        dflash2_best cur[K_MAX];
+ #pragma unroll
+-        for (int i = 0; i < DFLASH2_MAX_K; ++i) {
++        for (int i = 0; i < K_MAX; ++i) {
+             cur[i] = { -INFINITY, INT_MAX };
+             if (i < k) {
+                 const int id = sel[i].id/DFLASH2_GROUP*DFLASH2_GROUP + threadIdx.x;
+@@ -212,8 +243,8 @@
+         }
+     }
+     for (int o = 16; o > 0; o >>= 1) {
+-        lo = min(lo, __shfl_xor_sync(0xffffffff, lo, o));
+-        hi = max(hi, __shfl_xor_sync(0xffffffff, hi, o));
++        lo = min(lo, ggml_cuda_shfl_xor(lo, o, 32));
++        hi = max(hi, ggml_cuda_shfl_xor(hi, o, 32));
+     }
+     range[0][tid/32] = lo;
+     range[1][tid/32] = hi;
+@@ -254,8 +285,8 @@
+     float scale[6];
+ 
+     ~dflash2_shortlist() {
+-        cudaFree(rows);
+-        cudaFree((void *) columns);
++        (void) cudaFree(rows);
++        (void) cudaFree((void *) columns);
+     }
+ };
+ 
+@@ -346,7 +377,7 @@
+     for (int j = 0; j < 6; ++j) {
+ #pragma unroll
+         for (int o = 16; o > 0; o >>= 1) {
+-            sum[j] += __shfl_xor_sync(0xffffffff, sum[j], o);
++            sum[j] += ggml_cuda_shfl_xor(sum[j], o, 32);
+         }
+         if (tid%32 == 0) {
+             part[tid/32][j] = sum[j];
+@@ -366,7 +397,12 @@
+ static __device__ __forceinline__ float dflash2_rest(const dflash2_rest_args & a, const int row, const float4 * x) {
+     const int lane = threadIdx.x%32, r = row%16;
+     const int64_t size = a.n_rows*a.nu, i0 = (int64_t) (row/16)*a.nu;
++#if defined(GGML_USE_HIP)
++    const int j = lane/8, word = lane/4%2, t = lane%4;
++    const uint32_t * xq = (const uint32_t *) a.w + i0*512 + (j*4 + word*2 + t/2)*32 + r*2 + t%2;
++#else
+     const uint32_t * xq = (const uint32_t *) a.w + (i0*128 + lane/8*32 + r%8*4 + lane%4)*4 + lane/4%2*2 + r/8;
++#endif
+     const half2    * xd = (const half2    *) (a.w + size*128) + i0*16 + r;
+     const uint8_t  * xm = (const uint8_t  *) (a.w + size*132) + i0*16 + r;
+ 
+@@ -392,7 +428,7 @@
+     }
+ #pragma unroll
+     for (int o = 16; o > 0; o >>= 1) {
+-        sum += __shfl_xor_sync(0xffffffff, sum, o);
++        sum += ggml_cuda_shfl_xor(sum, o, 32);
+     }
+     return sum;
+ }
+@@ -492,8 +528,12 @@
+     }
+ 
+     const auto load = [](const nv_bfloat16 * p, const float4 & g) {
++#if defined(GGML_USE_HIP)
++        const float2 a = { float(p[0]), float(p[1]) }, b = { float(p[2]), float(p[3]) };
++#else
+         const float2 a = __bfloat1622float2(((const nv_bfloat162 *) p)[0]);
+         const float2 b = __bfloat1622float2(((const nv_bfloat162 *) p)[1]);
++#endif
+         return make_float4(a.x*g.x, a.y*g.y, b.x*g.z, b.y*g.w);
+     };
+ #pragma unroll 4
+@@ -506,28 +546,97 @@
+     }
+     __syncthreads();
+ 
+-    if (tid >= k*k) {
++    for (int pair = tid; pair < k*k; pair += blockDim.x) {
++        const int i = pair/k;
++        const int j = pair%k;
++        float s = 0.0f;
++        for (int r = 0; r < rank/4; ++r) {
++            const float4 a = s_prev[i*(rank/4) + r];
++            const float4 b = s_next[r*k + j]; // the lanes of a warp read neighbors
++            s += a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
++        }
++        const dflash2_best c = top[t*k + j];
++        s += c.v;
++        row[k + pair] = cap > 0.0f ? cap*tanhf(s/cap) : s;
++        if (i == 0) {
++            row[j] = (float) c.id;
++        }
++    }
++}
++
++// For the 32-candidate, rank-256 Muse selector, storing both tables
++// as float would occupy 64 KiB of LDS and launch only one workgroup
++// per position. Split predecessors into groups and keep the successor
++// table in its native BF16 representation to increase parallelism.
++static constexpr int DFLASH2_PRED_PER_BLOCK = 4;
++static constexpr int DFLASH2_SCORE_THREADS = 128;
++
++static __device__ __forceinline__ float4 dflash2_bf16x4(uint64_t b) {
++    return make_float4(
++            __uint_as_float(uint32_t(b       & 0xffffu) << 16),
++            __uint_as_float(uint32_t(b >> 16 & 0xffffu) << 16),
++            __uint_as_float(uint32_t(b >> 32 & 0xffffu) << 16),
++            __uint_as_float(uint32_t(b >> 48) << 16));
++}
++
++static __global__ void dflash2_score_wide(
++        const dflash2_best * top, const float * gate, const nv_bfloat16 * prev, const nv_bfloat16 * next, const int * tokens, float * dst,
++        const int rank, const int k, const int block, const int n_out, const float cap) {
++    extern __shared__ float4 smem[];
++    float4 * s_prev = smem;
++    uint64_t * s_next = reinterpret_cast<uint64_t *>(smem + DFLASH2_PRED_PER_BLOCK*rank/4);
++    const int t = blockIdx.x, tid = threadIdx.x;
++    const int pred_beg = blockIdx.y*DFLASH2_PRED_PER_BLOCK;
++    float * row = dst + (int64_t) t*n_out;
++    if (t % block == 0) {
++        if (blockIdx.y == 0) {
++            for (int i = tid; i < k*(k + 1); i += blockDim.x) {
++                row[i] = 0.0f;
++            }
++        }
+         return;
+     }
+-    const int i = tid/k;
+-    const int j = tid%k;
+-    float s = 0.0f;
+-    for (int r = 0; r < rank/4; ++r) {
+-        const float4 a = s_prev[i*(rank/4) + r];
+-        const float4 b = s_next[r*k + j]; // the lanes of a warp read neighbors
+-        s += a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
+-    }
+-    const dflash2_best c = top[t*k + j];
+-    s += c.v;
+-    row[k + tid] = cap > 0.0f ? cap*tanhf(s/cap) : s;
+-    if (i == 0) {
+-        row[j] = (float) c.id;
++
++    for (int i = tid; i < DFLASH2_PRED_PER_BLOCK*rank/4; i += blockDim.x) {
++        const int j = pred_beg + i/(rank/4), r = i%(rank/4)*4;
++        if (j < k) {
++            const int p = t % block == 1 ? tokens[t - 1] : top[(t - 1)*k + j].id;
++            const float4 v = dflash2_bf16x4(*reinterpret_cast<const uint64_t *>(prev + (int64_t) p*rank + r));
++            const float4 g = *reinterpret_cast<const float4 *>(gate + t*rank + r);
++            s_prev[i] = make_float4(v.x*g.x, v.y*g.y, v.z*g.z, v.w*g.w);
++        }
++    }
++    for (int i = tid; i < k*rank/4; i += blockDim.x) {
++        const int j = i/(rank/4), r = i%(rank/4)*4;
++        s_next[r/4*k + j] = *reinterpret_cast<const uint64_t *>(next + (int64_t) top[t*k + j].id*rank + r);
++    }
++    __syncthreads();
++
++    for (int pair = tid; pair < DFLASH2_PRED_PER_BLOCK*k; pair += blockDim.x) {
++        const int i = pair/k, j = pair%k, pred = pred_beg + i;
++        if (pred >= k) {
++            continue;
++        }
++        float s = 0.0f;
++        for (int r = 0; r < rank/4; ++r) {
++            const float4 a = s_prev[i*(rank/4) + r];
++            const float4 b = dflash2_bf16x4(s_next[r*k + j]);
++            s += a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
++        }
++        const dflash2_best c = top[t*k + j];
++        s += c.v;
++        row[k + pred*k + j] = cap > 0.0f ? cap*tanhf(s/cap) : s;
++        if (pred == 0) {
++            row[j] = (float) c.id;
++        }
+     }
+ }
+ 
+ bool ggml_cuda_op_dflash2_lattice_supported(const ggml_tensor * dst) {
+     const int64_t k = ggml_get_op_params_i32(dst, 1);
+-    return k <= DFLASH2_MAX_K && k*dst->src[1]->ne[0] <= 4096 && dst->src[1]->ne[0] % 4 == 0 && dst->src[0]->ne[0] <= 1024*DFLASH2_GROUP;
++    const int64_t rank = dst->src[1]->ne[0], vocab = dst->src[0]->ne[0];
++    return k <= DFLASH2_MAX_K && rank <= 256 && rank%4 == 0 && k*rank <= 8192 &&
++        vocab > (k - 1)*DFLASH2_GROUP && vocab <= 1024*DFLASH2_GROUP;
+ }
+ 
+ void ggml_cuda_op_dflash2_lattice(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -585,11 +694,24 @@
+         ggml_cuda_pool_alloc<dflash2_best> maxima(ctx.pool(), n_total);
+         dflash2_group_max<<<std::min(512, (n_total + warps - 1)/warps), DFLASH2_THREADS, 0, ctx.stream()>>>(
+                 (const float *) logits->data, maxima.get(), n_vocab, n_groups, n_total);
+-        dflash2_top_k<<<n_tokens, DFLASH2_THREADS, 0, ctx.stream()>>>(
+-                (const float *) logits->data, maxima.get(), top.get(), n_vocab, n_groups, k);
++        if (k <= 16) {
++            dflash2_top_k<16><<<n_tokens, DFLASH2_THREADS, 0, ctx.stream()>>>(
++                    (const float *) logits->data, maxima.get(), top.get(), n_vocab, n_groups, k);
++        } else {
++            dflash2_top_k<DFLASH2_MAX_K><<<n_tokens, DFLASH2_THREADS, 0, ctx.stream()>>>(
++                    (const float *) logits->data, maxima.get(), top.get(), n_vocab, n_groups, k);
++        }
++    }
++    if (k*rank <= 4096) {
++        dflash2_score<<<n_tokens, DFLASH2_THREADS, 2*k*rank*sizeof(float), ctx.stream()>>>(
++                top.get(), (const float *) gate->data, (const nv_bfloat16 *) dst->src[2]->data, (const nv_bfloat16 *) dst->src[3]->data,
++                (const int *) dst->src[4]->data, (float *) dst->data, rank, k, block, (int) dst->ne[0], cap);
++    } else {
++        const size_t smem = rank*(DFLASH2_PRED_PER_BLOCK*sizeof(float) + k*sizeof(nv_bfloat16));
++        dflash2_score_wide<<<dim3(n_tokens, (k + DFLASH2_PRED_PER_BLOCK - 1)/DFLASH2_PRED_PER_BLOCK),
++                DFLASH2_SCORE_THREADS, smem, ctx.stream()>>>(
++                top.get(), (const float *) gate->data, (const nv_bfloat16 *) dst->src[2]->data, (const nv_bfloat16 *) dst->src[3]->data,
++                (const int *) dst->src[4]->data, (float *) dst->data, rank, k, block, (int) dst->ne[0], cap);
+     }
+-    dflash2_score<<<n_tokens, DFLASH2_THREADS, 2*k*rank*sizeof(float), ctx.stream()>>>(
+-            top.get(), (const float *) gate->data, (const nv_bfloat16 *) dst->src[2]->data, (const nv_bfloat16 *) dst->src[3]->data,
+-            (const int *) dst->src[4]->data, (float *) dst->data, rank, k, block, (int) dst->ne[0], cap);
+     CUDA_CHECK(cudaGetLastError());
+ }
+diff -ruN orig/ggml/src/ggml-cuda/dflash2-fuse.cu src/ggml/src/ggml-cuda/dflash2-fuse.cu
+--- orig/ggml/src/ggml-cuda/dflash2-fuse.cu	2026-12-19 18:44:00.384571201 +0530
++++ src/ggml/src/ggml-cuda/dflash2-fuse.cu	2026-12-19 18:39:40.545193507 +0530
+@@ -8,6 +8,10 @@
+ #include "ggml-lprof.h"
+ #include "u4-kernels.cuh"
+ #include "u4.cuh"
++#if defined(GGML_USE_HIP) && !defined(__grid_constant__)
++#define __grid_constant__
++#endif
++
+ 
+ #include <cstring>
+ 
+@@ -159,7 +163,7 @@
+         float sum = x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;
+ #pragma unroll
+         for (int o = 16; o > 0; o /= 2) {
+-            sum += __shfl_xor_sync(0xffffffff, sum, o);
++            sum += ggml_cuda_shfl_xor(sum, o, 32);
+         }
+         const float s = rsqrtf(sum/D2_HEAD + a.eps);
+         const float v[4] = { s*x.x*w.x, s*x.y*w.y, s*x.z*w.z, s*x.w*w.w };
+@@ -170,7 +174,7 @@
+             const float theta = a.freq_scale*(pos*powf(a.theta_scale, (float) (lane%16*4 + j)));
+             const float c  = cosf(theta)*a.attn_factor;
+             const float sn = sinf(theta)*a.attn_factor;
+-            const float o  = __shfl_xor_sync(0xffffffff, v[j], 16);
++            const float o  = ggml_cuda_shfl_xor(v[j], 16, 32);
+             y[j] = lane < 16 ? v[j]*c - o*sn : o*sn + v[j]*c;
+         }
+         x = make_float4(y[0], y[1], y[2], y[3]);
+diff -ruN orig/ggml/src/ggml-cuda/fattn.cu src/ggml/src/ggml-cuda/fattn.cu
+--- orig/ggml/src/ggml-cuda/fattn.cu	2026-12-19 18:44:00.384783106 +0530
++++ src/ggml/src/ggml-cuda/fattn.cu	2026-12-19 18:38:14.105438887 +0530
+@@ -1219,8 +1219,38 @@
+     return f16_extra.end - (uintptr_t) dst->data;
+ }
+ 
++#ifdef GGML_USE_HIP
++static bool muse_global_f16_attention(int device, const ggml_tensor * dst) {
++    const auto * q = dst->src[0];
++    const auto * k = dst->src[1];
++    const auto * v = dst->src[2];
++    const auto * mask = dst->src[3];
++    if (!q || !k || !v || !mask || !GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[device].cc) ||
++        q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
++        q->ne[0] != 128 || k->ne[0] != 128 || v->ne[0] != 128 || q->ne[2] != 32 || k->ne[2] != 2 ||
++        v->ne[2] != 2 || q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || k->ne[1] != v->ne[1] ||
++        k->ne[1] % 256 || k->ne[1] < 8192 || mask->type != GGML_TYPE_F16 || mask->ne[0] != k->ne[1]) {
++        return false;
++    }
++    for (int i = 4; i < GGML_MAX_SRC; ++i) {
++        if (dst->src[i] != nullptr) return false;
++    }
++    float max_bias, logit_softcap;
++    memcpy(&max_bias, dst->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, dst->op_params + 2, sizeof(float));
++    return max_bias == 0.0f && logit_softcap == 0.0f;
++}
++#endif
++
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
++#ifdef GGML_USE_HIP
++    static const bool wide_f16 = !getenv("MUSE_WIDE_F16") || atoi(getenv("MUSE_WIDE_F16")) != 0;
++    if (wide_f16 && muse_global_f16_attention(ctx.device, dst)) {
++        ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 16, GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
++        return;
++    }
++#endif
+     if ((ggml_draftopt() & 64) && ggml_cuda_dflash2_attn_supported(dst)) {
+         ggml_cuda_dflash2_attn(ctx, dst);
+         return;
+diff -ruN orig/ggml/src/ggml-cuda/fattn-mma-f16.cuh src/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+--- orig/ggml/src/ggml-cuda/fattn-mma-f16.cuh	2026-12-19 04:16:02.000000000 +0530
++++ src/ggml/src/ggml-cuda/fattn-mma-f16.cuh	2026-12-19 18:52:17.107562715 +0530
+@@ -10,6 +10,17 @@
+ 
+ using namespace ggml_cuda_mma;
+ 
++// Keep the Glimmer GQA16 Q tile in LDS without letting the compiler hoist
++// later WMMA operands over the current operation on discrete RDNA3.
++template <int DKQ, int DV, int ncols2, bool Q_in_reg>
++static __device__ __forceinline__ void muse_fattn_schedule_fence() {
++#if defined(RDNA3) && !defined(RDNA3_5)
++    if constexpr (DKQ == 128 && DV == 128 && ncols2 == 16 && !Q_in_reg) {
++        __builtin_amdgcn_sched_barrier(0);
++    }
++#endif
++}
++
+ // Config options for the MMA kernel.
+ // Should not affect results, only speed/register pressure/shared memory use.
+ struct fattn_mma_config {
+@@ -180,6 +191,8 @@
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 16,  64, 2,  32,  64,  64,  64, 1, true);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 32, 128, 2,  64,  64,  64,  64, 1, true);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 64, 128, 2,  64,  64,  64,  64, 1, true);
++    // GQA16 x eight queries, full-precision cache. The LDS Q tile avoids register spill.
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128,128, 256, 1,  32,  64,  64,  64, 1, false);
+ 
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128,  8,  64, 2,  32,  96,  64,  64, 1, true);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128, 16,  64, 2,  32,  96,  64,  64, 1, true);
+@@ -667,6 +680,7 @@
+                         mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], Q_B[0], K_A);
+ #endif // defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+                     }
++                    muse_fattn_schedule_fence<DKQ, DV, ncols2, Q_in_reg>();
+                 }
+             }
+         }
+@@ -1009,6 +1023,7 @@
+                     mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], B[k00/(np*T_A_VKQ::J)], A);
+ #endif // defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+                 }
++                muse_fattn_schedule_fence<DKQ, DV, ncols2, Q_in_reg>();
+             }
+         }
+ #else // Volta
+diff -ruN orig/ggml/src/ggml-cuda/smallops.cu src/ggml/src/ggml-cuda/smallops.cu
+--- orig/ggml/src/ggml-cuda/smallops.cu	2026-12-19 18:44:00.385397783 +0530
++++ src/ggml/src/ggml-cuda/smallops.cu	2026-12-19 18:41:56.861015686 +0530
+@@ -90,10 +90,13 @@
+     return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t);
+ }
+ 
++#if !defined(GGML_USE_HIP)
+ static bool so_is_hadamard(const ggml_tensor * t, const int n) {
+     return t && t->type == GGML_TYPE_F32 && ggml_get_op_params_i32(t, 1) == GGML_HINT_SRC0_IS_HADAMARD && t->src[0]->ne[0] == n && so_f32_cont(t->src[1]);
+ }
+ 
++#endif
++
+ static const ggml_tensor * so_other(const ggml_tensor * t, const ggml_tensor * a) {
+     return t->src[0] == a ? t->src[1] : t->src[0];
+ }
+@@ -102,6 +105,7 @@
+ // 1: attention inputs
+ //
+ 
++#if !defined(GGML_USE_HIP)
+ struct so_qkv {
+     const ggml_tensor * q, * k, * v;    // projections, F32
+     const ggml_tensor * wq, * wk;       // norm weights
+@@ -234,6 +238,8 @@
+     return true;
+ }
+ 
++#endif // !GGML_USE_HIP
++
+ //
+ // 4: norm -> add -> norm
+ //
+@@ -311,6 +317,7 @@
+ // attention
+ //
+ 
++#if !defined(GGML_USE_HIP)
+ // q/k norm -> ... -> attention -> gate (-> matmul of the output). Returns the last node or 0.
+ static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+     so_qkv qkv;
+@@ -388,6 +395,131 @@
+     return m.last;
+ }
+ 
++
++#else
++// F16 Q/K normalization and RoPE, plus both F16 cache writes. Keep the
++// stock HIP flash attention node, whose F16 tiling is already specialized.
++static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
++    so_matcher g{cgraph, i};
++    const ggml_tensor * q = nullptr, * k = nullptr, * wq = nullptr, * wk = nullptr;
++    ggml_tensor * q_out = nullptr, * k_out = nullptr;
++    ggml_tensor * rope_q = nullptr, * rope_k = nullptr;
++    float eps_q, eps_k;
++    const auto side = [&](const ggml_tensor * & x, const ggml_tensor * & w, ggml_tensor * & out,
++                          ggml_tensor * & rope, float & eps) {
++        const ggml_tensor * norm = g.next(GGML_OP_RMS_NORM);
++        ggml_tensor * mul = norm ? g.next(GGML_OP_MUL, norm) : nullptr;
++        if (!mul || (mul->src[0] != norm && mul->src[1] != norm)) {
++            return false;
++        }
++        x = norm->src[0];
++        w = so_other(mul, norm);
++        if (!so_f32_cont(x) || !so_f32_cont(w) || !so_f32_cont(mul) || !ggml_are_same_shape(x, mul) ||
++            x->ne[0] != 128 || x->ne[3] != 1 || w->ne[0] != 128 || ggml_nelements(w) != 128) {
++            return false;
++        }
++        eps = ggml_get_op_params_f32(norm, 0);
++        rope = g.next(GGML_OP_ROPE, mul);
++        out = rope ? rope : mul;
++        return so_f32_cont(out) && ggml_are_same_shape(out, x);
++    };
++    if (!side(q, wq, q_out, rope_q, eps_q) || !side(k, wk, k_out, rope_k, eps_k) ||
++        eps_q != eps_k || q->ne[1] != 32 || k->ne[1] != 2 || q->ne[2] != k->ne[2] ||
++        (rope_q == nullptr) != (rope_k == nullptr)) {
++        return 0;
++    }
++    so_rope_params rope = { nullptr, 0.0f, 1.0f, 1.0f };
++    if (rope_q) {
++        const int32_t * p = (const int32_t *) rope_q->op_params;
++        if (p[1] != 128 || p[2] != GGML_ROPE_TYPE_NORMAL || p[15] != 0 ||
++            ggml_get_op_params_f32(rope_q, 7) != 0.0f || rope_q->src[2] || rope_k->src[2] ||
++            rope_q->src[1] != rope_k->src[1] ||
++            rope_q->src[1]->type != GGML_TYPE_I32 || !ggml_is_contiguous(rope_q->src[1]) ||
++            memcmp(rope_q->op_params, rope_k->op_params, sizeof(rope_q->op_params)) != 0) {
++            return 0;
++        }
++        rope.pos = (const int32_t *) rope_q->src[1]->data;
++        rope.theta_scale = powf(ggml_get_op_params_f32(rope_q, 5), -2.0f/128);
++        rope.freq_scale = ggml_get_op_params_f32(rope_q, 6);
++        rope.attn_factor = ggml_get_op_params_f32(rope_q, 8);
++    }
++    const ggml_tensor * k_set = g.next(GGML_OP_SET_ROWS, k_out);
++    const ggml_tensor * v_set = k_set ? g.next(GGML_OP_SET_ROWS) : nullptr;
++    if (!v_set) {
++        return 0;
++    }
++    const ggml_tensor * v = so_matcher::root(v_set->src[0]);
++    const int64_t n_rows = q->ne[2];
++    if (!so_f32_cont(v) || ggml_nelements(v) != n_rows*256 || so_matcher::root(k_set->src[0]) != k_out ||
++        !g.elidable(i, { q_out }) || !so_disjoint(q_out, { q, k, v, wq, wk }, q)) {
++        return 0;
++    }
++    for (const ggml_tensor * s : { k_set, v_set }) {
++        if (s->type != GGML_TYPE_F16 || s->ne[0] != 256 || s->ne[2] != 1 || s->ne[3] != 1 ||
++            s->nb[1] != 256*sizeof(half) || !ggml_is_contiguous(s->src[0]) || s->src[0]->ne[0] != 256 ||
++            s->src[0]->ne[1] != n_rows || s->src[1]->type != GGML_TYPE_I64 ||
++            s->src[1]->ne[0] != n_rows || !ggml_is_contiguous(s->src[1]) ||
++            !so_disjoint(s, { q, k, v, wq, wk, q_out, k_set->src[1], v_set->src[1],
++                rope_q ? rope_q->src[1] : nullptr })) {
++            return 0;
++        }
++    }
++    if (ggml_cuda_tensors_overlap(k_set, v_set) || n_rows > INT_MAX/36 ||
++        !so_disjoint(q_out, { k_set->src[1], v_set->src[1], rope_q ? rope_q->src[1] : nullptr })) {
++        return 0;
++    }
++    for (const ggml_tensor * t : { q, k, v, wq, wk, (const ggml_tensor *) q_out }) {
++        if ((uintptr_t) t->data % 16 != 0) {
++            return 0;
++        }
++    }
++    constexpr int block = 256;
++    const int n_vec = (int) n_rows*36;
++    smallops_f16_qkv<<<(n_vec + 7)/8, block, 0, ctx.stream()>>>(
++        (const float4 *) q->data, (const float4 *) k->data, (const float4 *) v->data,
++        (const float4 *) wq->data, (const float4 *) wk->data, (float4 *) q_out->data,
++        (half2 *) k_set->data, (half2 *) v_set->data, (const int64_t *) k_set->src[1]->data,
++        (const int64_t *) v_set->src[1]->data, rope, eps_q, n_vec);
++    CUDA_CHECK(cudaGetLastError());
++    if (getenv("SMALLOPS_TRACE")) {
++        fprintf(stderr, "smallops: fused F16 QKV, rows %lld\n", (long long) n_rows);
++    }
++    return g.at[g.n - 1];
++}
++
++static int so_fuse_gate(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
++    so_matcher g{cgraph, i};
++    ggml_tensor * sig = g.next(GGML_OP_UNARY);
++    ggml_tensor * mul = sig ? g.next(GGML_OP_MUL, sig) : nullptr;
++    if (!mul || (mul->src[0] != sig && mul->src[1] != sig) || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || !so_f32_cont(sig->src[0]) ||
++        !so_f32_cont(mul) || !g.elidable(i, { mul })) {
++        return 0;
++    }
++    const ggml_tensor * x = so_other(mul, sig);
++    if (!so_f32_cont(x) || !ggml_are_same_shape(x, mul) || !ggml_are_same_shape(sig->src[0], mul)) {
++        return 0;
++    }
++    if ((uintptr_t) x->data % 16 != 0 || (uintptr_t) sig->src[0]->data % 16 != 0) {
++        return 0;
++    }
++    ggml_cuda_u4_plan plan;
++    if (!so_plan_weights(cgraph, g.at[g.n - 1], mul, plan)) {
++        return 0;
++    }
++    ggml_cuda_pool_alloc<char> act(ctx.pool(), ggml_cuda_u4_act_size(plan));
++    const ggml_cuda_kernel_launch_params params(dim3((plan.nu*plan.ncol + 7)/8), dim3(32, 8), 0, ctx.stream());
++    ggml_cuda_u4_dispatch(act.ptr, [&](auto * a, auto planes) {
++        ggml_cuda_kernel_launch(smallops_gate_u4<planes()>, params,
++            (const float *) x->data, (const float *) sig->src[0]->data, plan.lora_a, a, plan.nu, plan.ncol, plan.ncg);
++    });
++    ggml_cuda_u4_launch(ctx, plan, act.ptr);
++    if (getenv("SMALLOPS_TRACE")) {
++        fprintf(stderr, "smallops: fused U4 gate, rows %d\n", plan.ncol);
++    }
++    return plan.last - i;
++}
++#endif // GGML_USE_HIP
++
+ static int so_fuse_norms(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+     so_norms m;
+     if (!so_match_norms(cgraph, i, m)) {
+@@ -462,6 +594,11 @@
+ 
+ int ggml_cuda_try_fuse_smallops(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
+     const int mode = ggml_cuda_smallops_mode();
++#if defined(GGML_USE_HIP)
++    if (ggml_cuda_info().devices[ctx.device].warp_size != 32) {
++        return 0;
++    }
++#endif
+     switch (cgraph->nodes[i]->op) {
+         case GGML_OP_RMS_NORM:
+             if ((mode & 3) == 3) {
+@@ -470,6 +607,10 @@
+                 }
+             }
+             return mode & 4 ? so_fuse_norms(ctx, cgraph, i) : 0;
++#if defined(GGML_USE_HIP)
++        case GGML_OP_UNARY:
++            return (mode & 3) == 3 ? so_fuse_gate(ctx, cgraph, i) : 0;
++#endif
+         case GGML_OP_SCALE:
+             return mode & 8 ? so_fuse_softcap(ctx, cgraph, i) : 0;
+         default:
+diff -ruN orig/ggml/src/ggml-cuda/smallops-fattn.cuh src/ggml/src/ggml-cuda/smallops-fattn.cuh
+--- orig/ggml/src/ggml-cuda/smallops-fattn.cuh	2026-12-19 18:44:00.385282190 +0530
++++ src/ggml/src/ggml-cuda/smallops-fattn.cuh	2026-12-19 18:37:35.543321577 +0530
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#if !defined(GGML_USE_HIP)
++
+ // Flash attention on a q8_0 KV cache: 2 K/V heads per row of 256 values, 16 query heads per K/V head, head size 128.
+ // The cache is read as q8_0 (no separate pass to f16), one warp owns one query row with its 16 heads.
+ // A block handles W query rows on one chunk of the cache and writes partial sums, smallops_attn_combine adds them up.
+@@ -397,3 +399,5 @@
+     const int blocks = groups*n_batches >= 480 ? 160 : 80;
+     return std::max(1, std::min(n_batches, blocks/groups));
+ }
++
++#endif // !GGML_USE_HIP
+diff -ruN orig/ggml/src/ggml-cuda/smallops-kernels.cuh src/ggml/src/ggml-cuda/smallops-kernels.cuh
+--- orig/ggml/src/ggml-cuda/smallops-kernels.cuh	2026-12-19 18:44:00.385310616 +0530
++++ src/ggml/src/ggml-cuda/smallops-kernels.cuh	2026-12-19 18:39:10.039738128 +0530
+@@ -10,6 +10,7 @@
+     float attn_factor;
+ };
+ 
++#if !defined(GGML_USE_HIP)
+ // x -> one q8_0 head row of 4 blocks, thread l holds the values 4*l .. 4*l + 3, same bits as quantize_f32_q8_0_block
+ static __device__ __forceinline__ void so_store_q8_0(const float * x, char * dst, const int lane) {
+     float amax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+@@ -119,6 +120,96 @@
+     }
+ }
+ 
++
++#else
++// The F16 cache contains the unrotated (apart from the model's RoPE) K/V
++// values. Fuse projections' QK normalization, RoPE and the cache stores
++// without introducing an extra cache or activation quantization.
++__launch_bounds__(256, 1)
++static __global__ void smallops_f16_qkv(
++        const float4 * q, const float4 * k, const float4 * v,
++        const float4 * wq, const float4 * wk, float4 * q_out,
++        half2 * k_cache, half2 * v_cache, const int64_t * k_idxs, const int64_t * v_idxs,
++        const so_rope_params rope, const float eps, const int n_vec) {
++    constexpr int d = 128;
++    constexpr int n_q = 32;
++    constexpr int n_kv = 2;
++    constexpr int n_heads = n_q + 2*n_kv;
++    const int lane = threadIdx.x % 32;
++    const int i = blockIdx.x*8 + threadIdx.x/32;
++    if (i >= n_vec) {
++        return;
++    }
++    const int row = i / n_heads;
++    const int h = i % n_heads;
++    const bool is_v = h >= n_q + n_kv;
++    const bool is_k = h >= n_q && !is_v;
++    const int head = is_v ? h - n_q - n_kv : is_k ? h - n_q : h;
++    const float4 value = (is_v ? v : is_k ? k : q)[(row*(is_v || is_k ? n_kv : n_q) + head)*32 + lane];
++    float x[4] = { value.x, value.y, value.z, value.w };
++    if (!is_v) {
++        const float4 w = (is_k ? wk : wq)[lane];
++        float sum = x[0]*x[0] + x[1]*x[1] + x[2]*x[2] + x[3]*x[3];
++        for (int o = 16; o > 0; o /= 2) {
++            sum += ggml_cuda_shfl_xor(sum, o, 32);
++        }
++        const float s = rsqrtf(sum/d + eps);
++        x[0] = s*x[0]*w.x;
++        x[1] = s*x[1]*w.y;
++        x[2] = s*x[2]*w.z;
++        x[3] = s*x[3]*w.w;
++        if (rope.pos) {
++#pragma unroll
++            for (int j = 0; j < 4; j += 2) {
++                const float theta = rope.freq_scale*(rope.pos[row]*powf(rope.theta_scale, (float) (2*lane + j/2)));
++                const float c = cosf(theta)*rope.attn_factor;
++                const float sn = sinf(theta)*rope.attn_factor;
++                const float x0 = x[j], x1 = x[j + 1];
++                x[j] = x0*c - x1*sn;
++                x[j + 1] = x0*sn + x1*c;
++            }
++        }
++    }
++    if (is_k || is_v) {
++        const int64_t idx = (is_v ? v_idxs : k_idxs)[row];
++        half2 * dst = (is_v ? v_cache : k_cache) + idx*(n_kv*d/2) + head*(d/2) + 2*lane;
++        dst[0] = __floats2half2_rn(x[0], x[1]);
++        dst[1] = __floats2half2_rn(x[2], x[3]);
++    } else {
++        q_out[(row*n_q + head)*32 + lane] = make_float4(x[0], x[1], x[2], x[3]);
++    }
++}
++
++// The gate is computed once and fed directly into the compact matmul's
++// activation layout, so there is no intermediate F32 gated tensor.
++template <int P>
++__launch_bounds__(256, 1)
++static __global__ void smallops_gate_u4(const float * x, const float * gate, const float * lora_a,
++        u4_act<P> * act, const int nu, const int ncol, const int ncg) {
++    const int lane = threadIdx.x;
++    const int i = blockIdx.x*8 + threadIdx.y;
++    const int u = i % nu;
++    const int row = i / nu;
++    if (row >= ncol) {
++        return;
++    }
++    const int off = u*256 + u4_offset(lane);
++    float v[8];
++#pragma unroll
++    for (int j = 0; j < 2; ++j) {
++        const float4 a = *(const float4 *) (x + row*nu*256 + off + 32*j);
++        const float4 g = *(const float4 *) (gate + row*nu*256 + off + 32*j);
++        const float f[4] = { a.x, a.y, a.z, a.w };
++        const float q[4] = { g.x, g.y, g.z, g.w };
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            v[j*4 + k] = f[k] * (1.0f/(1.0f + expf(-q[k])));
++        }
++    }
++    u4_quant(v, 1.0f, lora_a ? lora_a + u*256 : nullptr, act[u*ncg + row/8], row%8);
++}
++#endif // GGML_USE_HIP
++
+ // dst = tanh(x*s1*s2)*s3: logit scale and soft cap of the output
+ static __global__ void smallops_softcap(const float4 * x, float4 * dst, const float s1, const float s2, const float s3, const int n4) {
+     const int i = blockIdx.x*blockDim.x + threadIdx.x;
+@@ -181,7 +272,12 @@
+ template <int P>
+ static __global__ void __launch_bounds__(1024) smallops_norm_add_norm_u4(
+         const float * x, const float * w1, const float * res, const float * w2, float * sum, u4_act<P> * act,
+-        const float eps1, const float eps2, const int nu, const int ncg, const int n_rows, const __grid_constant__ u4_first first) {
++        const float eps1, const float eps2, const int nu, const int ncg, const int n_rows,
++#if defined(GGML_USE_HIP)
++        const u4_first first) {
++#else
++        const __grid_constant__ u4_first first) {
++#endif
+     const int lane = threadIdx.x, u = threadIdx.y, row = blockIdx.x;
+     if (row >= n_rows) {
+         u4_prefetch(first, ((row - n_rows)*nu + u)*32 + lane);
+@@ -229,6 +325,7 @@
+     u4_quant(a, s2, nullptr, act[u*ncg + row/8], row%8);
+ }
+ 
++#if !defined(GGML_USE_HIP)
+ // smallops_attn_combine for a matmul with Q4_U weights that reads the result: one warp per head, then one per unit of 256 values = 2 heads
+ template <int P>
+ __launch_bounds__(256, 1)
+@@ -252,3 +349,5 @@
+         u4_quant(v, 1.0f, lora_a ? lora_a + u*256 : nullptr, act[u*ncg + row/8], row%8);
+     }
+ }
++
++#endif // !GGML_USE_HIP
+diff -ruN orig/ggml/src/ggml-cuda/smallops-topk.cu src/ggml/src/ggml-cuda/smallops-topk.cu
+--- orig/ggml/src/ggml-cuda/smallops-topk.cu	2026-12-19 18:44:00.385360154 +0530
++++ src/ggml/src/ggml-cuda/smallops-topk.cu	2026-12-19 18:42:43.398444568 +0530
+@@ -1,4 +1,5 @@
+ #include "smallops.cuh"
++#include "common-reduce.cuh"
+ #include "ggml-backend-impl.h"
+ 
+ // The SMALLOPS_TOP_K largest logits of each row in the order (logit descending, id ascending), and a copy of all rows.
+@@ -46,8 +47,8 @@
+         // at least K threads reach lo, less than K reach hi or it is the maximum
+         float lo = top, hi = top;
+         for (int o = 16; o > 0; o /= 2) {
+-            lo = fminf(lo, __shfl_xor_sync(0xFFFFFFFF, lo, o));
+-            hi = fmaxf(hi, __shfl_xor_sync(0xFFFFFFFF, hi, o));
++            lo = fminf(lo, ggml_cuda_shfl_xor(lo, o, 32));
++            hi = fmaxf(hi, ggml_cuda_shfl_xor(hi, o, 32));
+         }
+         val[tid/32]      = lo;
+         val[tid/32 + 32] = hi;
+@@ -55,8 +56,8 @@
+         lo = val[lane];
+         hi = val[lane + 32];
+         for (int o = 16; o > 0; o /= 2) {
+-            lo = fminf(lo, __shfl_xor_sync(0xFFFFFFFF, lo, o));
+-            hi = fmaxf(hi, __shfl_xor_sync(0xFFFFFFFF, hi, o));
++            lo = fminf(lo, ggml_cuda_shfl_xor(lo, o, 32));
++            hi = fmaxf(hi, ggml_cuda_shfl_xor(hi, o, 32));
+         }
+         for (int i = 0; i < 12; ++i) {
+             const float mid = 0.5f*(lo + hi);
+@@ -121,6 +122,17 @@
+     parts += blockIdx.x*SO_PARTS;
+     out   += blockIdx.x;
+ 
++    // A missing part forces the entire row onto the lossless full-row path.
++    // Do not read undefined part data in this case.
++    for (int p = 0; p < SO_PARTS; ++p) {
++        if (parts[p].n < 0) {
++            if (tid == 0) {
++                out->n = -1;
++            }
++            return;
++        }
++    }
++
+     const float v = parts[tid/K].logit[tid%K];
+     const int   k = parts[tid/K].id   [tid%K];
+     val[tid] = v;
+@@ -146,11 +158,7 @@
+         out->logit[rank] = v;
+     }
+     if (tid == 0) {
+-        int n = K;
+-        for (int p = 0; p < SO_PARTS; ++p) {
+-            n = min(n, parts[p].n);
+-        }
+-        out->n = n;
++        out->n = K;
+     }
+ }
+ 
+diff -ruN orig/ggml/src/ggml-cuda/u4.cu src/ggml/src/ggml-cuda/u4.cu
+--- orig/ggml/src/ggml-cuda/u4.cu	2026-12-19 18:44:00.385565959 +0530
++++ src/ggml/src/ggml-cuda/u4.cu	2026-12-19 18:50:07.837719181 +0530
+@@ -1,5 +1,8 @@
+ #include "u4.cuh"
+ #include "u4-kernels.cuh"
++#if defined(GGML_USE_HIP)
++#include "mm.cuh"
++#endif
+ 
+ #include <algorithm>
+ 
+@@ -8,7 +11,13 @@
+     const int tile = blockIdx.x, col = blockIdx.y, i = threadIdx.x;
+     const int j = i/64, hi = (i/32)%2, k = i%32;
+     const int64_t    size = (int64_t) tiles*nu*16;
++#if defined(GGML_USE_HIP)
++    const int t = (k%16)/4, word = k/16;
++    const int strip = j*4 + word*2 + t/2;
++    const uint8_t * xq = (const uint8_t *) w + ((int64_t) tile*nu*512 + strip*32 + t%2)*4 + k%4;
++#else
+     const uint8_t  * xq = (const uint8_t *) w + ((int64_t) tile*nu*128 + j*32 + (k%16)/4)*16 + (k/16)*8 + k%4;
++#endif
+     const half2    * xd = (const half2   *) (w + size*128) + (int64_t) tile*nu*16;
+     const uint8_t  * xm = (const uint8_t *) (w + size*132) + (int64_t) tile*nu*16;
+ 
+@@ -17,7 +26,11 @@
+         const float xi = x[col*stride + u*256 + i];
+ #pragma unroll
+         for (int r = 0; r < 16; r++) {
++#if defined(GGML_USE_HIP)
++            const int   q  = ((xq[(int64_t) u*2048 + r*8] >> 4*hi) & 15) ^ 8;
++#else
+             const int   q  = ((xq[(int64_t) u*2048 + (r%8)*64 + (r/8)*4] >> 4*hi) & 15) ^ 8;
++#endif
+             const half2 dm = xd[u*16 + r];
+             const float y  = fmaf(__low2float(dm), (float) q, -__high2float(dm)*(float) xm[u*16 + r])*xi - comp[r];
+             const float t  = sum[r] + y;
+@@ -39,10 +52,73 @@
+     }
+ }
+ 
++#if defined(GGML_USE_HIP)
++// Restore exact Q4_K bytes for the existing large-batch matrix kernels.
++// Keeping only the compact representation resident avoids an additional copy
++// of the model. One pooled temporary tensor is enough for a wide prompt batch.
++static __global__ void u4_unpack_q4k(const char * w, block_q4_K * x, int nu, int tiles) {
++    const int64_t unit = blockIdx.x, tile = unit/nu, u = unit%nu;
++    const int row = threadIdx.x%16, strip = threadIdx.x/16;
++    const int64_t nblocks = (int64_t) tiles*16*nu;
++    const uint2 * q = reinterpret_cast<const uint2 *>(w) + unit*256 + strip*16 + row;
++    const uint2 v = *q;
++    block_q4_K * b = x + (tile*16 + row)*nu + u;
++    const int j = strip/4, word = (strip%4)/2, t = 2*(strip%2);
++    uint32_t * qs = reinterpret_cast<uint32_t *>(b->qs);
++    qs[j*8 + word*4 + t] = v.x ^ 0x88888888u;
++    qs[j*8 + word*4 + t + 1] = v.y ^ 0x88888888u;
++    if (strip == 0) {
++        const uint32_t * d = reinterpret_cast<const uint32_t *>(w + nblocks*128);
++        const int m = reinterpret_cast<const uint8_t *>(w + nblocks*132)[unit*16 + row];
++        *reinterpret_cast<uint32_t *>(b) = d[unit*16 + row];
++        uint32_t * s = reinterpret_cast<uint32_t *>(b->scales);
++        constexpr uint32_t repeat = 0x01010101u;
++        s[0] = repeat;
++        s[1] = repeat*((m >> 4)*64 + m);
++        s[2] = repeat*((m & 15)*16 + 1);
++    }
++}
++
++static bool u4_wide_prefill(const ggml_tensor * x) {
++    static const int threshold = [] {
++        const char * env = getenv("GGML_HIP_U4_PREFILL");
++        return env ? atoi(env) : 128;
++    }();
++    return threshold > 0 && ggml_nrows(x) >= threshold;
++}
++
++static void u4_prefill_q4k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * w = dst->src[0];
++    const int nu = w->ne[0]/256, tiles = w->ne[1]/16;
++    ggml_cuda_pool_alloc<block_q4_K> tmp(ctx.pool(), (size_t) tiles*16*nu);
++    u4_unpack_q4k<<<(int64_t) tiles*nu, 256, 0, ctx.stream()>>>(
++        static_cast<const char *>(w->data), tmp.get(), nu, tiles);
++    CUDA_CHECK(cudaGetLastError());
++
++    ggml_tensor expanded = *w;
++    expanded.type = GGML_TYPE_Q4_K;
++    expanded.data = tmp.get();
++    expanded.nb[0] = sizeof(block_q4_K);
++    expanded.nb[1] = (size_t) nu*sizeof(block_q4_K);
++    expanded.nb[2] = expanded.nb[1]*expanded.ne[1];
++    expanded.nb[3] = expanded.nb[2]*expanded.ne[2];
++    ggml_tensor out = *dst;
++    out.src[0] = &expanded;
++    ggml_cuda_op_mul_mat(ctx, &out);
++}
++#endif
++
+ int ggml_cuda_u4_planes() {
+     static const int planes = [] {
+         const char * env = getenv("GGML_CUDA_U4_BITS");
++#if defined(GGML_USE_HIP)
++        if (env != nullptr && std::strcmp(env, "fp16") == 0) {
++            return 2;
++        }
++        return env != nullptr && atoi(env) == 12 ? 3 : 4;
++#else
+         return env != nullptr && atoi(env) == 16 ? 4 : 3;
++#endif
+     }();
+     return planes;
+ }
+@@ -61,19 +137,47 @@
+     static const u4_kernel<P> k = [] {
+         u4_kernel<P> r = { u4_mul_mat<P, ncg, nt, nw, nv, clamp, swiglu, lora, part>, ncg, (swiglu ? nt/2 : nt)*nv, nw*nv,
+             std::max(1, (nw - 1)*nv*nt*ncg*4*32)*(int) sizeof(float) };
++#if !defined(GGML_USE_HIP)
+         CUDA_CHECK(cudaFuncSetAttribute(r.fn, cudaFuncAttributeMaxDynamicSharedMemorySize, r.nbytes_shared));
++#endif
+         return r;
+     }();
+     return k;
+ }
+ 
+ static int u4_ncg(const int ncol, const bool swiglu) {
++#if defined(GGML_USE_HIP)
++    (void) swiglu;
++    return ncol <= 8 ? 1 : ncol <= 16 ? 2 : 4;
++#else
+     return ncol <= 32 ? (ncol + 7)/8 : swiglu || ggml_cuda_u4_planes() == 3 ? 4 : 8;
++#endif
+ }
+ 
+ // fastest configurations on an RTX 3090
+ template <int P>
+ static u4_kernel<P> u4_select(const int ncol, const bool swiglu, const bool lora) {
++#if defined(GGML_USE_HIP)
++    if (swiglu) {
++        switch (u4_ncg(ncol, swiglu)) {
++            case 1:  return u4_get_kernel<P, 1, 2, 8, 1, false, true, false>();
++            case 2:  return u4_get_kernel<P, 2, 2, 8, 1, false, true, false>();
++            default: return u4_get_kernel<P, 4, 2, 4, 1, false, true, false>();
++        }
++    }
++    if (lora) {
++        switch (u4_ncg(ncol, swiglu)) {
++            case 1:  return u4_get_kernel<P, 1, 1, 8, 1, false, false, true>();
++            case 2:  return u4_get_kernel<P, 2, 1, 8, 1, false, false, true>();
++            default: return u4_get_kernel<P, 4, 1, 8, 1, false, false, true>();
++        }
++    }
++    switch (u4_ncg(ncol, swiglu)) {
++        case 1:  return u4_get_kernel<P, 1, 1, 8, 1, false, false, false>();
++        case 2:  return u4_get_kernel<P, 2, 1, 8, 1, false, false, false>();
++        default: return u4_get_kernel<P, 4, 1, 8, 1, false, false, false>();
++    }
++#else
+     constexpr bool p3 = P == 3;
+     if (swiglu) {
+         switch (u4_ncg(ncol, swiglu)) {
+@@ -108,6 +212,7 @@
+             [[fallthrough]];
+         default: return u4_get_kernel<P, p3 ? 4 : 8, p3 ? 3 : 2, p3 ? 1 : 2, p3 ? 4 : 2, p3, false, false>();
+     }
++#endif
+ }
+ 
+ template <int P>
+@@ -147,7 +252,12 @@
+     for (int i = 0; i < plan.mats.n; ++i) {
+         f.tiles += plan.mats.tiles[i];
+     }
++#if defined(GGML_USE_HIP)
++    (void) limit;
++    f.tiles = 0;
++#else
+     f.tiles = std::min(f.tiles, limit/(2*f.units));
++#endif
+     lines   = f.tiles*f.units*(2048/U4_LINE);
+     return f;
+ }
+@@ -201,6 +311,12 @@
+         CUDA_CHECK(cudaGetLastError());
+         return;
+     }
++#if defined(GGML_USE_HIP)
++    if (!source && u4_wide_prefill(dst->src[1])) {
++        u4_prefill_q4k(ctx, dst);
++        return;
++    }
++#endif
+     ggml_cuda_u4_plan plan;
+     u4_add(plan.mats, dst, dst);
+     u4_set_x(plan, dst->src[1]);
+@@ -264,6 +380,11 @@
+     if (!ggml_cuda_u4_is_mm(mm) || !u4_fusion_enabled()) {
+         return false;
+     }
++#if defined(GGML_USE_HIP)
++    if (u4_wide_prefill(mm->src[1])) {
++        return false;
++    }
++#endif
+     u4_mats & mats = plan.mats;
+ 
+     const ggml_op ops_glu[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU };
+diff -ruN orig/ggml/src/ggml-cuda/u4.cuh src/ggml/src/ggml-cuda/u4.cuh
+--- orig/ggml/src/ggml-cuda/u4.cuh	2026-12-19 18:44:00.385631000 +0530
++++ src/ggml/src/ggml-cuda/u4.cuh	2026-12-19 18:46:23.643338738 +0530
+@@ -55,6 +55,12 @@
+ // calls fn(act, P) with the type of the activations in use
+ template <typename F>
+ static void ggml_cuda_u4_dispatch(const void * act, F fn) {
++#if defined(GGML_USE_HIP)
++    if (ggml_cuda_u4_planes() == 2) {
++        fn((u4_act<2> *) act, std::integral_constant<int, 2>());
++        return;
++    }
++#endif
+     if (ggml_cuda_u4_planes() == 3) {
+         fn((u4_act<3> *) act, std::integral_constant<int, 3>());
+     } else {
+diff -ruN orig/ggml/src/ggml-cuda/u4-kernels.cuh src/ggml/src/ggml-cuda/u4-kernels.cuh
+--- orig/ggml/src/ggml-cuda/u4-kernels.cuh	2026-12-19 18:44:00.385501983 +0530
++++ src/ggml/src/ggml-cuda/u4-kernels.cuh	2026-12-19 18:50:07.836849323 +0530
+@@ -6,16 +6,31 @@
+ // Rounding noise: at 12 bits its variance is at most 8*(127/2047)^2 = 3% of that of q8_0 activations (a scale per 32 values, 8 bits),
+ // whatever the activations are, because the largest value of a unit is also the largest of one of its 8 blocks.
+ 
++#if defined(GGML_USE_HIP)
++#include <hip/hip_fp16.h>
++#include <hip/hip_runtime.h>
++#else
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
++#endif
+ #include <cstdint>
++#include <type_traits>
+ 
+ static constexpr int U4_MAX_MATS = 10;
++#if defined(GGML_USE_HIP)
++static constexpr uint64_t U4_FULL_MASK = 0xffffffff;
++#else
++static constexpr uint32_t U4_FULL_MASK = 0xffffffff;
++#endif
+ 
+ // 256 values of 8 columns as P nibble planes
+ template <int P>
+ struct u4_act {
++#if defined(GGML_USE_HIP)
++    int4   q[2][16][8]; // two byte operands, K16 strip, column
++#else
+     int4   q[P][2][32]; // B fragments: plane, values 0-127 or 128-255, lane
++#endif
+     float4 s[4];        // lane % 4, for the columns 2t and 2t + 1: both scales, both sums of the values
+     float2 la[4];       // and the dot products with the LoRA A vector
+ };
+@@ -65,7 +80,7 @@
+ static __device__ __forceinline__ float u4_lane_sum(float x) {
+ #pragma unroll
+     for (int o = N; o < 32; o <<= 1) {
+-        x += __shfl_xor_sync(0xFFFFFFFF, x, o);
++        x += __shfl_xor_sync(U4_FULL_MASK, x, o);
+     }
+     return x;
+ }
+@@ -86,8 +101,41 @@
+     }
+ #pragma unroll
+     for (int o = 16; o > 0; o >>= 1) {
+-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, o));
++        amax = fmaxf(amax, __shfl_xor_sync(U4_FULL_MASK, amax, o));
+     }
++#if defined(GGML_USE_HIP)
++    if constexpr (P == 2) {
++        // W4A16 experimental path. The common per-unit magnitude guards
++        // against FP16 overflow; scales remain FP32 and weights are exact.
++        const float inv = amax > 0 ? 1.0f/amax : 0.0f;
++        float sum = 0.0f;
++        const int strip = j*4 + word*2 + t/2;
++        half * dst = reinterpret_cast<half *>(&y.q[t%2][strip][n]);
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const half a = __float2half_rn(v[i]*inv);
++            dst[i] = a;
++            sum += __half2float(a);
++        }
++        if (lora_a) {
++            const float4 a = *(const float4 *) (lora_a + u4_offset(lane));
++            const float4 b = *(const float4 *) (lora_a + u4_offset(lane) + 32);
++            la = v[0]*a.x + v[1]*a.y + v[2]*a.z + v[3]*a.w + v[4]*b.x + v[5]*b.y + v[6]*b.z + v[7]*b.w;
++        }
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            sum += __shfl_xor_sync(U4_FULL_MASK, sum, o);
++            la  += __shfl_xor_sync(U4_FULL_MASK, la, o);
++        }
++        if (lane == 0) {
++            float * s01 = (float *) &y.s[n/2] + n%2;
++            s01[0] = scale*amax;
++            s01[2] = scale*amax*sum;
++            ((float *) y.la)[n] = scale*la;
++        }
++        return;
++    }
++#endif
+     constexpr float qmax = (1 << (4*P - 1)) - 1;
+     const float s = amax/qmax, is = amax > 0.0f ? qmax/amax : 0.0f;
+     int q[8], sum = 0;
+@@ -102,9 +150,26 @@
+     }
+ #pragma unroll
+     for (int o = 16; o > 0; o >>= 1) {
+-        sum += __shfl_xor_sync(0xFFFFFFFF, sum, o);
+-        la  += __shfl_xor_sync(0xFFFFFFFF, la,  o);
++        sum += __shfl_xor_sync(U4_FULL_MASK, sum, o);
++        la  += __shfl_xor_sync(U4_FULL_MASK, la,  o);
+     }
++#if defined(GGML_USE_HIP)
++    // Store the low and high bytes separately in the operand K order. The
++    // upper byte is signed, so both IU8 products reconstruct q exactly.
++    uint32_t lo[2] = {}, hi[2] = {};
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        lo[i/4] |= uint32_t(q[i] & 255) << (8*(i%4));
++        hi[i/4] |= uint32_t((q[i] >> 8) & 255) << (8*(i%4));
++    }
++    const int strip = j*4 + word*2 + t/2;
++    uint32_t * l = reinterpret_cast<uint32_t *>(&y.q[0][strip][n]) + 2*(t%2);
++    uint32_t * h = reinterpret_cast<uint32_t *>(&y.q[1][strip][n]) + 2*(t%2);
++    l[0] = lo[0];
++    l[1] = lo[1];
++    h[0] = hi[0];
++    h[1] = hi[1];
++#else
+     // byte i of word p: plane p of q[i] (low) and q[i + 4] (high)
+     uint32_t even[4], odd[4];
+ #pragma unroll
+@@ -119,6 +184,7 @@
+         ((uint32_t *) &y.q[p][j/2][n*4 + t])[2*(j%2) + word] =
+             __byte_perm(w[0] | w[1] << 16, w[2] | w[3] << 16, p/2 ? 0x7531 : 0x6420);
+     }
++#endif
+     if (lane == 0) {
+         float * s01 = (float *) &y.s[n/2] + n%2;
+         s01[0] = scale*s;
+@@ -173,9 +239,231 @@
+             tile -= f.mats.tiles[im++];
+         }
+     }
++#if !defined(GGML_USE_HIP)
+     asm volatile("prefetch.global.L2 [%0];" :: "l"(f.mats.w[im] + (int64_t) tile*f.nu*2048 + line%per*U4_LINE));
++#endif
+ }
+ 
++#if defined(GGML_USE_HIP)
++
++#if defined(__gfx1100__)
++using u4_i8_frag = int __attribute__((ext_vector_type(4)));
++using u4_acc = int __attribute__((ext_vector_type(8)));
++using u4_f16_frag = _Float16 __attribute__((ext_vector_type(16)));
++using u4_f32_acc = float __attribute__((ext_vector_type(8)));
++using u4_u32x8 = unsigned int __attribute__((ext_vector_type(8)));
++
++// The packed signed nibble storage is expanded to signed bytes
++// inside the wave. The two activation byte planes remain exact integers.
++static __device__ __forceinline__ int u4_sign_extend(uint32_t v) {
++    v &= 0x0f0f0f0fu;
++    return int(v | ((v & 0x08080808u) * 31u));
++}
++static __device__ __forceinline__ u4_i8_frag u4_weight_frag(uint32_t a, uint32_t b) {
++    return { u4_sign_extend(a), u4_sign_extend(a >> 4),
++             u4_sign_extend(b), u4_sign_extend(b >> 4) };
++}
++
++// Convert two signed nibbles to exact half values by placing the unsigned
++// code in the FP16 mantissa of 1024 and subtracting 1032.
++static __device__ __forceinline__ uint32_t u4_half_pair(uint32_t p) {
++    const uint32_t bits = 0x64006400u | (p & 0xfu) | ((p << 8) & 0x000f0000u);
++    return __builtin_bit_cast(uint32_t,
++        __hsub2(__builtin_bit_cast(half2, bits), __builtin_bit_cast(half2, 0x64086408u)));
++}
++static __device__ __forceinline__ u4_f16_frag u4_weight_frag_f16(uint32_t a, uint32_t b) {
++    a ^= 0x88888888u;
++    b ^= 0x88888888u;
++    return __builtin_bit_cast(u4_f16_frag, u4_u32x8{
++        u4_half_pair(a), u4_half_pair(a >> 16), u4_half_pair(a >> 4), u4_half_pair(a >> 20),
++        u4_half_pair(b), u4_half_pair(b >> 16), u4_half_pair(b >> 4), u4_half_pair(b >> 20)
++    });
++}
++static __device__ __forceinline__ u4_f16_frag u4_act_frag_f16(const int4 a, const int4 b) {
++    return __builtin_bit_cast(u4_f16_frag, u4_u32x8{
++        (uint32_t) a.x, (uint32_t) a.y, (uint32_t) a.z, (uint32_t) a.w,
++        (uint32_t) b.x, (uint32_t) b.y, (uint32_t) b.z, (uint32_t) b.w
++    });
++}
++
++#endif
++
++// One wave computes 16 weight rows by 16 columns. HIP's compact layout
++// stores one contiguous 128-byte strip of weights for each K16 operation,
++// and the same 4-byte scale and 1-byte minimum per 256 weights.
++// As in gfx11's WMMA instructions, the high and low 16 lanes duplicate
++// the operands. Each lane returns eight output columns, indexed 2*e+hi.
++template <int P, int ncg, int nt, int nw, int nv, bool clamp, bool swiglu, bool lora, bool part = false>
++static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
++        const u4_mats mats, const u4_act<P> * act, const float * lora_b, const float lora_scale, const int nu, const int ncol) {
++#if defined(__gfx1100__)
++    extern __shared__ float shmem[];
++    constexpr int nr = swiglu ? nt/2 : nt;
++    constexpr int pairs = (ncg + 1)/2;
++    constexpr int elems = ncg == 1 ? 4 : 8;
++    constexpr int ns = nt*pairs*elems;
++
++    const int lane = threadIdx.x, row = lane & 15, hi = lane >> 4;
++    const int iw = threadIdx.y%nw, iv = threadIdx.y/nw;
++    int im = 0, tile0 = blockIdx.y;
++    while (tile0 >= (mats.tiles[im] + nr*nv - 1)/(nr*nv)) {
++        tile0 -= (mats.tiles[im++] + nr*nv - 1)/(nr*nv);
++    }
++    tile0 = (tile0*nv + iv)*nr;
++    const int tiles = mats.tiles[im];
++    act += (int64_t) blockIdx.x*nu*ncg;
++
++    const uint32_t * xq[nt];
++    const half2 * xd[nt];
++    const uint8_t * xm[nt];
++    float lb[nt];
++#pragma unroll
++    for (int k = 0; k < nt; ++k) {
++        const int tile = min(tile0 + k%nr, tiles - 1);
++        const char * w = mats.w[swiglu ? k/nr : im];
++        const int64_t size = (int64_t) tiles*nu*16;
++        const int64_t base = (int64_t) tile*nu;
++        xq[k] = reinterpret_cast<const uint32_t *>(w) + base*512 + row*2;
++        xd[k] = reinterpret_cast<const half2 *>(w + size*128) + base*16 + row;
++        xm[k] = reinterpret_cast<const uint8_t *>(w + size*132) + base*16 + row;
++        if constexpr (lora) {
++            lb[k] = lora_scale*lora_b[tile*16 + row];
++        }
++    }
++
++    float sum[nt][pairs][elems] = {};
++    float * fsum = &sum[0][0][0];
++    for (int iu = iw; iu < (part ? mats.n_units : nu); iu += nw) {
++        const int u = part ? mats.units[iu] : iu;
++#pragma unroll
++        for (int k = 0; k < nt; ++k) {
++            using dot_acc = std::conditional_t<P == 2, u4_f32_acc, u4_acc>;
++            dot_acc lower[pairs] = {};
++            u4_acc upper[pairs] = {};
++            const uint32_t * wq = xq[k] + (int64_t) u*512;
++            // Each pair of uint32s is 16 signed weight nibbles. The input
++            // byte operands follow the corresponding (even then odd) K order.
++#pragma unroll 2
++            for (int step = 0; step < 16; ++step) {
++                const uint2 v = *reinterpret_cast<const uint2 *>(wq + 32*step);
++                if constexpr (P == 2) {
++                    const u4_f16_frag w = u4_weight_frag_f16(v.x, v.y);
++#pragma unroll
++                    for (int c = 0; c < pairs; ++c) {
++                        u4_f16_frag a{};
++                        const int cg = 2*c + row/8;
++                        if (cg < ncg) {
++                            const u4_act<P> & y = act[(int64_t) u*ncg + cg];
++                            const int col = row%8;
++                            a = u4_act_frag_f16(y.q[0][step][col], y.q[1][step][col]);
++                        }
++                        lower[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, w, lower[c]);
++                    }
++                } else {
++                    const u4_i8_frag w = u4_weight_frag(v.x, v.y);
++#pragma unroll
++                    for (int c = 0; c < pairs; ++c) {
++                        u4_i8_frag low{}, high{};
++                        const int cg = 2*c + row/8;
++                        if (cg < ncg) {
++                            const u4_act<P> & y = act[(int64_t) u*ncg + cg];
++                            const int col = row%8;
++                            low  = __builtin_bit_cast(u4_i8_frag, y.q[0][step][col]);
++                            high = __builtin_bit_cast(u4_i8_frag, y.q[1][step][col]);
++                        }
++                        lower[c] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, low, true, w, lower[c], false);
++                        upper[c] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, high, true, w, upper[c], false);
++                    }
++                }
++            }
++
++            const float2 dm = __half22float2(xd[k][u*16]);
++            const float offs = fmaf(8.0f, dm.x, -dm.y*(float) xm[k][u*16]);
++#pragma unroll
++            for (int c = 0; c < pairs; ++c) {
++#pragma unroll
++                for (int e = 0; e < elems; ++e) {
++                    const u4_act<P> & y = act[(int64_t) u*ncg + 2*c + e/4];
++                    const float4 s = y.s[e%4];
++                    float q;
++                    if constexpr (P == 2) {
++                        q = lower[c][e];
++                    } else {
++                        q = float(lower[c][e] + 256*upper[c][e]);
++                    }
++                    float & f = sum[k][c][e];
++                    f += dm.x*((hi ? s.y : s.x)*q) + offs*(hi ? s.w : s.z);
++                    if constexpr (lora) {
++                        const float2 la = y.la[e%4];
++                        f += lb[k]*(hi ? la.y : la.x);
++                    }
++                }
++            }
++        }
++    }
++
++    if (iw > 0) {
++#pragma unroll
++        for (int i = 0; i < ns; ++i) {
++            shmem[((iv*(nw - 1) + iw - 1)*ns + i)*32 + lane] = fsum[i];
++        }
++    }
++    if (nw > 1) {
++        __syncthreads();
++    }
++    if (iw > 0) {
++        return;
++    }
++#pragma unroll
++    for (int i = 0; i < ns*(nw - 1); ++i) {
++        fsum[i%ns] += shmem[(iv*(nw - 1)*ns + i)*32 + lane];
++    }
++
++    float * dst = mats.dst[im];
++#pragma unroll
++    for (int c = 0; c < pairs; ++c) {
++#pragma unroll
++        for (int e = 0; e < elems; ++e) {
++            const int col = 8*(blockIdx.x*ncg + 2*c) + 2*e + hi;
++            if (col < ncol) {
++                u4_max m = { -INFINITY, 0x7fffffff };
++#pragma unroll
++                for (int k = 0; k < nr; ++k) {
++                    if (tile0 + k < tiles) {
++                        const int r = (tile0 + k)*16 + row;
++                        float f = sum[k][c][e];
++                        if constexpr (part) {
++                            float coef[6];
++                            *(float4 *) coef = *(const float4 *) (mats.coef + col*8);
++                            *(float2 *) (coef + 4) = *(const float2 *) (mats.coef + col*8 + 4);
++                            f += u4_estimate(mats.rows[r], coef);
++                            const u4_max x = { f, r };
++                            m = u4_greater(x, m) ? x : m;
++                        }
++                        if constexpr (swiglu) {
++                            f = f/(1.0f + expf(-f))*sum[nr + k][c][e];
++                        }
++                        dst[(int64_t) col*tiles*16 + r] = f;
++                    }
++                }
++                if constexpr (part) {
++#pragma unroll
++                    for (int o = 1; o < 16; o *= 2) {
++                        const u4_max x = { __shfl_xor(m.v, o, 16), __shfl_xor(m.id, o, 16) };
++                        m = u4_greater(x, m) ? x : m;
++                    }
++                    if (row == 0) {
++                        mats.maxima[col*gridDim.y + blockIdx.y] = m;
++                    }
++                }
++            }
++        }
++    }
++#endif
++}
++
++#else
++
+ static __device__ __forceinline__ int4 u4_load(const int4 * p) { // bypasses L1: the weights are read once
+     int4 v;
+     asm volatile("ld.global.cg.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+@@ -373,7 +661,7 @@
+                 }
+ #pragma unroll
+                 for (int o = 4; o < 32; o *= 2) {
+-                    const u4_max x = { __shfl_xor_sync(0xFFFFFFFF, m.v, o), __shfl_xor_sync(0xFFFFFFFF, m.id, o) };
++                    const u4_max x = { __shfl_xor_sync(U4_FULL_MASK, m.v, o), __shfl_xor_sync(U4_FULL_MASK, m.id, o) };
+                     m = u4_greater(x, m) ? x : m;
+                 }
+                 const int col = 8*(blockIdx.x*ncg + c) + 2*t + i;
+@@ -384,3 +672,5 @@
+         }
+     }
+ }
++
++#endif // GGML_USE_HIP
+diff -ruN orig/ggml/src/ggml-cuda/vendors/hip.h src/ggml/src/ggml-cuda/vendors/hip.h
+--- orig/ggml/src/ggml-cuda/vendors/hip.h	2026-12-19 04:16:02.000000000 +0530
++++ src/ggml/src/ggml-cuda/vendors/hip.h	2026-12-19 18:37:14.738038871 +0530
+@@ -64,6 +64,8 @@
+ #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
+ #define cudaErrorPeerAccessNotEnabled hipErrorPeerAccessNotEnabled
+ #define cudaEventCreateWithFlags hipEventCreateWithFlags
++#define cudaEventDefault hipEventDefault
++#define cudaEventElapsedTime hipEventElapsedTime
+ #define cudaEventDisableTiming hipEventDisableTiming
+ #define cudaEventRecord hipEventRecord
+ #define cudaEventSynchronize hipEventSynchronize
+@@ -119,6 +121,7 @@
+ #define CUmemAllocationProp hipMemAllocationProp
+ #define cuDeviceGetAttribute hipDeviceGetAttribute
+ #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
++#define cudaStreamCreate hipStreamCreate
+ #define cudaStreamDestroy hipStreamDestroy
+ #define cudaStreamFireAndForget hipStreamFireAndForget
+ #define cudaStreamNonBlocking hipStreamNonBlocking
+diff -ruN orig/src/llama-context.cpp src/src/llama-context.cpp
+--- orig/src/llama-context.cpp	2026-12-19 18:44:00.386270728 +0530
++++ src/src/llama-context.cpp	2026-12-19 18:43:18.582458333 +0530
+@@ -1399,7 +1399,7 @@
+         const char * e = getenv("SMALLOPS_TOPK");
+         return !e || atoi(e) != 0;
+     }();
+-    if (!enabled || n_rows > topk.max_rows || t_logits->type != GGML_TYPE_F32 || t_logits->ne[0] < 4096 || t_logits->ne[0] % 4 != 0 || !ggml_is_contiguous(t_logits)) {
++    if (!enabled || n_rows > topk.max_rows || t_logits->type != GGML_TYPE_F32 || t_logits->ne[0] < 4096 || t_logits->ne[0] > 327680 || t_logits->ne[0] % 4 != 0 || !ggml_is_contiguous(t_logits)) {
+         return false;
+     }
+     using top_k_t = void (*)(ggml_backend_t, const ggml_tensor *, int64_t, void *);
+diff -ruN orig/src/llama-model-loader.cpp src/src/llama-model-loader.cpp
+--- orig/src/llama-model-loader.cpp	2026-12-19 18:44:00.387270912 +0530
++++ src/src/llama-model-loader.cpp	2026-12-19 18:39:43.440125632 +0530
+@@ -1938,6 +1938,8 @@
+             }
+ 
+             if (cur->type == GGML_TYPE_Q4_U && weight->tensor->type == GGML_TYPE_Q4_K) {
++                const ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(cur->buffer));
++                const bool amd_layout = dev && std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))) == "ROCm";
+                 const int64_t nu       = cur->ne[0]/256;
+                 const int64_t n_groups = cur->ne[1]/16;
+                 const int64_t n_slice  = std::clamp<int64_t>(32*1024*1024/(nu*16*133), 1, n_groups);
+@@ -1947,7 +1949,7 @@
+                     const size_t  nb = n*nu*16; // blocks
+                     const size_t  ib = i*nu*16;
+                     const size_t  nt = n_groups*nu*16;
+-                    q4u_from_q4k(data + ib*144, nu, n, (uint32_t *) tmp.data(), (uint32_t *) (tmp.data() + nb*128), tmp.data() + nb*132);
++                    q4u_from_q4k(data + ib*144, nu, n, (uint32_t *) tmp.data(), (uint32_t *) (tmp.data() + nb*128), tmp.data() + nb*132, amd_layout);
+                     ggml_backend_tensor_set(cur, tmp.data(),          ib*128,          nb*128);
+                     ggml_backend_tensor_set(cur, tmp.data() + nb*128, nt*128 + ib*4,   nb*4);
+                     ggml_backend_tensor_set(cur, tmp.data() + nb*132, nt*132 + ib,     nb);
+diff -ruN orig/src/llama-q4u.h src/src/llama-q4u.h
+--- orig/src/llama-q4u.h	2026-12-19 18:44:00.387371271 +0530
++++ src/src/llama-q4u.h	2026-12-19 18:39:43.439731183 +0530
+@@ -50,7 +50,7 @@
+ }
+ 
+ // converts groups of 16 rows, data points to the first row, xq, xd and xm to the parts of the first group
+-static inline void q4u_from_q4k(const uint8_t * data, int64_t nu, int64_t n_groups, uint32_t * xq, uint32_t * xd, uint8_t * xm) {
++static inline void q4u_from_q4k(const uint8_t * data, int64_t nu, int64_t n_groups, uint32_t * xq, uint32_t * xd, uint8_t * xm, bool amd_layout = false) {
+     q4u_parallel_for(n_groups, [&](int64_t ig) {
+         for (int64_t i = 0; i < 16*nu; ++i) {
+             const int64_t   r = i/nu, u = i%nu;
+@@ -61,9 +61,17 @@
+                 uint32_t q[8];
+                 memcpy(q, b + 16 + 32*j, 32);
+                 for (int t = 0; t < 4; ++t) {
+-                    uint32_t * x = xq + ((ig*nu + u)*128 + j*32 + (r%8)*4 + t)*4 + r/8;
+-                    x[0] = q[t]     ^ 0x88888888u;
+-                    x[2] = q[t + 4] ^ 0x88888888u;
++                    if (amd_layout) {
++                        // One contiguous 128-byte strip of 16 rows per K16
++                        // operation on gfx11. Scales and minimums are unchanged.
++                        uint32_t * x = xq + (ig*nu + u)*512 + (j*4 + t/2)*32 + r*2 + t%2;
++                        x[0]  = q[t]     ^ 0x88888888u;
++                        x[64] = q[t + 4] ^ 0x88888888u;
++                    } else {
++                        uint32_t * x = xq + ((ig*nu + u)*128 + j*32 + (r%8)*4 + t)*4 + r/8;
++                        x[0] = q[t]     ^ 0x88888888u;
++                        x[2] = q[t + 4] ^ 0x88888888u;
++                    }
+                 }
+             }
+         }
+diff -ruN orig/src/models/dflash2.cpp src/src/models/dflash2.cpp
+--- orig/src/models/dflash2.cpp	2026-12-19 18:44:00.387911859 +0530
++++ src/src/models/dflash2.cpp	2026-12-19 18:59:27.797635031 +0530
+@@ -4,11 +4,25 @@
+ #include "ggml-lprof.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
++#include <cstring>
+ 
+ void llama_model_dflash::load_tensors_dflash2() {
+     LLAMA_LOAD_LOCALS;
+ 
+     const int64_t rank = hparams.dflash_selector_rank;
++    // A larger proposal lattice does not alter the target sampler. Keep
++    // the trained width by default, and expand only where the packed
++    // output and vocabulary can represent the full candidate matrix.
++    if (const char * env = std::getenv("DFLASH2_TOP_K")) {
++        if (std::strcmp(env, "32") == 0 && hparams.dflash_selector_top_k == 16 &&
++                n_embd >= 32*33 && n_vocab >= 32 && rank > 0) {
++            hparams.dflash_selector_top_k = 32;
++        } else if (std::strcmp(env, "16") != 0) {
++            LLAMA_LOG_WARN("%s: DFLASH2_TOP_K=%s is unsupported for this model; using trained width %u\n",
++                    __func__, env, hparams.dflash_selector_top_k);
++        }
++    }
+     if (rank <= 0 || hparams.dflash_block_size <= 0 || hparams.dflash_selector_top_k <= 0 ||
+             hparams.dflash_conv_kernel_size <= 0 || hparams.dflash_conv_group_size <= 0) {
+         throw std::runtime_error("DFlash2 model is missing conv/selector metadata");
+@@ -149,7 +163,14 @@
+     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
+     const int64_t row_used   = top_k + top_k * top_k;
+ 
+-    if (ggml_draftopt() & 2) {
++    // The fused scorer reads the selector tables directly as BF16.
++    // Higher precision and quantized draft GGUFs can use other formats;
++    // the ordinary gather/matmul graph below supports them as well.
++    const bool bf16_selector = model.dflash_selector_prev->type == GGML_TYPE_BF16 &&
++        model.dflash_selector_next->type == GGML_TYPE_BF16;
++    const bool fused_shape = top_k <= 32 && rank <= 256 && rank%4 == 0 && top_k*rank <= 8192 &&
++        res->t_logits->ne[0] > (top_k - 1)*256 && res->t_logits->ne[0] <= 1024*256;
++    if ((ggml_draftopt() & 2) && bf16_selector && fused_shape) {
+         const float cap = hparams.dflash_softcap_post ? hparams.f_final_logit_softcapping : 0.0f;
+         ggml_tensor * lattice = ggml_dflash2_lattice(ctx0, res->t_logits, g.build_lora_mm(model.dflash_selector_hidden, res->t_embd),
+                 model.dflash_selector_prev, model.dflash_selector_next, tokens, tokens_per_block, top_k, n_embd, cap);
+diff -ruN orig/tests/test-smallops.cpp src/tests/test-smallops.cpp
+--- orig/tests/test-smallops.cpp	2026-12-19 18:44:00.388274588 +0530
++++ src/tests/test-smallops.cpp	2026-12-19 18:42:43.398282690 +0530
+@@ -1,5 +1,6 @@
+ // Runs the non-matmul part of a muse-glimmer layer (q/k/v -> cache -> attention -> gate, norm -> add -> norm) on CUDA and
+ // prints the error against a double precision reference. SMALLOPS=0 takes the old kernels, so run it once with and once without.
++// Set SMALLOPS_TEST_F16=1 for the native F16 KV path.
+ // usage: test-smallops [n_kv] [rope 0|1] [tree mask 0|1] [first position] [N...]
+ #include "ggml.h"
+ #include "ggml-alloc.h"
+@@ -46,6 +47,9 @@
+     ggml_context * ci = ctx_in.get();
+     ggml_context * c  = ctx.get();
+     const int E = 6656;
++    const bool f16 = getenv("SMALLOPS_TEST_F16") && atoi(getenv("SMALLOPS_TEST_F16")) != 0;
++    const ggml_type kv_type = f16 ? GGML_TYPE_F16 : GGML_TYPE_Q8_0;
++    const size_t head_bytes = ggml_row_size(kv_type, 128);
+ 
+     auto * q  = ggml_new_tensor_3d(ci, GGML_TYPE_F32, 128, 32, N);
+     auto * k  = ggml_new_tensor_3d(ci, GGML_TYPE_F32, 128, 2, N);
+@@ -62,8 +66,8 @@
+     auto * pos  = ggml_new_tensor_1d(ci, GGML_TYPE_I32, N);
+     auto * idx  = ggml_new_tensor_1d(ci, GGML_TYPE_I64, N);
+     auto * mask = ggml_new_tensor_2d(ci, GGML_TYPE_F16, n_kv, N);
+-    auto * ck   = ggml_new_tensor_2d(ci, GGML_TYPE_Q8_0, 256, n_kv);
+-    auto * cv   = ggml_new_tensor_2d(ci, GGML_TYPE_Q8_0, 256, n_kv);
++    auto * ck   = ggml_new_tensor_2d(ci, kv_type, 256, n_kv);
++    auto * cv   = ggml_new_tensor_2d(ci, kv_type, 256, n_kv);
+     ggml_backend_buffer_ptr buf{ggml_backend_alloc_ctx_tensors(ci, backend)};
+ 
+     std::mt19937 rng(42);
+@@ -114,7 +118,7 @@
+         for (float & y : f) {
+             y = gauss(rng);
+         }
+-        ggml_quantize_chunk(GGML_TYPE_Q8_0, f.data(), d->data(), 0, n_kv, 256, nullptr);
++        ggml_quantize_chunk(kv_type, f.data(), d->data(), 0, n_kv, 256, nullptr);
+     }
+     ggml_backend_tensor_set(ck, dck.data(), 0, dck.size());
+     ggml_backend_tensor_set(cv, dcv.data(), 0, dcv.size());
+@@ -130,11 +134,11 @@
+         if (rope) {
+             t = ggml_rope_ext(c, t, pos, nullptr, 128, 0, 131072, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+         }
+-        return had(t, h128);
++        return f16 ? t : had(t, h128);
+     };
+     ggml_tensor * q1 = side(q, wq);
+     ggml_tensor * k1 = side(k, wk);
+-    ggml_tensor * v1 = had(v, h64);
++    ggml_tensor * v1 = f16 ? v : had(v, h64);
+     ggml_set_output(q1);
+     ggml_build_forward_expand(gf, q1);
+     ggml_build_forward_expand(gf, k1);
+@@ -142,11 +146,11 @@
+     ggml_build_forward_expand(gf, ggml_set_rows(c, ck, ggml_view_2d(c, k1, 256, N, k1->nb[2], 0), idx));
+     ggml_build_forward_expand(gf, ggml_set_rows(c, cv, ggml_view_2d(c, v1, 256, N, v1->nb[2], 0), idx));
+     const auto view = [&](ggml_tensor * t) {
+-        return ggml_permute(c, ggml_view_4d(c, t, 128, 2, n_kv, 1, 136, 272, 272*n_kv, 0), 0, 2, 1, 3);
++        return ggml_permute(c, ggml_view_4d(c, t, 128, 2, n_kv, 1, head_bytes, 2*head_bytes, 2*head_bytes*n_kv, 0), 0, 2, 1, 3);
+     };
+     ggml_tensor * fa = ggml_flash_attn_ext(c, ggml_permute(c, q1, 0, 2, 1, 3), view(ck), view(cv), mask, 1/sqrtf(128), 0, 0);
+     ggml_tensor * out = ggml_reshape_2d(c, fa, 4096, N);
+-    out = ggml_mul(c, had(out, h64), ggml_sigmoid(c, g));
++    out = ggml_mul(c, f16 ? out : had(out, h64), ggml_sigmoid(c, g));
+     ggml_set_output(out);
+     ggml_build_forward_expand(gf, out);
+     ggml_tensor * sum  = ggml_add(c, ggml_mul(c, ggml_rms_norm(c, x, 1e-8f), w1), r);
+@@ -184,9 +188,19 @@
+             y[i]     = x0*cos(a) - x1*sin(a);
+             y[i + 1] = x0*sin(a) + x1*cos(a);
+         }
+-        hadamard(y, 128);
++        if (!f16) {
++            hadamard(y, 128);
++        }
+     };
+-    const auto row_of = [](const std::vector<uint8_t> & d, size_t cell, int head, double * y) {
++    const auto row_of = [f16, head_bytes](const std::vector<uint8_t> & d, size_t cell, int head, double * y) {
++        if (f16) {
++            for (int i = 0; i < 128; ++i) {
++                ggml_fp16_t v;
++                memcpy(&v, d.data() + (cell*2 + head)*head_bytes + i*sizeof(v), sizeof(v));
++                y[i] = ggml_fp16_to_fp32(v);
++            }
++            return;
++        }
+         for (int b = 0; b < 4; ++b) {
+             const uint8_t * p = d.data() + cell*272 + head*136 + b*34;
+             ggml_fp16_t s;
+@@ -207,8 +221,10 @@
+             ck_ref.insert(ck_ref.end(), a, a + 128);
+             row_of(dcv, didx[i], h, b);
+             std::copy_n(&dv[(i*2 + h)*128], 128, a);
+-            hadamard(a, 64);
+-            hadamard(a + 64, 64);
++            if (!f16) {
++                hadamard(a, 64);
++                hadamard(a + 64, 64);
++            }
+             cv_new.insert(cv_new.end(), b, b + 128);
+             cv_ref.insert(cv_ref.end(), a, a + 128);
+         }
+@@ -241,8 +257,10 @@
+                     }
+                 }
+             }
+-            hadamard(o, 64);
+-            hadamard(o + 64, 64);
++            if (!f16) {
++                hadamard(o, 64);
++                hadamard(o + 64, 64);
++            }
+             for (int e = 0; e < 128; ++e) {
+                 const size_t at = ((size_t) i*32 + h)*128 + e;
+                 r_attn[at] = o[e]/s/(1 + exp(-(double) dg[at]));
+@@ -285,6 +303,66 @@
+     report("norm", o_norm, r_norm);
+ }
+ 
++// Compare the device sampler's sorted candidates and fallback rows byte for byte.
++static void run_topk(ggml_backend_t backend) {
++    constexpr int vocab = 262144;
++    constexpr int rows = 3;
++    constexpr int k = 128;
++    struct top_k_row {
++        int32_t n;
++        int32_t id[k];
++        float logit[k];
++    };
++    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++    using top_k_t = void (*)(ggml_backend_t, const ggml_tensor *, int64_t, void *);
++    using get_row_t = void (*)(ggml_backend_t, int64_t, float *);
++    const auto top_k = (top_k_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_top_k_async");
++    const auto get_row = (get_row_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_top_k_get_row");
++    GGML_ASSERT(top_k && get_row);
++    ggml_context_ptr ctx{ggml_init({ggml_tensor_overhead()*2, nullptr, true})};
++    ggml_tensor * logits = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, vocab, rows);
++    ggml_backend_buffer_ptr buf{ggml_backend_alloc_ctx_tensors(ctx.get(), backend)};
++    ggml_backend_buffer_ptr host{ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(dev), sizeof(top_k_row)*rows)};
++    GGML_ASSERT(buf && host);
++    auto * result = (top_k_row *) ggml_backend_buffer_get_base(host.get());
++    std::vector<float> input(vocab*rows);
++    std::mt19937 rng(43);
++    std::normal_distribution<float> normal;
++    for (int i = 0; i < vocab; ++i) {
++        input[i] = normal(rng);
++        input[vocab + i] = i % 512 == 0 ? 3.0f : normal(rng)*0.1f;
++    }
++    ggml_backend_tensor_set(logits, input.data(), 0, ggml_nbytes(logits));
++    top_k(backend, logits, rows, result);
++    ggml_backend_synchronize(backend);
++    int passed = 0, fallbacks = 0;
++    for (int j = 0; j < rows; ++j) {
++        std::vector<float> copy(vocab);
++        const float * expected = input.data() + j*vocab;
++        get_row(backend, j, copy.data());
++        GGML_ASSERT(memcmp(copy.data(), expected, vocab*sizeof(float)) == 0);
++        if (result[j].n == -1) {
++            ++fallbacks;
++            continue;
++        }
++        std::vector<int> id(vocab);
++        for (int i = 0; i < vocab; ++i) {
++            id[i] = i;
++        }
++        std::partial_sort(id.begin(), id.begin() + k, id.end(), [&](int a, int b) {
++            return expected[a] > expected[b] || (expected[a] == expected[b] && a < b);
++        });
++        GGML_ASSERT(result[j].n == k);
++        for (int i = 0; i < k; ++i) {
++            GGML_ASSERT(result[j].id[i] == id[i] && result[j].logit[i] == expected[id[i]]);
++        }
++        ++passed;
++    }
++    GGML_ASSERT(passed > 0 && fallbacks > 0);
++    printf("top-K: %d exact rows, %d exact fallback rows\n", passed, fallbacks);
++}
++
+ int main(int argc, char ** argv) {
+     const auto arg = [&](int i, int def) { return argc > i ? atoi(argv[i]) : def; };
+     ggml_backend_load_all();
+@@ -293,6 +371,9 @@
+         printf("no GPU, skipped\n");
+         return 0;
+     }
++    if (getenv("SMALLOPS_TEST_TOPK")) {
++        run_topk(backend.get());
++    }
+     if (argc > 5) {
+         for (int i = 5; i < argc; ++i) {
+             run(backend.get(), arg(1, 0), arg(2, 0), arg(3, 0), arg(4, 0), atoi(argv[i]));

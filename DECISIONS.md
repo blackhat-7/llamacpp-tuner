@@ -309,3 +309,7 @@ The original validated r563 F16/Q8 profile was restored on port6868. Reproducibl
 ## 2026-12-19: Muse uses the width-specific QAD verifier and seven drafts
 Original INT4/F16/Q8 model format and exact T=1 sampler; matrix gate 30/30, 200K recall3/3, matched logits 9/9. Fresh read759, reasoning median57, visible41, code73, edit143 vs prior752/55/44/79/123.
 Keep `-ub 2048`, seven proposals for balanced cached results and edit gains. Cap15, hipBLASLt and 4096 batch trials rejected for general serving.
+
+## 2026-12-19: Serve Glimmer Turbo's RDNA3 port with the official INT4 draft
+`engines/llama.cpp/muse-turbo/build.sh` rebuilds the pinned source and HIP patch. F16 cache, FP16 verification, exact probabilistic tree32, trained K16 and ub2048. Clean 200K read728, median reasoning74/visible49.5, code82/edit127 (saved-context edit275); recall3/3, top1 9/9 KL .000379 and tool call pass.
+Adopt for faster prose and strong edit/coding acceptance. K32 fused, wider trees, Q8 draft and ub4096 were screened. The r563 rollback remains available. Cold prefill is 4% slower, and 200K visible prose is under the 150 target.

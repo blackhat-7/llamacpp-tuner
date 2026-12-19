@@ -97,3 +97,47 @@ Stock prefill and a seven-proposal head (`next/validate.sh`, `-ub 4096`) fit 262
 Final reproducible build (`engines/llama.cpp/muse/build.sh`, `next/adopt.sh`) uses cap7, prefix7, `-b8192 -ub2048`, stock prefill and the audited width-specific verifier. Fresh 204,747-token prefill 759.3 t/s in 269.7s; four T=1 reasoning tests 56.4/60.0/57.0/56.8 (median56.9), visible41.2, code72.6, edit143.4. Relative to the prior profile: read +0.9%, reasoning median +4.0%, visible -5.9%, code -8.1%, edit +16.8%. Recall3/3; matched logit top1 9/9 and mean lower-bound KL .000390 (max .001020); rebuilt matrix gate passed all 30 cases. Serve the cap7 configuration for its edit gains and more balanced cached results. The prefill experiments have not found a material gain. Live profile :6868, ctx262144, one slot, 22.2 GiB VRAM; embed :6870 remains healthy. 182 tests pass, ruff lint and pyright pass; ruff format reports the two existing Loom files.
 
 Matched original-drafter control (`next/thread-compare.sh`): restored original F16 32K/200K slots and ran Meta's QAD INT4 draft model with 15 proposals, target T=1/top-p.95/top-k64. The conventional argmax draft proposal mode still samples every target token from the original target distribution; the match verifier accepts only the target's sampled token. Confirmed in `common/sampling.cpp`. At 32K, argmax/probabilistic proposals gave prose70/91, code73/87, edit89/101. At 200K they gave prose45/60, code49/55, edit153/135, visible29/31. Original matched drafter offers no general gain. Q8 draft with 15 proposals gave 239 edit at 32K (12.8 emitted tokens/53.4ms round) and 151 edit at 200K (10.24/67.8ms); the 3090 report does not publish actual occupied context or round timings. Served seven-proposal profile measured 1.97 emitted visible prose tokens per 47.6ms round, meaning both round cost and speculative acceptance need work to reach 150 from the actual 200K context. Profile restored and quality rule reaffirmed by the user.
+
+## Glimmer Turbo port to gfx1100 (2026-12-19)
+
+The new [LocalLLM report](https://www.reddit.com/r/LocalLLM/comments/1yolme9/muse_glimmer_15_30b_at_235_toks_on_a_single_rtx/) publishes its [source and public benchmark](https://github.com/NevermindNilas/glimmer-turbo/tree/3e5dfe8808c09177b22c5d15e392531f2af3c576). The RTX 3090 result is 235 t/s on a private coding replay at 7–37K occupied context, with top-k 20 and a LoRA. Public temperature-1 results are 192 overall, 133 prose, 176 code, 253 edit and 1710 prefill with q8_0 KV. The longest tested occupied context was 46K. The user asked to port the changes and approved completing the port and tests beyond the earlier weekly usage limit.
+
+`engines/llama.cpp/muse-turbo/build.sh` checks the upstream archive and patch hashes and rebuilds the HIP port. The target and matched DFlash2 are Meta's original INT4 Q4_K weights. F16 KV and the native target sampler stay in use. The loader checks uniform blocks and converts them to a 133-byte per 256-weight layout, with contiguous K16 strips on AMD. The wide prefill kernel reconstructs Q4_K bytes and delegates to the normal HIP matmul. The verification kernel supports FP32 accumulation with 16-bit integer activations or FP16 activations (`GGML_CUDA_U4_BITS=fp16`). The port also includes BF16 draft projections, fused draft attention and selector, GPU top-k, F16 QKV/norm fusions and the tree sampler. An RDNA3 scheduling fence reduces the global 8×16 F16 attention kernel from 249 to 207 VGPRs with zero scratch. K32 fused selector uses four predecessor rows per workgroup and 20 KiB LDS at rank256.
+
+The compact-weight GPU gate checks four bitwise Q4_K round trips and 11 matrix cases across the full range of min codes. All pass, with normalized RMS near 1e-7 against the same quantized activation calculation. FP16 activation matrix tests pass, with about 0.0002 relative RMS against the raw F32 reference. A width-32 4096×6656 matrix takes 0.072 ms vs 0.089 for the integer variant. The multi-tile reuse trial was slower and removed. BF16/draft F16 attention geometry gates pass all four cases. Expanded rank64/rank256 selector ordering passes all eight random/tie cases, worst absolute score difference 7.2e-7. F16 fused QKV, norm and GPU top-k tests pass. The CPU tree test commits 840 tokens over 200 rounds with zero top-token differences at 1,636 logit positions (worst NMSE 5.7e-14). Rank0/rank1 tree sampling each pass 20,000 trials, zero outside target support, z=.32/−.22. Deliberately broken proposal probabilities fail (z=17.21). K32 at temperature 1 passes 20,000 trials (z=−.24).
+
+Direct public prompt comparison (one seed, 256 output tokens, cold long prompt 25,241 tokens):
+
+| Configuration | Overall | Prose | Code | Edit | Explain code | JSON | Long prompt read |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| r563 served control | 103 | 85 | 79 | 98 | 196 | 110 | 1079 |
+| First turbo HIP pilot | 130 | 77 | 95 | 360 | 300 | 164 | 1020 |
+
+The first pilot restores the existing F16 slots and gives 32K reasoning/code/edit 145/128/300 and visible prose55. At 200K it gives reasoning94, code118, edit162 and visible46. Cached recall3/3, all nine target top tokens agree with r563, mean lower-bound KL .000432. At 200K the stage profile measures about 5 ms drafting and 52 ms target verification plus feature injection. `kmirror` loads successfully but intercepts zero kernel packets on this ROCm runtime, so it gives no measurable gain. The narrower trees (8/16) and the unfit branch model do not improve the balance. The Q8 draft initially failed the BF16 selector assertion. It works with a generic selector fallback and runs slower overall.
+
+200K restored slot, seed42, 256 output tokens (t/s):
+
+| Setting | Reasoning | Code | Edit | Visible prose |
+|---|---:|---:|---:|---:|
+| First pilot, tree32 | 94 | 118 | 162 | 46 |
+| Tree8 | 81 | 93 | 137 | 47 |
+| Tree16 | 77 | 113 | 155 | 46 |
+| F16 attention fence, original ranking | 96 | 121 | 166 | 47 |
+| Residual ranking, K16 | 95 | 120 | 165 | 46 |
+| K32, residual ranking | 99 | 75 | 218 | 50 |
+| K32, FP16 activation | 106 | 94 | 261 | 53 |
+| Q8 draft, K32 | 87 | 100 | 101 | 43 |
+| FP16, K16, original ranking | 104 | 91 | 271 | 53 |
+| FP16, K32, original ranking, fused selector | 107 | 111 | 253 | 50 |
+| FP16, K32, growth .05,.05,.05 | 90 | 116 | 101 | 49 |
+| FP16, K32, fixed 32 nodes | 74 | 73 | 232 | 39 |
+
+Representative 384-token 200K reruns use four reasoning prompts and two visible prose seeds. FP16 K16 gives reasoning median76 (70–92), code102, edit275 and visible mean51 (49/53). The fused K32 gives reasoning median79 (70–91), code93, edit281 and visible mean51 (55/46). Retain trained K16 and the original adaptive growth thresholds for the balanced serving configuration. The 150 visible-prose target remains open. A separate draft refinement experiment is outlined in `tmp/scratch/muse-glimmer15/glimmer-turbo/refinement-plan.md`. It could condition the next draft block on a deterministic predicted prefix, with exact target rejection still in use. Raw benchmarks and source experiments are in `tmp/scratch/muse-glimmer15/glimmer-turbo/` and `resume-results.jsonl`.
+
+The same 25,241-token cold prompt at ub2048/ub4096 reads 1019/998 t/s and uses 21.6/23.6 GiB of device VRAM during the decode. Keep ub2048. The larger batch loses speed and leaves little free VRAM. The new attention kernel improves the deep-tail warm-read rate modestly. Dense prefill remains a speed limit.
+
+Final clean rebuild, FP16 verification, original branch ranking and trained K16. The full cold 204,747-token prompt reads 728 t/s. The four 512-token reasoning prompts measure 83.5/72.2/76.2/58.7 t/s (median74.2), two visible prose seeds 48.1/50.8 (mean49.5), code81.8, edit127.0. The edit speed varies with the generated sequence, with a 275 t/s saved-context run earlier. The same final cold suite on the prior r563 profile measured read759, reasoning median56.9, visible41.2, code72.6 and edit143.4. All three long-context recall keys are correct, all nine top tokens match and mean lower-bound KL is .000379 (max .001583). The rebuilt numerical gates execute successfully. Full-precision F16 global/local/draft KV confirmed in the load log.
+
+The final three-seed public benchmark (up to 700 tokens per answer) reaches 122 t/s pooled, median answer131, code106, edit166, explain156, math179, JSON131, shell102, prose77, advice82 and the 25K coding prompt253. Its cold prompt read is1015. The same tool-call test returns `get_temperature` with the requested city. The final live candidate uses trained K16, FP16 verification, original tree ranking, adaptive thresholds .01/.5/.8, ub2048, original INT4 target and draft and full F16 cache. The source and gate binaries were rebuilt cleanly at the final fingerprint. The r563 profile is kept as `muse-glimmer15-r563` (same endpoint, stop the active profile before switching).
+
+The final profile responds at the existing port6868 endpoint, reports 262,144 context and one slot, and returns a normal API completion. The embedding endpoint remains healthy. Repository checks: 182/182 tests pass, lint and pyright pass. The format check still reports the two pre-existing Loom files (`engines/loom/tools/attn/attn.py`, `engines/loom/tools/dense/dense_edit.py`). The generated patch applies cleanly in the verified rebuild, and the actual patched source passes `git diff --no-index --check`.

@@ -7,7 +7,7 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ### Muse Glimmer 1.5 30B (`docs/muse-glimmer15-research.md`)
 
-- [~] **Muse Glimmer 1.5 INT4 with 200K+ context, prose above 150 t/s.** Native r563 Q8 draft/F16 target with width-specific verifier and seven proposals verified 200K cold read759, reasoning prose56–60/visible41, code73/edit143, recall3/3; prior profile read752/prose51–60/visible44/code79/edit123. hipBLASLt and ub4096 rejected. Loom exact prototype 200K read915/prose78 (tools/deep recall pending). User cutoff90% weekly. Next: stronger draft or exact Loom tool/recipient support and long recall validation. Done when 150 prose at T=1 and 200K with native release quality.
+- [~] **Muse Glimmer 1.5 INT4 with 200K+ context, prose above 150 t/s.** Glimmer Turbo HIP port with official INT4 target/draft, F16 cache, FP16 verification and exact tree32 serves at 262K. Fresh 200K read728, reasoning median74/visible49.5, code82/edit127 (saved 200K edit275), recall3/3, logits9/9, tool call works. Public overall122/25K coding253. r563 rollback read759/57/41/73/143. Next: improve draft conditioning and dense prefill. Proposal refinement plan in `tmp/scratch/muse-glimmer15/glimmer-turbo/refinement-plan.md`. Done when 150 visible prose at T=1 and 200K with native release quality.
 
 ### Qwen4-35B-A3B (released 2026-12-03; `docs/qwen4-research.md`)
 
