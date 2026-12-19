@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the pinned Muse F16 attention and exact DFlash2 proposal shims.
+# Build the pinned Muse F16 attention, QAD verification and DFlash2 proposal shims.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 LCT_HOME=${LCT_HOME:-$(cd "$here/../../.." && pwd)/tmp}
@@ -49,13 +49,17 @@ definitions=(-DGGML_BACKEND_BUILD -DGGML_BACKEND_SHARED -DGGML_BACKEND_DL '-DGGM
 /usr/bin/g++ -std=c++17 -O2 -fPIC -Wall -Wextra -Werror -I"$ggml/include" -c "$here/f16-prefill-dispatch.cpp" -o "$work/f16-prefill-dispatch.o"
 "$devel/llvm/bin/clang++" "${flags[@]}" --hip-link -shared "$work/f16-wide.o" "$work/f16-prefill-dispatch.o" -L"$runtime" -L"$devel/lib" -Wl,-rpath,"$runtime" -Wl,-rpath,"$devel/lib" -Wl,-rpath-link,"$sdk/_rocm_sdk_core/lib" -Wl,-rpath-link,"$sdk/_rocm_sdk_libraries/lib" -Wl,--no-undefined -l:libggml-hip-gfx1100.so -lggml-base -lamdhip64 -lhipblas -lrocblas -lrccl -ldl -o "$work/output/libmuse-prefill8x16-lds32.so"
 /usr/bin/g++ -std=c++17 -O2 -fPIC -shared -Wall -Wextra -Werror -I"$ggml/include" "$here/f16-decode-dispatch.cpp" -ldl -o "$work/output/libmuse-f16-wide-decode.so"
+"$devel/llvm/bin/clang++" "${flags[@]}" "${definitions[@]}" -I"$ggml/include" -I"$ggml/src" -I"$cuda" -x hip -c "$here/qad-verify.cu" -o "$work/qad-verify.o"
+"$devel/llvm/bin/clang++" "${flags[@]}" --hip-link -shared "$work/qad-verify.o" -L"$runtime" -L"$devel/lib" -Wl,-rpath,"$runtime" -Wl,-rpath,"$devel/lib" -Wl,-rpath-link,"$sdk/_rocm_sdk_core/lib" -Wl,-rpath-link,"$sdk/_rocm_sdk_libraries/lib" -Wl,--no-undefined -l:libggml-hip-gfx1100.so -lggml-base -lamdhip64 -lhipblas -lrocblas -lrccl -ldl -o "$work/output/libmuse-qad-verify-widths.so"
+"$devel/llvm/bin/clang++" "${flags[@]}" "${definitions[@]}" -I"$ggml/include" -I"$ggml/src" -I"$cuda" -x hip -c "$here/qad-verify-gate.cu" -o "$work/qad-verify-gate.o"
+"$devel/llvm/bin/clang++" "${flags[@]}" --hip-link "$work/qad-verify-gate.o" -L"$work/output" -L"$runtime" -L"$devel/lib" -Wl,-rpath,'$ORIGIN' -Wl,-rpath,"$runtime" -Wl,-rpath,"$devel/lib" -Wl,-rpath-link,"$sdk/_rocm_sdk_core/lib" -Wl,-rpath-link,"$sdk/_rocm_sdk_libraries/lib" -lmuse-qad-verify-widths -l:libggml-hip-gfx1100.so -lggml-base -lamdhip64 -lhipblas -lrocblas -lrccl -ldl -o "$work/output/verify-gate"
 includes=(-I"$src/include" -I"$src/common" -I"$src/src" -I"$src/src/models" -I"$ggml/include" -I"$ggml/src" -I"$src/vendor")
 /usr/bin/g++ -std=c++17 -O2 -fPIC -shared "${includes[@]}" "$here/dflash2-prefix.cpp" -L"$runtime" -Wl,-rpath,"$runtime" -l:libllama.so.1 -l:libggml.so.1 -l:libggml-base.so.1 -o "$work/output/dflash2-prefix.so"
 for name in defer-inject selector-control; do
   /usr/bin/g++ -std=c++17 -O2 -fPIC -shared "${includes[@]}" "$here/$name.cpp" -L"$runtime" -Wl,-rpath,"$runtime" -l:libllama-common.so.1 -l:libllama.so.1 -ldl -o "$work/output/$name.so"
 done
 /usr/bin/g++ -std=c++17 -O2 -fPIC -shared "${includes[@]}" "$here/draft-sweep.cpp" -ldl -o "$work/output/draft-sweep.so"
-printf '5 0\n' > "$work/output/limit.txt"
+printf '7 0\n' > "$work/output/limit.txt"
 printf '1.0\n' > "$work/output/gain.txt"
 printf '%s\n' "$fingerprint" > "$work/output/build.sha256"
 if [[ -e "$out" ]]; then mv "$out" "$work/previous"; fi

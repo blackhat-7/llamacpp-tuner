@@ -305,3 +305,7 @@ Original Meta INT4 target unchanged, 262K, exact probabilistic verification with
 ## 2026-12-19: retain the tested RDNA profile after the official native ROCm trial
 Meta Muse Inference rc4 with the correct 1.5 tokenizer, official native INT4/PTN and trained hybrid KV loaded 262K. At T=1 its short prose was 31 and 32K read751/prose41.
 The original validated r563 F16/Q8 profile was restored on port6868. Reproducible temporary test downloads were freed after rejecting the trial.
+
+## 2026-12-19: Muse uses the width-specific QAD verifier and seven drafts
+Original INT4/F16/Q8 model format and exact T=1 sampler; matrix gate 30/30, 200K recall3/3, matched logits 9/9. Fresh read759, reasoning median57, visible41, code73, edit143 vs prior752/55/44/79/123.
+Keep `-ub 2048`, seven proposals for balanced cached results and edit gains. Cap15, hipBLASLt and 4096 batch trials rejected for general serving.
