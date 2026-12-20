@@ -324,3 +324,10 @@ A saved 262K chat is ~7 GiB (13 full-attention layers x 13 KB a token + up to 32
 ## 2026-12-20: Muse uses faster narrow verification and compact prefill masks
 `build.sh next` serves unchanged official INT4 weights/F16 KV, adaptive CUDA split, ub3072, larger SWA ring. 200K read1646 vs1509, reasoning92/72, code87/edit295, logits9/9 KL .000367, recall3/3.
 Mixed FFN and two-pass/gated/calibrated drafting tested. Keep them off for prose. Matched long visible 43/50 vs old48/49, shorter fast-verifier mean53. `muse-glimmer15-prefill` is rollback.
+
+## 2026-12-20: Keep two Muse profiles
+The user removed the older `muse-glimmer15-turbo`, `-r563` and `-vk` profiles. Keep `muse-glimmer15` and its proven `muse-glimmer15-prefill` rollback.
+
+## 2026-12-20: One preferred profile per other model family
+Keep `swift-qwen`, `birbot-a3b`, `strata-swift-flash-next`, `ornith-vk`, `inkling`, `qwen4-swift-abl`, `embed`, `h2o-lightning` and `video`. The user kept the best measured configuration of each family.
+Retire the alternative profiles and their stacks. `local` now contains Swift and embeddings. The two Muse profiles remain as selected above.

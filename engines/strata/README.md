@@ -179,7 +179,7 @@ Profiles and vocabulary:
 
 ## Qwen4
 
-`qwen4/build.sh` rebuilds what the `qwen4`, `qwen4-1m` and `qwen4-xtx` profiles serve. Numbers and why:
+`qwen4/build.sh` rebuilds the engine and run configs for the preferred `qwen4-swift-abl` profile. Numbers and why:
 `docs/qwen4-research.md`.
 
 - **Source:** upstream tag v0.2.26, `119f81f2eff98c9a4516fe563c90cb51ff9fd9f3`: PR #7774 (Qwen4-35B-A3B support)
