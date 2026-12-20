@@ -8,7 +8,7 @@ Each line carries its own done-check. A task too big for one session gets split 
 ### Muse Glimmer 1.5 30B (`docs/muse-glimmer15-research.md`)
 
 - [x] **Muse cold prefill 2× at 200K.** Done 2026-12-19: `build.sh prefill` builds wide FP16 matrix/attention, exact draft window and concurrent GPU pipeline. Live 204,747 cold tokens at 1,509 t/s (2.07×), full F16 KV, replica released at handoff, logits9/9/recall3/3. Prior single-GPU profile `muse-glimmer15-turbo`.
-- [~] **Muse Glimmer 1.5 INT4 with 200K+ context, prose above 150 t/s.** Glimmer Turbo with dual-GPU prefill serves at 262K, official INT4 target/draft, F16 KV, exact tree32. Live 200K read1509, rebuilt reasoning median67.6/visible50.3/code78/edit91. Prior single-GPU rollback read728/74/49.5/82/127 and public overall122/25K coding253. Next: improve draft conditioning and verifier throughput. Proposal refinement plan in `tmp/scratch/muse-glimmer15/glimmer-turbo/refinement-plan.md`. Done when 150 visible prose at T=1 and 200K with native release quality.
+- [~] **Muse Glimmer 1.5 INT4 with 200K+ context, prose above 150 t/s.** `build.sh next` serves official INT4/F16, tree32, 262K. Cold 200K1646 vs1509, reasoning92/72, code87/edit295; visible long43/50 vs matched48/49 (short 53 mean). Mixed FFN and two-pass/gated refinement tested and slower on prose. Remaining: better conditional drafter and target verifier (46 ms target+inject, ~2–3 prose tokens per step). Done when 150 visible prose at T=1 and 200K with native release quality.
 
 ### Qwen4-35B-A3B (released 2026-12-03; `docs/qwen4-research.md`)
 

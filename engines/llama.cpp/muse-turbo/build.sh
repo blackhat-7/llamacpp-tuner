@@ -7,13 +7,20 @@ mode=${1:-rdna3}
 out="$LCT_HOME/llama.cpp-glimmer-turbo-rdna3"
 backend_flags=(-DGGML_NATIVE=ON -DGGML_BACKEND_DL=OFF)
 gates=(u4-gate draft-gate lattice-gate)
+cpp_gates=()
 patches=(rdna3-port.patch)
 case "$mode" in
   rdna3) ;;
-  prefill)
+  prefill|next)
     out="$LCT_HOME/llama.cpp-glimmer-turbo-prefill"
     patches+=(prefill.patch)
     gates+=(prefill-u4-gate prefill-attention-gate)
+    if [[ "$mode" == next ]]; then
+      out="$LCT_HOME/llama.cpp-glimmer-turbo-next"
+      patches+=(next.patch)
+      gates+=(narrow-gate wide-fused-gate compact-attention-gate)
+      cpp_gates+=(ffn-split-gate attention-balance)
+    fi
     nvcc=${NVCC:-$(command -v nvcc || true)}
     if [[ -z "$nvcc" ]]; then nvcc="$HOME/cuda-13.4/opt/cuda/bin/nvcc"; fi
     [[ -x "$nvcc" ]] || { echo "Set NVCC to the CUDA toolkit compiler" >&2; exit 1; }
@@ -25,13 +32,13 @@ case "$mode" in
       -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++ -DCMAKE_CUDA_FLAGS=--allow-unsupported-compiler
       -DCMAKE_C_COMPILER=/usr/bin/gcc -DCMAKE_CXX_COMPILER=/usr/bin/g++)
     ;;
-  *) echo "Usage: $0 [rdna3|prefill]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [rdna3|prefill|next]" >&2; exit 2 ;;
 esac
 cache="$LCT_HOME/glimmer-turbo-cache"
 sdk_root="$LCT_HOME/rocm-10.2"
 revision=e922afc6eaafefa3aafe1ef5a806643171b46841
 turbo_revision=3e5dfe8808c09177b22c5d15e392531f2af3c576
-fingerprint=$(cd "$here" && sha256sum -- build.sh "${patches[@]}" "${gates[@]/%/.cu}" | sha256sum | cut -d' ' -f1)
+fingerprint=$(cd "$here" && sha256sum -- build.sh "${patches[@]}" "${gates[@]/%/.cu}" "${cpp_gates[@]/%/.cpp}" | sha256sum | cut -d' ' -f1)
 if [[ -x "$out/llama-server" && -f "$out/build.sha256" && $(cat "$out/build.sha256") == "$fingerprint" ]]; then
   echo "$out is up to date"
   exit 0
@@ -44,7 +51,7 @@ sdk="$sdk_root/lib/python3.12/site-packages"
 devel="$sdk/_rocm_sdk_devel"
 export ROCM_PATH="$devel"
 export LD_LIBRARY_PATH="$sdk/_rocm_sdk_core/lib:$sdk/_rocm_sdk_libraries/lib:$devel/lib:/usr/lib"
-if [[ "$mode" == prefill ]]; then
+if [[ "$mode" != rdna3 ]]; then
   export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$cuda_root/lib64"
   export PATH="$cuda_root/bin:$PATH"
 fi
@@ -100,6 +107,17 @@ for gate in "${gates[@]}"; do
     -L"$devel/lib" -Wl,-rpath,"$sdk/_rocm_sdk_core/lib" -Wl,-rpath,"$sdk/_rocm_sdk_libraries/lib" \
     -Wl,-rpath-link,"$sdk/_rocm_sdk_libraries/lib" -Wl,-rpath-link,"$sdk/_rocm_sdk_core/lib" -o "$work/output/$gate"
 done
+if [[ "$mode" == next ]]; then
+  for gate in "${cpp_gates[@]}"; do
+    /usr/bin/g++ -std=c++17 -O2 -I"$ggml/include" -I"$src/src" "$here/$gate.cpp" \
+      -L"$build/bin" -Wl,-rpath,'$ORIGIN' -lggml -lggml-base -pthread -o "$work/output/$gate"
+  done
+  "$nvcc" --allow-unsupported-compiler -ccbin /usr/bin/g++ -O3 -DNDEBUG -std=c++17 -arch=sm_89 \
+    -DGGML_BACKEND_BUILD -DGGML_BACKEND_SHARED -DGGML_BACKEND_DL '-DGGML_CUDA_DEVICE_ARCHES="89"' \
+    -DGGML_SHARED -DGGML_USE_CUDA -D_GNU_SOURCE -I"$ggml/include" -I"$ggml/src" -I"$cuda" -I"$src/src" \
+    -Xcompiler=-ffunction-sections,-fdata-sections -Xlinker=--gc-sections "$here/compact-attention-gate.cu" \
+    -o "$work/output/compact-attention-cuda-gate"
+fi
 printf '%s\n' "$fingerprint" > "$work/output/build.sha256"
 if [[ -e "$out" ]]; then mv "$out" "$work/previous"; fi
 mv "$work/output" "$out"

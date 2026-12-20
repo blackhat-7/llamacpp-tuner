@@ -1,0 +1,2205 @@
+diff --git a/common/spec-tree.cpp b/common/spec-tree.cpp
+--- a/common/spec-tree.cpp
++++ b/common/spec-tree.cpp
+@@ -340,13 +340,22 @@
+     return sigmoid(y);
+ }
+ 
+-common_draft_tree common_draft_tree_builder::build(const lattice & lat, const options & opt, const draw_fn & draw) const {
++common_draft_tree common_draft_tree_builder::build(const lattice & lat, const options & opt, const draw_fn & draw, const refinement * refined) const {
+     int32_t N = opt.n_nodes;
+ 
+     // in expansion order
+     std::vector<common_draft_tree::node> nodes;
+     std::vector<row>                rows;
+     std::vector<std::vector<match>> hits;
++    // Every node has one ancestry. Once it diverges from the conditioning
++    // prefix, it must continue with the unconditioned distribution.
++    const int32_t prefix_len = refined ? (int32_t) refined->prefix.size() : 0;
++    if (refined) {
++        GGML_ASSERT(prefix_len > 0 && prefix_len < lat.n_rows &&
++                refined->lat.n_rows == lat.n_rows && refined->lat.top_k == lat.top_k);
++    }
++    std::vector<bool> matches_prefix;
++    matches_prefix.reserve(N);
+     nodes.reserve(N);
+     rows .reserve(N);
+     hits .reserve(N);
+@@ -401,6 +410,10 @@
+         n.id     = id;
+         n.parent = parent;
+         n.depth  = parent < 0 ? 0 : nodes[parent].depth + 1;
++        const int32_t depth = n.depth;
++        const bool follows_prefix = refined && (parent < 0 ||
++                (matches_prefix[parent] && (depth > prefix_len || id == refined->prefix[depth - 1])));
++        matches_prefix.push_back(follows_prefix);
+         nodes.push_back(std::move(n));
+         reach.push_back(value);
+         rows .emplace_back();
+@@ -409,7 +422,12 @@
+         const int32_t v = (int32_t) nodes.size() - 1;
+         if (nodes[v].depth < opt.depth_max) {
+             row & r = rows[v];
+-            fill_row(lat, opt, nodes[v].depth, pred, hits[v], r);
++            const bool use_refined = follows_prefix && depth >= prefix_len;
++            // At the first refined prediction, the scorer used the actual
++            // predecessor for all its rows. Thereafter pred is an index into
++            // the previous candidate row from the same lattice.
++            fill_row(use_refined ? refined->lat : lat, opt, depth,
++                    use_refined && depth == prefix_len ? 0 : pred, hits[v], r);
+             r.draw = opt.draw && r.n > 1 && std::count_if(r.q, r.q + r.n, [](float q) { return q > 0.0f; }) > 1;
+             push_next(v);
+         }
+diff --git a/common/spec-tree.h b/common/spec-tree.h
+--- a/common/spec-tree.h
++++ b/common/spec-tree.h
+@@ -63,6 +63,13 @@
+         const float * row(int32_t i) const { return data + (size_t) i * stride; }
+     };
+ 
++    // A second lattice conditioned on a prefix selected before any draws.
++    // Its rows are aligned with the original lattice.
++    struct refinement {
++        lattice lat;
++        std::vector<llama_token> prefix;
++    };
++
+     // returns the index of the candidate drawn from q for node v of `nodes` (in expansion order)
+     using draw_fn = std::function<int32_t(const std::vector<common_draft_tree::node> & nodes, int32_t v, const llama_token * ids, const float * q, int32_t n)>;
+ 
+@@ -71,7 +78,7 @@
+     // tokens before id_last, only the part after the last call is indexed when the history grew
+     void set_history(const std::vector<llama_token> & prompt, llama_token id_last);
+ 
+-    common_draft_tree build(const lattice & lat, const options & opt, const draw_fn & draw) const;
++    common_draft_tree build(const lattice & lat, const options & opt, const draw_fn & draw, const refinement * refined = nullptr) const;
+ 
+     bool load_model(const std::string & path);
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -15,6 +15,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <iomanip>
+@@ -1719,6 +1720,10 @@
+ // DFlash2: walks the lattice of the selector over the top-k candidates of the block
+ struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
+     int32_t selector_top_k = 0;
++    // Proposal-only refinement: unmask this many positions before a second draft pass.
++    int32_t refine_prefix = 0;
++    float refine_gate = 0.0f;
++    float proposal_temp_scale = 1.0f;
+ 
+     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
+     std::vector<std::mt19937> dflash2_rng;
+@@ -1735,6 +1740,26 @@
+         dflash2_seed.assign(n_seq, -1);
+         tree_builders.resize(tree_opt.n_nodes > 0 ? n_seq : 0);
+         GGML_ASSERT(tree_builders.empty() || selector_top_k <= common_draft_tree_builder::K_MAX);
++        if (const char * env = std::getenv("DFLASH2_REFINE")) {
++            refine_prefix = n_seq == 1 && !tree_builders.empty() ? std::min(4, std::max(0, atoi(env))) : 0;
++        }
++        if (const char * env = std::getenv("DFLASH2_REFINE_GATE")) {
++            refine_gate = std::max(0.0f, std::min(1.0f, std::strtof(env, nullptr)));
++        }
++        if (const char * env = std::getenv("DFLASH2_PROPOSAL_TEMP_SCALE")) {
++            const float scale = std::strtof(env, nullptr);
++            if (scale > 0.0f && std::isfinite(scale)) {
++                proposal_temp_scale = scale;
++            } else {
++                LOG_WRN("%s: invalid DFLASH2_PROPOSAL_TEMP_SCALE=%s; using 1\n", __func__, env);
++            }
++        }
++        if (refine_prefix) {
++            LOG_INF("%s: proposal refinement with up to %d fixed prefix tokens, gate %.2f\n", __func__, refine_prefix, refine_gate);
++        }
++        if (proposal_temp_scale != 1.0f) {
++            LOG_INF("%s: draft-tree proposal temperature scale %.2f\n", __func__, proposal_temp_scale);
++        }
+ 
+         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
+         init({
+@@ -1829,7 +1854,13 @@
+             }
+ 
+             if (dp.result_tree) {
+-                draft_tree(dp, lattice + (size_t) (beg + 1) * n_embd_dec, n_block_tokens - 1, seq_id);
++                const common_draft_tree_builder::lattice lat = {
++                    lattice + (size_t) (beg + 1) * n_embd_dec, (size_t) n_embd_dec, n_block_tokens - 1, selector_top_k,
++                };
++                if (refine_prefix && refine_tree(dp, lat, seq_id)) {
++                    continue;
++                }
++                draft_tree(dp, lat, seq_id);
+                 continue;
+             }
+ 
+@@ -1895,11 +1926,112 @@
+         }
+     }
+ 
+-    void draft_tree(common_speculative_draft_params & dp, const float * lattice, int32_t n_rows, llama_seq_id seq_id) {
++    bool refine_tree(common_speculative_draft_params & dp, const common_draft_tree_builder::lattice & lat, llama_seq_id seq_id) {
++        // Keep at least one masked position. The selected prefix is entirely
++        // deterministic and independent of the draws the builder will make.
++        const int32_t max_prefix = std::min({ refine_prefix, lat.n_rows - 1, dp.n_max - 1 });
++        if (max_prefix <= 0) {
++            return false;
++        }
++        const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(params.ctx_dft));
++        std::vector<llama_token> prefix;
++        std::vector<float> confidence;
++        int32_t pred = 0;
++        const int32_t n_probe = max_prefix + (refine_gate > 0.0f);
++        for (int32_t depth = 0; depth < n_probe; ++depth) {
++            const float * row = lat.row(depth);
++            const float * scores = row + lat.top_k + pred*lat.top_k;
++            int32_t best = -1;
++            for (int32_t k = 0; k < lat.top_k; ++k) {
++                const llama_token id = (llama_token) row[k];
++                if (id == mask_token_id || id < 0 || id >= llama_vocab_n_tokens(vocab) || llama_vocab_is_eog(vocab, id)) {
++                    continue;
++                }
++                if (best < 0 || scores[k] > scores[best]) {
++                    best = k;
++                }
++            }
++            if (best < 0) {
++                break;
++            }
++            pred = best;
++            prefix.push_back((llama_token) row[best]);
++            if (refine_gate > 0.0f) {
++                const float temp = dp.result_q && dp.temp > 0.0f ? dp.temp : 1.0f;
++                const float hi = *std::max_element(scores, scores + lat.top_k);
++                float sum = 0.0f;
++                for (int32_t k = 0; k < lat.top_k; ++k) {
++                    sum += std::exp((scores[k] - hi)/temp);
++                }
++                confidence.push_back(std::exp((scores[best] - hi)/temp)/sum);
++            }
++        }
++        if (refine_gate > 0.0f) {
++            // The recorded target mass of the most likely draft candidate
++            // is approximately the square of its draft softmax probability.
++            // A prefix offers little benefit when it is unlikely to be
++            // reached or the next token is already strongly predicted.
++            float reach = 1.0f, best_gain = refine_gate;
++            size_t keep = 0;
++            for (size_t k = 1; k < confidence.size(); ++k) {
++                reach *= confidence[k - 1]*confidence[k - 1];
++                const float gain = reach*(1.0f - confidence[k]*confidence[k]);
++                if (gain > best_gain) {
++                    best_gain = gain;
++                    keep = k;
++                }
++            }
++            prefix.resize(keep);
++        }
++        if (prefix.empty()) {
++            return false;
++        }
++
++        // The next decode replaces h_nextn. Only the populated prefix of
++        // each packed lattice row has to survive that decode.
++        const size_t stride = (size_t) lat.top_k*(lat.top_k + 1);
++        std::vector<float> original(stride*lat.n_rows);
++        for (int32_t r = 0; r < lat.n_rows; ++r) {
++            std::copy_n(lat.row(r), stride, original.data() + r*stride);
++        }
++        const common_draft_tree_builder::lattice saved = { original.data(), stride, lat.n_rows, lat.top_k };
++
++        auto * ctx_dft = params.ctx_dft;
++        ggml_lprof_scope lp_refine("dft", "10_refine");
++        // Only remove the temporary noise block. The target features that
++        // precede pos0 still prime the same draft window for the second pass.
++        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, dp.pos0, -1));
++        batch.clear();
++        batch.add(dp.id_last, dp.pos0, seq_id, false);
++        for (int32_t i = 1; i <= lat.n_rows; ++i) {
++            const llama_token id = i <= (int32_t) prefix.size() ? prefix[i - 1] : mask_token_id;
++            batch.add(id, dp.pos0 + i, seq_id, false);
++        }
++        const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++        if (rc == 0) {
++            const float * data = llama_get_embeddings_nextn(ctx_dft);
++            GGML_ASSERT(data);
++            const common_draft_tree_builder::refinement refined = {
++                { data + n_embd_dec, (size_t) n_embd_dec, lat.n_rows, lat.top_k }, std::move(prefix),
++            };
++            lp_refine.end();
++            draft_tree(dp, saved, seq_id, &refined);
++        } else {
++            LOG_WRN("%s: refinement decode failed, rc=%d; using the first lattice\n", __func__, rc);
++            lp_refine.end();
++            draft_tree(dp, saved, seq_id);
++        }
++        return true;
++    }
++
++    void draft_tree(common_speculative_draft_params & dp, const common_draft_tree_builder::lattice & lat,
++            llama_seq_id seq_id, const common_draft_tree_builder::refinement * refined = nullptr) {
+         auto opt = tree_opt;
+         opt.depth_max = dp.n_max;
+         opt.draw      = dp.result_q != nullptr; // greedy targets are only matched
+-        opt.temp      = opt.draw ? dp.temp : 1.0f;
++        // The sampler verifies against the actual q from the builder; its
++        // temperature can be calibrated independently of the target.
++        opt.temp      = opt.draw ? dp.temp*proposal_temp_scale : 1.0f;
+         opt.entropy   = dp.entropy;
+ 
+         auto & rng     = dflash2_rng[seq_id];
+@@ -1909,7 +2041,7 @@
+             builder.set_history(*dp.prompt, dp.id_last);
+         }
+ 
+-        *dp.result_tree = builder.build({ lattice, (size_t) n_embd_dec, n_rows, selector_top_k }, opt,
++        *dp.result_tree = builder.build(lat, opt,
+             [&](const auto &, int32_t, const llama_token *, const float * q, int32_t n) {
+                 double  u   = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+                 int32_t res = -1;
+@@ -1923,7 +2055,7 @@
+                     }
+                 }
+                 return res;
+-            });
++            }, refined);
+ 
+         for (size_t i = 1; i < dp.result_tree->nodes.size(); ++i) {
+             dp.result->push_back(dp.result_tree->nodes[i].id);
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1818,6 +1818,12 @@
+             // this also applies to a split without inputs, e.g. one that follows a split that only writes to a host buffer
+             bool need_new_split = false;
+             if (node_backend_id == cur_backend_id && split_has_nodes) {
++                // The local FFN branch has to start before its independent
++                // peer finishes. Fetch the peer result in a separate split.
++                if (strncmp(node->name, "muse_ffn_sum-", 13) == 0 &&
++                        tensor_backend_id(node->src[1]) != cur_backend_id) {
++                    need_new_split = true;
++                }
+                 for (int j = 0; j < GGML_MAX_SRC; j++) {
+                     struct ggml_tensor * src = node->src[j];
+                     if (src == NULL) {
+@@ -2264,16 +2270,20 @@
+ // stream, then enqueue a pinned host upload behind the consumer's work.
+ static bool ggml_backend_sched_stage_cross_vendor(ggml_backend_sched_t sched,
+         int dst_id, ggml_backend_t src_backend, const ggml_tensor * src, ggml_tensor * dst) {
+-    if (sched->n_copies <= 1 || !getenv("MUSE_GPU_PIPELINE")) {
++    if ((sched->n_copies <= 1 || !getenv("MUSE_GPU_PIPELINE")) && !getenv("MUSE_FFN_SPLIT")) {
+         return false;
+     }
+     auto * dst_backend = sched->backends[dst_id];
+     auto * src_dev = ggml_backend_get_device(src_backend);
+     auto * dst_dev = ggml_backend_get_device(dst_backend);
++    auto * src_buf = src->view_src ? src->view_src->buffer : src->buffer;
++    auto * dst_buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
+     if (ggml_backend_dev_type(src_dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+         ggml_backend_dev_type(dst_dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+         ggml_backend_dev_backend_reg(src_dev) == ggml_backend_dev_backend_reg(dst_dev) ||
+         !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) ||
++        !src_buf || !dst_buf || src_buf->buft != ggml_backend_dev_buffer_type(src_dev) ||
++        dst_buf->buft != ggml_backend_dev_buffer_type(dst_dev) ||
+         !dst_backend->iface.set_tensor_async) {
+         return false;
+     }
+@@ -2305,8 +2315,8 @@
+         }
+     }
+     void * data = ggml_backend_buffer_get_base(stage.buffer);
++    ggml_backend_tensor_get_async(src_backend, src, data, 0, size);
+     ggml_backend_synchronize(src_backend);
+-    ggml_backend_tensor_get(src, data, 0, size);
+     ggml_backend_tensor_set_async(dst_backend, dst, data, 0, size);
+     ggml_backend_event_record(stage.event, dst_backend);
+     return true;
+@@ -2350,6 +2360,12 @@
+         return false;
+     }
+ 
++    // Destination upload is ordered after its queued work on the same
++    // stream. Fetch the other branch's result while that work is running.
++    if (ggml_backend_sched_stage_cross_vendor(sched, split_backend_id, input_backend, input, input_cpy)) {
++        return false;
++    }
++
+     // wait for the split backend to finish using the input before overwriting it
+     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+@@ -2365,9 +2381,6 @@
+     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
+     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
+     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
+-        if (ggml_backend_sched_stage_cross_vendor(sched, split_backend_id, input_backend, input, input_cpy)) {
+-            return false;
+-        }
+         ggml_backend_synchronize(input_backend);
+         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+@@ -2455,7 +2468,22 @@
+ 
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+-        if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
++        bool independent_ffn = false;
++        if (split_id > 0 && split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
++            const auto & prev = splits[split_id - 1].graph;
++            // Only this paired pair of splits is independent. Different
++            // backends have separate scratch arenas and both use the already
++            // produced layer input; the next split joins their partials.
++            const char * last = prev.n_nodes ? prev.nodes[prev.n_nodes - 1]->name : "";
++            const char * first = split->graph.n_nodes ? split->graph.nodes[0]->name : "";
++            if (strncmp(last, "muse_ffn_peer_down-", 19) == 0 &&
++                    strncmp(first, "muse_ffn_local_", 15) == 0) {
++                const char * a = strrchr(last, '-');
++                const char * b = strrchr(first, '-');
++                independent_ffn = a && b && strcmp(a, b) == 0;
++            }
++        }
++        if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id && !independent_ffn) {
+             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
+                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
+             } else {
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12,6 +12,7 @@
+ #include <numeric>
+ #include <cfloat>
+ #include <cmath>
++#include <cstdlib>
+ 
+ // ggml_compute_forward_dup
+ 
+@@ -9043,7 +9044,8 @@
+ 
+         memset(VKQ32, 0, DV*sizeof(float));
+ 
+-        const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
++        const int32_t * positions = mask && mask->type == GGML_TYPE_I32 ? (const int32_t *) mask->data : nullptr;
++        const ggml_fp16_t * mp = mask && !positions ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+ 
+         // k indices
+         const int ik3 = iq3 / rk3;
+@@ -9067,6 +9069,9 @@
+         // ref: https://arxiv.org/pdf/2112.05682.pdf
+ 
+         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
++            if (positions && (positions[ic] < 0 || positions[ic] > positions[nek1+iq1])) {
++                continue;
++            }
+             float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
+             if (bias_row) {
+                 GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
+@@ -9687,7 +9692,7 @@
+                                      ggml_get_type_traits(k->type)->to_float != nullptr);
+         const bool v_can_to_float = (v->type == GGML_TYPE_F32 || v->type == GGML_TYPE_F16 ||
+                                      ggml_get_type_traits(v->type)->to_float != nullptr);
+-        bool use_tiled = !use_ref &&
++        bool use_tiled = !use_ref && (!dst->src[3] || dst->src[3]->type != GGML_TYPE_I32) &&
+                                (q->type == GGML_TYPE_F32 &&
+                                 k_can_to_float &&
+                                 v_can_to_float &&
+@@ -13015,6 +13020,9 @@
+     const int64_t k       = ggml_get_op_params_i32(dst, 1);
+     const float   cap     = ggml_get_op_params_f32(dst, 2);
+ 
++    const int32_t * tokens = (const int32_t *) dst->src[4]->data;
++    const char * refine_env = std::getenv("DFLASH2_REFINE");
++    const bool refine = refine_env && atoi(refine_env) > 0;
+     const float * full = nullptr; // logits of the last position passed to top_k
+ 
+     const auto top_k = [&](int64_t t) {
+@@ -13032,8 +13040,10 @@
+         if (t % block == 0) {
+             continue;
+         }
+-        const std::vector<int32_t> pred = t % block == 1 ?
+-            std::vector<int32_t>(k, ((const int32_t *) dst->src[4]->data)[t - 1]) : top_k(t - 1);
++        const bool known_pred = t % block == 1 || (refine &&
++                tokens[t - 1] != tokens[(t/block + 1)*block - 1]);
++        const std::vector<int32_t> pred = known_pred ?
++            std::vector<int32_t>(k, tokens[t - 1]) : top_k(t - 1);
+         const std::vector<int32_t> cand = top_k(t);
+         for (int64_t j = 0; j < k; ++j) {
+             row[j] = (float) cand[j];
+diff --git a/ggml/src/ggml-cuda/dflash2-fuse.cu b/ggml/src/ggml-cuda/dflash2-fuse.cu
+--- a/ggml/src/ggml-cuda/dflash2-fuse.cu
++++ b/ggml/src/ggml-cuda/dflash2-fuse.cu
+@@ -303,7 +303,7 @@
+         ggml_cuda_u4_dispatch(act, [&](auto * a, auto planes) {
+             const auto kernel = conv->src[3] ? d2_conv_quantize<true, planes()> : d2_conv_quantize<false, planes()>;
+             kernel<<<dim3(nu, n_groups), dim3(32, 8), 0, ctx.stream()>>>(d2_conv_args(conv), (float *) conv->data, a, nu, ncg, (int) ggml_nrows(conv));
+-        });
++        }, int(ggml_nrows(conv)));
+     };
+     const int n = ggml_cuda_u4_try_fuse(ctx, g, im, &source);
+     if (n == 0) {
+diff --git a/ggml/src/ggml-cuda/dflash2.cu b/ggml/src/ggml-cuda/dflash2.cu
+--- a/ggml/src/ggml-cuda/dflash2.cu
++++ b/ggml/src/ggml-cuda/dflash2.cu
+@@ -9,6 +9,7 @@
+ 
+ 
+ #include <cmath>
++#include <cstdlib>
+ #include <vector>
+ 
+ // __fmul_rn/__fadd_rn: keep the rounding of the separate MUL and ADD nodes that this replaces
+@@ -508,10 +509,12 @@
+     }
+ }
+ 
++#define DFLASH2_REFINEMENT_AVAILABLE 1
++
+ // one thread per (predecessor, candidate) pair. Only the first k*(k + 1) values of a row are written
+ static __global__ void dflash2_score(
+         const dflash2_best * top, const float * gate, const nv_bfloat16 * prev, const nv_bfloat16 * next, const int * tokens, float * dst,
+-        const int rank, const int k, const int block, const int n_out, const float cap) {
++        const int rank, const int k, const int block, const int n_out, const float cap, const bool refine = false) {
+     extern __shared__ float4 smem[];
+     float4 * s_prev = smem;
+     float4 * s_next = smem + k*rank/4;
+@@ -527,6 +530,10 @@
+         return;
+     }
+ 
++    // The last row stays masked in every refined block. On entering the
++    // masked suffix, the known predecessor supplies every score row.
++    const bool known_pred = t % block == 1 || (refine &&
++            tokens[t - 1] != tokens[(t/block + 1)*block - 1]);
+     const auto load = [](const nv_bfloat16 * p, const float4 & g) {
+ #if defined(GGML_USE_HIP)
+         const float2 a = { float(p[0]), float(p[1]) }, b = { float(p[2]), float(p[3]) };
+@@ -540,7 +547,7 @@
+     for (int i = tid; i < k*rank/4; i += blockDim.x) {
+         const int j = i/(rank/4);
+         const int r = i%(rank/4)*4;
+-        const int p = t % block == 1 ? tokens[t - 1] : top[(t - 1)*k + j].id;
++        const int p = known_pred ? tokens[t - 1] : top[(t - 1)*k + j].id;
+         s_prev[i] = load(prev + (int64_t) p*rank + r, *(const float4 *) (gate + t*rank + r));
+         s_next[r/4*k + j] = load(next + (int64_t) top[t*k + j].id*rank + r, { 1.0f, 1.0f, 1.0f, 1.0f });
+     }
+@@ -581,7 +588,7 @@
+ 
+ static __global__ void dflash2_score_wide(
+         const dflash2_best * top, const float * gate, const nv_bfloat16 * prev, const nv_bfloat16 * next, const int * tokens, float * dst,
+-        const int rank, const int k, const int block, const int n_out, const float cap) {
++        const int rank, const int k, const int block, const int n_out, const float cap, const bool refine = false) {
+     extern __shared__ float4 smem[];
+     float4 * s_prev = smem;
+     uint64_t * s_next = reinterpret_cast<uint64_t *>(smem + DFLASH2_PRED_PER_BLOCK*rank/4);
+@@ -597,10 +604,12 @@
+         return;
+     }
+ 
++    const bool known_pred = t % block == 1 || (refine &&
++            tokens[t - 1] != tokens[(t/block + 1)*block - 1]);
+     for (int i = tid; i < DFLASH2_PRED_PER_BLOCK*rank/4; i += blockDim.x) {
+         const int j = pred_beg + i/(rank/4), r = i%(rank/4)*4;
+         if (j < k) {
+-            const int p = t % block == 1 ? tokens[t - 1] : top[(t - 1)*k + j].id;
++            const int p = known_pred ? tokens[t - 1] : top[(t - 1)*k + j].id;
+             const float4 v = dflash2_bf16x4(*reinterpret_cast<const uint64_t *>(prev + (int64_t) p*rank + r));
+             const float4 g = *reinterpret_cast<const float4 *>(gate + t*rank + r);
+             s_prev[i] = make_float4(v.x*g.x, v.y*g.y, v.z*g.z, v.w*g.w);
+@@ -702,16 +711,18 @@
+                     (const float *) logits->data, maxima.get(), top.get(), n_vocab, n_groups, k);
+         }
+     }
++    const char * refine_env = std::getenv("DFLASH2_REFINE");
++    const bool refine = refine_env && atoi(refine_env) > 0;
+     if (k*rank <= 4096) {
+         dflash2_score<<<n_tokens, DFLASH2_THREADS, 2*k*rank*sizeof(float), ctx.stream()>>>(
+                 top.get(), (const float *) gate->data, (const nv_bfloat16 *) dst->src[2]->data, (const nv_bfloat16 *) dst->src[3]->data,
+-                (const int *) dst->src[4]->data, (float *) dst->data, rank, k, block, (int) dst->ne[0], cap);
++                (const int *) dst->src[4]->data, (float *) dst->data, rank, k, block, (int) dst->ne[0], cap, refine);
+     } else {
+         const size_t smem = rank*(DFLASH2_PRED_PER_BLOCK*sizeof(float) + k*sizeof(nv_bfloat16));
+         dflash2_score_wide<<<dim3(n_tokens, (k + DFLASH2_PRED_PER_BLOCK - 1)/DFLASH2_PRED_PER_BLOCK),
+                 DFLASH2_SCORE_THREADS, smem, ctx.stream()>>>(
+                 top.get(), (const float *) gate->data, (const nv_bfloat16 *) dst->src[2]->data, (const nv_bfloat16 *) dst->src[3]->data,
+-                (const int *) dst->src[4]->data, (float *) dst->data, rank, k, block, (int) dst->ne[0], cap);
++                (const int *) dst->src[4]->data, (float *) dst->data, rank, k, block, (int) dst->ne[0], cap, refine);
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -881,6 +881,7 @@
+     BEST_FATTN_KERNEL_TILE    = 200,
+     BEST_FATTN_KERNEL_VEC     = 100,
+     BEST_FATTN_KERNEL_MMA_F16 = 400,
++    BEST_FATTN_KERNEL_MUSE_COMPACT = 500,
+ };
+ 
+ // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
+@@ -914,6 +915,28 @@
+     const ggml_tensor * mask  = dst->src[3];
+     const ggml_tensor * kv_rows = dst->src[5];
+ 
++    if (mask && mask->type == GGML_TYPE_I32) {
++#if !defined(GGML_USE_MUSA)
++        const int cc = ggml_cuda_info().devices[device].cc;
++#if defined(GGML_USE_HIP)
++        const bool arch_ok = GGML_CUDA_CC_IS_RDNA3(cc);
++#else
++        const bool arch_ok = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE;
++#endif
++        const bool aligned = ggml_cuda_is_aligned(K, 16) && ggml_cuda_is_aligned(V, 16);
++        if (arch_ok && aligned && Q->type == GGML_TYPE_F32 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
++            Q->ne[0] == 128 && K->ne[0] == 128 && V->ne[0] == 128 && Q->ne[2] == 32 &&
++            K->ne[2] == 2 && V->ne[2] == 2 && Q->ne[3] == 1 && K->ne[3] == 1 && V->ne[3] == 1 &&
++            K->ne[1] == V->ne[1] && K->ne[1] % 256 == 0 && mask->ne[0] == K->ne[1]+Q->ne[1] &&
++            Q->nb[0] == sizeof(float) && K->nb[0] == sizeof(half) && V->nb[0] == sizeof(half) &&
++            ggml_is_contiguous(dst) && !dst->src[4] && !kv_rows && !ggml_flash_attn_ext_has_bias(dst) &&
++            ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f) {
++            return BEST_FATTN_KERNEL_MUSE_COMPACT;
++        }
++#endif
++        return BEST_FATTN_KERNEL_NONE;
++    }
++
+     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+ 
+     if (ggml_flash_attn_ext_has_bias(dst) && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
+@@ -1210,6 +1233,7 @@
+             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
+             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
+         } break;
++        case BEST_FATTN_KERNEL_MUSE_COMPACT:
+         case BEST_FATTN_KERNEL_NONE:
+             break;
+     }
+@@ -1259,6 +1283,42 @@
+ }
+ #endif
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++// Ada's mature MMA kernel is faster than the compact experimental kernel.
++// Expand only a transient device-local mask, instead of storing separate
++// quadratic masks in both pipeline copies or sending them across PCIe.
++static __global__ void muse_expand_causal_mask(const int32_t * positions, half2 * mask, int nkv) {
++    const int q = blockIdx.y;
++    const int qp = positions[nkv+q];
++    for (int i = blockIdx.x*blockDim.x+threadIdx.x; i < nkv/2; i += gridDim.x*blockDim.x) {
++        const int2 p = reinterpret_cast<const int2 *>(positions)[i];
++        mask[(int64_t)q*(nkv/2)+i] = __floats2half2_rn(
++            p.x >= 0 && p.x <= qp ? 0.0f : -INFINITY,
++            p.y >= 0 && p.y <= qp ? 0.0f : -INFINITY);
++    }
++}
++
++static void muse_cuda_compact_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const int nkv = dst->src[1]->ne[1], nq = dst->src[0]->ne[1];
++    ggml_cuda_pool_alloc<half> scratch(ctx.pool(), (size_t)nkv*nq);
++    muse_expand_causal_mask<<<dim3(std::min(64, (nkv+511)/512), nq), 256, 0, ctx.stream()>>>(
++        (const int32_t *) dst->src[3]->data, (half2 *) scratch.ptr, nkv);
++    CUDA_CHECK(cudaGetLastError());
++    ggml_tensor mask = *dst->src[3];
++    mask.type = GGML_TYPE_F16;
++    mask.ne[0] = nkv;
++    mask.ne[1] = nq;
++    mask.nb[0] = sizeof(half);
++    mask.nb[1] = nkv*sizeof(half);
++    mask.nb[2] = (size_t)nkv*nq*sizeof(half);
++    mask.nb[3] = mask.nb[2];
++    mask.data = scratch.ptr;
++    ggml_tensor op = *dst;
++    op.src[3] = &mask;
++    ggml_cuda_flash_attn_ext_mma_f16(ctx, &op);
++}
++#endif
++
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
+ #ifdef GGML_USE_HIP
+@@ -1288,6 +1348,19 @@
+         return;
+     }
+     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
++        case BEST_FATTN_KERNEL_MUSE_COMPACT:
++#if defined(GGML_USE_HIP)
++            muse_prefill::dispatch<8,64>(ctx, dst);
++#elif !defined(GGML_USE_MUSA)
++            if (getenv("MUSE_COMPACT_CUDA_NATIVE")) {
++                muse_prefill::dispatch<4,64>(ctx, dst);
++            } else {
++                muse_cuda_compact_attention(ctx, dst);
++            }
++#else
++            GGML_ABORT("compact causal attention unavailable");
++#endif
++            break;
+         case BEST_FATTN_KERNEL_NONE:
+             GGML_ABORT("fatal error");
+         case BEST_FATTN_KERNEL_TILE:
+diff --git a/ggml/src/ggml-cuda/muse-compact-cuda.cuh b/ggml/src/ggml-cuda/muse-compact-cuda.cuh
+--- /dev/null
++++ b/ggml/src/ggml-cuda/muse-compact-cuda.cuh
+@@ -0,0 +1,145 @@
++// Included inside muse_prefill. One warp computes all 16 grouped query heads
++// of a token using native Ampere/Ada 16x8x16 tensor-core products.
++struct warp_acc { float x[4]; };
++struct warp_a { uint32_t x[4]; };
++struct warp_b { uint32_t x[2]; };
++
++static __device__ __forceinline__ uint32_t packed_half(float x, float y) {
++    const half2 h = __floats2half2_rn(x, y);
++    return *reinterpret_cast<const uint32_t *>(&h);
++}
++
++static __device__ __forceinline__ void multiply(warp_acc & c, const warp_a & a, const warp_b & b) {
++#if __CUDA_ARCH__ >= 800
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
++        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
++        : "+f"(c.x[0]), "+f"(c.x[1]), "+f"(c.x[2]), "+f"(c.x[3])
++        : "r"(a.x[0]), "r"(a.x[1]), "r"(a.x[2]), "r"(a.x[3]), "r"(b.x[0]), "r"(b.x[1]));
++#else
++    NO_DEVICE_CODE;
++#endif
++}
++
++static __device__ __forceinline__ float subgroup_max(float x) {
++    x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, 1, 4));
++    return fmaxf(x, __shfl_xor_sync(0xffffffff, x, 2, 4));
++}
++static __device__ __forceinline__ float subgroup_sum(float x) {
++    x += __shfl_xor_sync(0xffffffff, x, 1, 4);
++    return x + __shfl_xor_sync(0xffffffff, x, 2, 4);
++}
++
++template <int W, int C>
++static __global__ void __launch_bounds__(W*32, 1) wide_attention(args a) {
++    static_assert(C % 16 == 0 && 256 % C == 0, "bad KV tile");
++    struct alignas(16) storage {
++        half k[C][D+8];
++        half v[D][C+8];
++        half p[W][H][C+8];
++    };
++    __shared__ storage sm;
++    const int tid = threadIdx.x, wave = tid/32, lane = tid%32, group = lane/4, t = lane%4;
++    const int token = blockIdx.x*W + wave, kh = blockIdx.y, part = blockIdx.z;
++    const bool active = token < a.nq;
++    const int steps = a.bounds[blockIdx.x]/C;
++    const int step0 = part*steps/a.n_parts, step1 = (part+1)*steps/a.n_parts;
++
++    warp_a Q[D/16]{};
++    if (active) {
++        const float * q0 = a.q + token*a.q1 + (kh*H + group)*a.q2;
++        const float * q1 = q0 + 8*a.q2;
++#pragma unroll
++        for (int d = 0; d < D/16; ++d) {
++            const int j = d*16 + 2*t;
++            Q[d].x[0] = packed_half(q0[j], q0[j+1]);
++            Q[d].x[1] = packed_half(q1[j], q1[j+1]);
++            Q[d].x[2] = packed_half(q0[j+8], q0[j+9]);
++            Q[d].x[3] = packed_half(q1[j+8], q1[j+9]);
++        }
++    }
++    warp_acc O[D/8]{};
++    float m[2] = { MIN_SCORE, MIN_SCORE }, sum[2] = {};
++    for (int step = step0; step < step1; ++step) {
++        for (int i = tid; i < C*(D/8); i += W*32) {
++            const int c = i/(D/8), d = 8*(i%(D/8));
++            const int64_t cell = step*C + c;
++            const half * k = a.k + cell*a.k1 + kh*a.k2 + d;
++            const half * v = a.v + cell*a.v1 + kh*a.v2 + d;
++            *reinterpret_cast<uint4 *>(&sm.k[c][d]) = *reinterpret_cast<const uint4 *>(k);
++            const uint4 uv = *reinterpret_cast<const uint4 *>(v);
++            const half * values = reinterpret_cast<const half *>(&uv);
++#pragma unroll
++            for (int j = 0; j < 8; ++j) sm.v[d+j][c] = values[j];
++        }
++        __syncthreads();
++        warp_acc S[C/8]{};
++#pragma unroll
++        for (int d = 0; d < D/16; ++d) {
++#pragma unroll
++            for (int ct = 0; ct < C/8; ++ct) {
++                const half * k = &sm.k[8*ct+group][16*d+2*t];
++                const warp_b K{{*reinterpret_cast<const uint32_t *>(k), *reinterpret_cast<const uint32_t *>(k+8)}};
++                multiply(S[ct], Q[d], K);
++            }
++        }
++#pragma unroll
++        for (int row = 0; row < 2; ++row) {
++            float mn = m[row];
++#pragma unroll
++            for (int ct = 0; ct < C/8; ++ct) {
++#pragma unroll
++                for (int j = 0; j < 2; ++j) {
++                    float & v = S[ct].x[2*row+j];
++                    v = (v*a.scale + score_mask(a, token, step*C + 8*ct + 2*t+j))*LOG2_E;
++                    mn = fmaxf(mn, v);
++                }
++            }
++            mn = subgroup_max(mn);
++            const float f = exp2f(m[row] - mn);
++            m[row] = mn;
++            sum[row] *= f;
++#pragma unroll
++            for (int d = 0; d < D/8; ++d) {
++                O[d].x[2*row] *= f;
++                O[d].x[2*row+1] *= f;
++            }
++            float added = 0.0f;
++#pragma unroll
++            for (int ct = 0; ct < C/8; ++ct) {
++                const float p0 = exp2f(S[ct].x[2*row] - mn), p1 = exp2f(S[ct].x[2*row+1] - mn);
++                added += p0+p1;
++                *reinterpret_cast<uint32_t *>(&sm.p[wave][group+8*row][8*ct+2*t]) = packed_half(p0,p1);
++            }
++            sum[row] += subgroup_sum(added);
++        }
++        __syncwarp();
++#pragma unroll
++        for (int ct = 0; ct < C/16; ++ct) {
++            const half * p0 = &sm.p[wave][group][16*ct+2*t];
++            const half * p1 = &sm.p[wave][group+8][16*ct+2*t];
++            const warp_a P{{*reinterpret_cast<const uint32_t *>(p0), *reinterpret_cast<const uint32_t *>(p1),
++                *reinterpret_cast<const uint32_t *>(p0+8), *reinterpret_cast<const uint32_t *>(p1+8)}};
++#pragma unroll
++            for (int d = 0; d < D/8; ++d) {
++                const half * v = &sm.v[8*d+group][16*ct+2*t];
++                const warp_b V{{*reinterpret_cast<const uint32_t *>(v), *reinterpret_cast<const uint32_t *>(v+8)}};
++                multiply(O[d],P,V);
++            }
++        }
++        __syncthreads();
++    }
++    if (!active) return;
++#pragma unroll
++    for (int row = 0; row < 2; ++row) {
++        const int64_t out_row = (int64_t) token*KH*H + kh*H + group+8*row;
++        const int64_t pr = (int64_t) part*a.nq*KH*H + out_row;
++        const float inv = a.n_parts == 1 ? (sum[row] > 0.0f ? 1.0f/sum[row] : 0.0f) : 1.0f;
++        float * out = a.n_parts == 1 ? a.dst+out_row*D : a.parts+pr*D;
++        if (a.n_parts > 1 && t == 0) a.meta[pr] = make_float2(m[row],sum[row]);
++#pragma unroll
++        for (int d = 0; d < D/8; ++d) {
++            out[8*d+2*t] = O[d].x[2*row]*inv;
++            out[8*d+2*t+1] = O[d].x[2*row+1]*inv;
++        }
++    }
++}
+diff --git a/ggml/src/ggml-cuda/muse-wide-prefill.cuh b/ggml/src/ggml-cuda/muse-wide-prefill.cuh
+--- a/ggml/src/ggml-cuda/muse-wide-prefill.cuh
++++ b/ggml/src/ggml-cuda/muse-wide-prefill.cuh
+@@ -1,6 +1,6 @@
+ #pragma once
+ 
+-#if defined(GGML_USE_HIP)
++#if !defined(GGML_USE_MUSA)
+ #include "common-context.cuh"
+ #include <algorithm>
+ 
+@@ -9,33 +9,51 @@
+ constexpr int D = 128, H = 16, KH = 2;
+ constexpr float MIN_SCORE = -1.0e30f;
+ constexpr float LOG2_E = 1.4426950408889634f;
++#if defined(GGML_USE_HIP)
++using f16 = _Float16;
+ using frag = _Float16 __attribute__((ext_vector_type(16), aligned(2)));
+ using acc = float __attribute__((ext_vector_type(8)));
+ using half8 = _Float16 __attribute__((ext_vector_type(8)));
++#else
++using f16 = half;
++#endif
+ 
+ struct args {
+     const float * q;
+-    const _Float16 * k, * v, * mask;
++    const f16 * k, * v, * mask;
+     int64_t q1, q2, k1, k2, v1, v2, m1;
+     int * bounds;
+     float * dst, * parts;
+     float2 * meta;
+     int nq, nkv, n_parts;
+     float scale;
++    const int32_t * positions = nullptr;
+ };
+ 
+ // Scan the actual mask, not the logical positions. This also handles a cache
+ // containing holes and non-monotone masks. A partially visible tile stays live.
+ template <int W>
+-static __global__ void mask_bounds(const _Float16 * mask, int64_t stride, int nq, int nkv, int * bounds) {
++static __global__ void mask_bounds(const f16 * mask, int64_t stride, int nq, int nkv, int * bounds, const int32_t * positions) {
+     const int q0 = blockIdx.x*W;
++    int last_q = -1;
++    if (positions) {
++#pragma unroll
++        for (int w = 0; w < W; ++w) {
++            if (q0 + w < nq) last_q = max(last_q, positions[nkv + q0 + w]);
++        }
++    }
+     for (int end = nkv; end > 0; end -= 256) {
+         const int cell = end - 256 + threadIdx.x;
+         bool visible = false;
++        if (positions) {
++            const int pos = positions[cell];
++            visible = pos >= 0 && pos <= last_q;
++        } else {
+ #pragma unroll
+-        for (int w = 0; w < W; ++w) {
+-            if (q0 + w < nq && float(mask[(q0 + w)*stride + cell]) != -INFINITY) {
+-                visible = true;
++            for (int w = 0; w < W; ++w) {
++                if (q0 + w < nq && float(mask[(q0 + w)*stride + cell]) != -INFINITY) {
++                    visible = true;
++                }
+             }
+         }
+         if (__syncthreads_count(visible)) {
+@@ -50,6 +68,16 @@
+     }
+ }
+ 
++static __device__ __forceinline__ float score_mask(const args & a, int token, int cell) {
++    if (token >= a.nq) return -INFINITY;
++    if (a.positions) {
++        const int pos = a.positions[cell];
++        return pos >= 0 && pos <= a.positions[a.nkv+token] ? 0.0f : -INFINITY;
++    }
++    return float(a.mask[token*a.m1 + cell]);
++}
++
++#if defined(GGML_USE_HIP)
+ static __device__ __forceinline__ float row_max(float v) {
+ #pragma unroll
+     for (int s = 8; s > 0; s >>= 1) {
+@@ -139,7 +167,7 @@
+         float masks[C/16];
+ #pragma unroll
+         for (int ct = 0; ct < C/16; ++ct) {
+-            masks[ct] = active ? float(a.mask[token*a.m1 + step*C + 16*ct + l16]) : -INFINITY;
++            masks[ct] = score_mask(a, token, step*C + 16*ct + l16);
+         }
+         // All K operands are consumed before its LDS storage is reused for P.
+         __syncthreads();
+@@ -215,6 +243,10 @@
+ #endif
+ }
+ 
++#else
++#include "muse-compact-cuda.cuh"
++#endif // GGML_USE_HIP
++
+ // Recombine independent KV ranges using their FP32 softmax normalizers.
+ static __global__ void combine(const float * parts, const float2 * meta, float * dst, int n_parts, int n_rows) {
+     const int row = blockIdx.x, d = threadIdx.x;
+@@ -236,7 +268,7 @@
+ template <int W, int C>
+ static void launch(args a, cudaStream_t stream) {
+     const int groups = (a.nq + W - 1)/W;
+-    mask_bounds<W><<<groups, 256, 0, stream>>>(a.mask, a.m1, a.nq, a.nkv, a.bounds);
++    mask_bounds<W><<<groups, 256, 0, stream>>>(a.mask, a.m1, a.nq, a.nkv, a.bounds, a.positions);
+     wide_attention<W,C><<<dim3(groups, KH, a.n_parts), W*32, 0, stream>>>(a);
+     if (a.n_parts > 1) {
+         combine<<<a.nq*KH*H, D, 0, stream>>>(a.parts, a.meta, a.dst, a.n_parts, a.nq*KH*H);
+@@ -262,12 +294,14 @@
+         meta.alloc((size_t) n_parts*rows);
+     }
+     const args a {
+-        (const float *) q->data, (const _Float16 *) k->data, (const _Float16 *) v->data, (const _Float16 *) m->data,
++        (const float *) q->data, (const f16 *) k->data, (const f16 *) v->data,
++        m->type == GGML_TYPE_I32 ? nullptr : (const f16 *) m->data,
+         (int64_t) q->nb[1]/4, (int64_t) q->nb[2]/4,
+         (int64_t) k->nb[1]/2, (int64_t) k->nb[2]/2,
+         (int64_t) v->nb[1]/2, (int64_t) v->nb[2]/2, (int64_t) m->nb[1]/2,
+         bounds.ptr, (float *) dst->data, n_parts > 1 ? parts.ptr : nullptr, n_parts > 1 ? meta.ptr : nullptr,
+         nq, nkv, n_parts, ggml_get_op_params_f32(dst, 0),
++        m->type == GGML_TYPE_I32 ? (const int32_t *) m->data : nullptr,
+     };
+     launch<W,C>(a, ctx.stream());
+ }
+diff --git a/ggml/src/ggml-cuda/u4-kernels.cuh b/ggml/src/ggml-cuda/u4-kernels.cuh
+--- a/ggml/src/ggml-cuda/u4-kernels.cuh
++++ b/ggml/src/ggml-cuda/u4-kernels.cuh
+@@ -293,7 +293,7 @@
+ // and the same 4-byte scale and 1-byte minimum per 256 weights.
+ // As in gfx11's WMMA instructions, the high and low 16 lanes duplicate
+ // the operands. Each lane returns eight output columns, indexed 2*e+hi.
+-template <int P, int ncg, int nt, int nw, int nv, bool clamp, bool swiglu, bool lora, bool part = false>
++template <int P, int ncg, int nt, int nw, int nv, bool clamp, bool swiglu, bool lora, bool part = false, int PREFETCH = 1>
+ static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
+         const u4_mats mats, const u4_act<P> * act, const float * lora_b, const float lora_scale, const int nu, const int ncol) {
+ #if defined(__gfx1100__)
+@@ -343,36 +343,46 @@
+             const uint32_t * wq = xq[k] + (int64_t) u*512;
+             // Each pair of uint32s is 16 signed weight nibbles. The input
+             // byte operands follow the corresponding (even then odd) K order.
++            static_assert(16 % PREFETCH == 0);
+ #pragma unroll 2
+-            for (int step = 0; step < 16; ++step) {
+-                const uint2 v = *reinterpret_cast<const uint2 *>(wq + 32*step);
+-                if constexpr (P == 2) {
+-                    const u4_f16_frag w = u4_weight_frag_f16(v.x, v.y);
+-#pragma unroll
+-                    for (int c = 0; c < pairs; ++c) {
+-                        u4_f16_frag a{};
+-                        const int cg = 2*c + row/8;
+-                        if (cg < ncg) {
+-                            const u4_act<P> & y = act[(int64_t) u*ncg + cg];
+-                            const int col = row%8;
+-                            a = u4_act_frag_f16(y.q[0][step][col], y.q[1][step][col]);
++            for (int first = 0; first < 16; first += PREFETCH) {
++                uint2 packed[PREFETCH];
++#pragma unroll
++                for (int i = 0; i < PREFETCH; ++i) {
++                    packed[i] = *reinterpret_cast<const uint2 *>(wq + 32 * (first + i));
++                }
++#pragma unroll
++                for (int p = 0; p < PREFETCH; ++p) {
++                    const int step = first + p;
++                    const uint2 v = packed[p];
++                    if constexpr (P == 2) {
++                        const u4_f16_frag w = u4_weight_frag_f16(v.x, v.y);
++#pragma unroll
++                        for (int c = 0; c < pairs; ++c) {
++                            u4_f16_frag a{};
++                            const int cg = 2*c + row/8;
++                            if (cg < ncg) {
++                                const u4_act<P> & y = act[(int64_t) u*ncg + cg];
++                                const int col = row%8;
++                                a = u4_act_frag_f16(y.q[0][step][col], y.q[1][step][col]);
++                            }
++                            lower[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, w, lower[c]);
+                         }
+-                        lower[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, w, lower[c]);
+-                    }
+-                } else {
+-                    const u4_i8_frag w = u4_weight_frag(v.x, v.y);
++                    } else {
++                        const u4_i8_frag w = u4_weight_frag(v.x, v.y);
+ #pragma unroll
+-                    for (int c = 0; c < pairs; ++c) {
+-                        u4_i8_frag low{}, high{};
+-                        const int cg = 2*c + row/8;
+-                        if (cg < ncg) {
+-                            const u4_act<P> & y = act[(int64_t) u*ncg + cg];
+-                            const int col = row%8;
+-                            low  = __builtin_bit_cast(u4_i8_frag, y.q[0][step][col]);
+-                            high = __builtin_bit_cast(u4_i8_frag, y.q[1][step][col]);
++                        for (int c = 0; c < pairs; ++c) {
++                            u4_i8_frag low{}, high{};
++                            const int cg = 2*c + row/8;
++                            if (cg < ncg) {
++                                const u4_act<P> & y = act[(int64_t) u*ncg + cg];
++                                const int col = row%8;
++                                low  = __builtin_bit_cast(u4_i8_frag, y.q[0][step][col]);
++                                high = __builtin_bit_cast(u4_i8_frag, y.q[1][step][col]);
++                            }
++                            lower[c] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, low, true, w, lower[c], false);
++                            upper[c] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, high, true, w, upper[c], false);
+                         }
+-                        lower[c] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, low, true, w, lower[c], false);
+-                        upper[c] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, high, true, w, upper[c], false);
+                     }
+                 }
+             }
+diff --git a/ggml/src/ggml-cuda/u4-prefill.cuh b/ggml/src/ggml-cuda/u4-prefill.cuh
+--- a/ggml/src/ggml-cuda/u4-prefill.cuh
++++ b/ggml/src/ggml-cuda/u4-prefill.cuh
+@@ -81,10 +81,10 @@
+ // weight tile and four to eight 16-token tiles per wave. The next stripe
+ // is staged before consuming this stripe; only one workgroup barrier is
+ // needed per K iteration. Swizzle nearby weight tiles for L2 reuse.
+-template<int BM, int BN, int NW, bool CHUNKED = false>
++template<int BM, int BN, int NW, bool CHUNKED = false, bool SWIGLU = false>
+ static __global__ void __launch_bounds__(32*NW, 1) u4_wide_gemm(
+         const char * __restrict__ w, const uint4 * __restrict__ x,
+-        float * __restrict__ dst, int M, int K, int T) {
++        float * __restrict__ dst, int M, int K, int T, const char * __restrict__ up = nullptr) {
+ #if defined(__gfx1100__)
+     constexpr int KS = 2, WM = BM/16, WN = NW/WM, TN = BN/(16*WN);
+     constexpr int SWZ = 8, THREADS = NW*32;
+@@ -98,33 +98,43 @@
+     const int l16 = lane%16, hi = lane/16, wm = wave/WN, wn = wave%WN;
+     const int nu = K/256;
+     const int64_t blocks = (int64_t) M*nu;
+-    const uint2 * qw = reinterpret_cast<const uint2 *>(w);
+-    const half2 * dm = reinterpret_cast<const half2 *>(w + blocks*128);
+-    const uint8_t * mincode = reinterpret_cast<const uint8_t *>(w + blocks*132);
+-
+-    __shared__ u4_wide_lds<BM,KS> As[2];
++    constexpr int MAT = SWIGLU ? 2 : 1;
++    const uint2 * qw[MAT];
++    const half2 * dm[MAT];
++    const uint8_t * mincode[MAT];
++#pragma unroll
++    for (int m = 0; m < MAT; ++m) {
++        const char * weights = m == 0 ? w : up;
++        qw[m] = reinterpret_cast<const uint2 *>(weights);
++        dm[m] = reinterpret_cast<const half2 *>(weights + blocks*128);
++        mincode[m] = reinterpret_cast<const uint8_t *>(weights + blocks*132);
++    }
++    __shared__ u4_wide_lds<BM,KS> As[2][MAT];
+     __shared__ u4_wide_lds<BN,KS> Bs[2];
+-    u4_wide_acc sums[TN] = {};
+-    u4_wide_acc totals[CHUNKED ? TN : 1] = {};
++    u4_wide_acc sums[MAT][TN] = {};
++    u4_wide_acc totals[MAT][CHUNKED ? TN : 1] = {};
+ 
+     const auto stage = [&](int buf, int first_strip) {
+         for (int i = tid; i < BM*KS; i += THREADS) {
+             const int s = i/BM, r = i%BM, row = m0+r, ks = first_strip+s;
+-            uint2 a{}, b{}, c{}, d{};
+-            if (row < M) {
+-                const int u = ks/16, strip = ks%16;
+-                const int64_t tile = (int64_t) (row/16)*nu + u;
+-                const int64_t block = tile*16 + row%16;
+-                const uint2 raw = qw[tile*256 + strip*16 + row%16];
+-                const uint32_t q0 = raw.x ^ 0x88888888u, q1 = raw.y ^ 0x88888888u;
+-                const float2 sc = __half22float2(dm[block]);
+-                const float min = sc.y*float(mincode[block]);
+-                a = u4_wide_dequant4(q0,sc.x,min);
+-                b = u4_wide_dequant4(q0 >> 4,sc.x,min);
+-                c = u4_wide_dequant4(q1,sc.x,min);
+-                d = u4_wide_dequant4(q1 >> 4,sc.x,min);
++#pragma unroll
++            for (int m = 0; m < MAT; ++m) {
++                uint2 a{}, b{}, c{}, d{};
++                if (row < M) {
++                    const int u = ks/16, strip = ks%16;
++                    const int64_t tile = (int64_t) (row/16)*nu + u;
++                    const int64_t block = tile*16 + row%16;
++                    const uint2 raw = qw[m][tile*256 + strip*16 + row%16];
++                    const uint32_t q0 = raw.x ^ 0x88888888u, q1 = raw.y ^ 0x88888888u;
++                    const float2 sc = __half22float2(dm[m][block]);
++                    const float min = sc.y*float(mincode[m][block]);
++                    a = u4_wide_dequant4(q0,sc.x,min);
++                    b = u4_wide_dequant4(q0 >> 4,sc.x,min);
++                    c = u4_wide_dequant4(q1,sc.x,min);
++                    d = u4_wide_dequant4(q1 >> 4,sc.x,min);
++                }
++                As[buf][m].store(s,r,a,b,c,d);
+             }
+-            As[buf].store(s,r,a,b,c,d);
+         }
+         for (int i = tid; i < BN*KS; i += THREADS) {
+             const int s = i/BN, c = i%BN, token = t0+c, ks = first_strip+s;
+@@ -147,11 +157,18 @@
+         }
+ #pragma unroll
+         for (int s = 0; s < KS; ++s) {
+-            const u4_wide_frag a = As[buf].load(s,wm*16+l16);
++            u4_wide_frag a[MAT];
++#pragma unroll
++            for (int m = 0; m < MAT; ++m) {
++                a[m] = As[buf][m].load(s,wm*16+l16);
++            }
+ #pragma unroll
+             for (int n = 0; n < TN; ++n) {
+                 const u4_wide_frag b = Bs[buf].load(s,(wn*TN+n)*16+l16);
+-                sums[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b,a,sums[n]);
++#pragma unroll
++                for (int m = 0; m < MAT; ++m) {
++                    sums[m][n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b,a[m],sums[m][n]);
++                }
+             }
+         }
+         if constexpr (CHUNKED) {
+@@ -161,9 +178,12 @@
+             const int next = first_strip + KS;
+             if (next%64 == 0 || next == K/16) {
+ #pragma unroll
+-                for (int n = 0; n < TN; ++n) {
+-                    totals[n] += sums[n];
+-                    sums[n] = {};
++                for (int m = 0; m < MAT; ++m) {
++#pragma unroll
++                    for (int n = 0; n < TN; ++n) {
++                        totals[m][n] += sums[m][n];
++                        sums[m][n] = {};
++                    }
+                 }
+             }
+         }
+@@ -178,7 +198,12 @@
+             for (int e = 0; e < 8; ++e) {
+                 const int token = t0 + (wn*TN+n)*16 + 2*e + hi;
+                 if (token < T) {
+-                    dst[(int64_t) token*M + row] = CHUNKED ? totals[n][e] : sums[n][e];
++                    float value = CHUNKED ? totals[0][n][e] : sums[0][n][e];
++                    if constexpr (SWIGLU) {
++                        const float up_value = CHUNKED ? totals[1][n][e] : sums[1][n][e];
++                        value = value/(1.0f + expf(-value))*up_value;
++                    }
++                    dst[(int64_t) token*M + row] = value;
+                 }
+             }
+         }
+diff --git a/ggml/src/ggml-cuda/u4.cu b/ggml/src/ggml-cuda/u4.cu
+--- a/ggml/src/ggml-cuda/u4.cu
++++ b/ggml/src/ggml-cuda/u4.cu
+@@ -139,6 +139,27 @@
+     return true;
+ }
+ 
++static bool u4_wide_swiglu_enabled(const ggml_tensor * x) {
++    static const bool enabled = [] {
++        const char * env = getenv("GGML_HIP_U4_WIDE_SWIGLU");
++        return env && atoi(env) != 0;
++    }();
++    const auto mode = u4_wide_setting();
++    return enabled && (mode == u4_wide_mode::m64n128 || mode == u4_wide_mode::auto_tile) &&
++        x->ne[0] % 256 == 0 && x->ne[0] <= 8192 && x->nb[0] == sizeof(float) && x->nb[1] % 16 == 0;
++}
++
++static void u4_prefill_swiglu(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan) {
++    const int K = plan.nu * 256, M = plan.mats.tiles[0] * 16, T = plan.ncol;
++    ggml_cuda_pool_alloc<uint4> packed(ctx.pool(), size_t(K) * T / 8);
++    u4_wide_pack_x<<<dim3(K/256, (T+7)/8), 256, 0, ctx.stream()>>>(
++        static_cast<const float *>(plan.x->data), packed.get(), plan.x->nb[1]/sizeof(float), T);
++    CUDA_CHECK(cudaGetLastError());
++    u4_wide_gemm<64,128,8,false,true><<<dim3((M+63)/64, (T+127)/128), 256, 0, ctx.stream()>>>(
++        plan.mats.w[0], packed.get(), plan.mats.dst[0], M, K, T, plan.mats.w[1]);
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ static void u4_prefill_q4k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * w = dst->src[0];
+     const int nu = w->ne[0]/256, tiles = w->ne[1]/16;
+@@ -160,7 +181,7 @@
+ }
+ #endif
+ 
+-int ggml_cuda_u4_planes() {
++int ggml_cuda_u4_planes(int ncol) {
+     static const int planes = [] {
+         const char * env = getenv("GGML_CUDA_U4_BITS");
+ #if defined(GGML_USE_HIP)
+@@ -169,10 +190,15 @@
+         }
+         return env != nullptr && atoi(env) == 12 ? 3 : 4;
+ #else
++        // FP16-grade decode in a mixed HIP/CUDA process. Keep the existing
++        // CUDA prefill activation representation for wide prompt batches.
++        if (env != nullptr && std::strcmp(env, "fp16") == 0) {
++            return -4;
++        }
+         return env != nullptr && atoi(env) == 16 ? 4 : 3;
+ #endif
+     }();
+-    return planes;
++    return planes == -4 ? (ncol >= 128 ? 3 : 4) : planes;
+ }
+ 
+ template <int P>
+@@ -184,10 +210,15 @@
+     int nbytes_shared;
+ };
+ 
+-template <int P, int ncg, int nt, int nw, int nv, bool clamp, bool swiglu, bool lora, bool part = false>
++template <int P, int ncg, int nt, int nw, int nv, bool clamp, bool swiglu, bool lora, bool part = false, int PREFETCH = 1>
+ static u4_kernel<P> u4_get_kernel() {
+     static const u4_kernel<P> k = [] {
+-        u4_kernel<P> r = { u4_mul_mat<P, ncg, nt, nw, nv, clamp, swiglu, lora, part>, ncg, (swiglu ? nt/2 : nt)*nv, nw*nv,
++#if defined(GGML_USE_HIP)
++        const auto fn = u4_mul_mat<P, ncg, nt, nw, nv, clamp, swiglu, lora, part, PREFETCH>;
++#else
++        const auto fn = u4_mul_mat<P, ncg, nt, nw, nv, clamp, swiglu, lora, part>;
++#endif
++        u4_kernel<P> r = { fn, ncg, (swiglu ? nt/2 : nt)*nv, nw*nv,
+             std::max(1, (nw - 1)*nv*nt*ncg*4*32)*(int) sizeof(float) };
+ #if !defined(GGML_USE_HIP)
+         CUDA_CHECK(cudaFuncSetAttribute(r.fn, cudaFuncAttributeMaxDynamicSharedMemorySize, r.nbytes_shared));
+@@ -202,14 +233,36 @@
+     (void) swiglu;
+     return ncol <= 8 ? 1 : ncol <= 16 ? 2 : 4;
+ #else
+-    return ncol <= 32 ? (ncol + 7)/8 : swiglu || ggml_cuda_u4_planes() == 3 ? 4 : 8;
++    return ncol <= 32 ? (ncol + 7)/8 : swiglu || ggml_cuda_u4_planes(ncol) == 3 ? 4 : 8;
+ #endif
+ }
+ 
+ // fastest configurations on an RTX 3090
+ template <int P>
+-static u4_kernel<P> u4_select(const int ncol, const bool swiglu, const bool lora) {
++static u4_kernel<P> u4_select(const int ncol, const bool swiglu, const bool lora, const int nu) {
+ #if defined(GGML_USE_HIP)
++    static const bool fast = [] {
++        const char * env = getenv("GGML_HIP_U4_FAST_VERIFY");
++        return env && atoi(env) != 0;
++    }();
++    if constexpr (P == 2) {
++        if (fast && ncol <= 32 && !lora) {
++            // Prefetch multiple packed strips before consuming them. A
++            // longer lookahead amortizes the gate/up kernel's weight reads.
++            if (swiglu && ncol > 8) {
++                if (ncol <= 16) return u4_get_kernel<P, 2, 2, 4, 1, false, true, false, false, 8>();
++                return u4_get_kernel<P, 4, 2, 4, 1, false, true, false, false, 8>();
++            }
++            if (!swiglu) {
++                if (ncol <= 8) return u4_get_kernel<P, 1, 1, 8, 1, false, false, false, false, 4>();
++                if (ncol <= 16) {
++                    if (nu > 32) return u4_get_kernel<P, 2, 1, 4, 2, false, false, false, false, 4>();
++                    return u4_get_kernel<P, 2, 1, 8, 1, false, false, false, false, 4>();
++                }
++                return u4_get_kernel<P, 4, 1, 8, 1, false, false, false, false, 4>();
++            }
++        }
++    }
+     if (swiglu) {
+         switch (u4_ncg(ncol, swiglu)) {
+             case 1:  return u4_get_kernel<P, 1, 2, 8, 1, false, true, false>();
+@@ -230,6 +283,7 @@
+         default: return u4_get_kernel<P, 4, 1, 8, 1, false, false, false>();
+     }
+ #else
++    (void) nu;
+     constexpr bool p3 = P == 3;
+     if (swiglu) {
+         switch (u4_ncg(ncol, swiglu)) {
+@@ -269,7 +323,7 @@
+ 
+ template <int P>
+ static u4_kernel<P> u4_select(const ggml_cuda_u4_plan & plan) {
+-    return plan.mats.n_units ? u4_get_kernel<P, 2, 4, 4, 1, true, false, false, true>() : u4_select<P>(plan.ncol, plan.swiglu, plan.lora_a != nullptr);
++    return plan.mats.n_units ? u4_get_kernel<P, 2, 4, 4, 1, true, false, false, true>() : u4_select<P>(plan.ncol, plan.swiglu, plan.lora_a != nullptr, plan.nu);
+ }
+ 
+ bool ggml_cuda_u4_supported(const ggml_tensor * op) {
+@@ -292,7 +346,7 @@
+         k.fn<<<dim3(nsets, blocks), dim3(32, k.warps), k.nbytes_shared, ctx.stream()>>>(
+             plan.mats, a, plan.lora_b, plan.lora_scale, plan.nu, plan.ncol);
+         CUDA_CHECK(cudaGetLastError());
+-    });
++    }, plan.ncol);
+ }
+ 
+ u4_first ggml_cuda_u4_first(const ggml_cuda_u4_plan & plan, int & lines) {
+@@ -300,7 +354,7 @@
+     u4_first f = { plan.mats, plan.swiglu, 0, 0, plan.nu };
+     ggml_cuda_u4_dispatch(nullptr, [&](auto *, auto planes) {
+         f.units = u4_select<planes()>(plan).warps; // they split the units
+-    });
++    }, plan.ncol);
+     for (int i = 0; i < plan.mats.n; ++i) {
+         f.tiles += plan.mats.tiles[i];
+     }
+@@ -326,7 +380,7 @@
+ }
+ 
+ size_t ggml_cuda_u4_act_size(const ggml_cuda_u4_plan & plan) {
+-    return (size_t) plan.nu*u4_groups(plan)*(ggml_cuda_u4_planes() == 3 ? sizeof(u4_act<3>) : sizeof(u4_act<4>));
++    return (size_t) plan.nu*u4_groups(plan)*(ggml_cuda_u4_planes(plan.ncol) == 3 ? sizeof(u4_act<3>) : sizeof(u4_act<4>));
+ }
+ 
+ // The activations are quantized before dst is written, so dst can overlap src1.
+@@ -338,7 +392,7 @@
+         ggml_cuda_u4_dispatch(act.get(), [&](auto * a, auto planes) {
+             u4_quantize<planes()><<<dim3(plan.nu, u4_groups(plan)), dim3(32, 8), 0, ctx.stream()>>>(
+                 (const float *) plan.x->data, plan.x->nb[1]/sizeof(float), plan.lora_a, a, plan.nu, plan.ncg, plan.ncol);
+-        });
++        }, plan.ncol);
+     }
+     ggml_cuda_u4_launch(ctx, plan, act.get());
+ }
+@@ -389,7 +443,7 @@
+     char * act;
+     CUDA_CHECK(cudaMalloc(&act, nu*sizeof(u4_act<4>)));
+     ggml_cuda_u4_dispatch(act, [&](auto * a, auto planes) {
+-        const auto k = u4_select<planes()>(1, false, false);
++        const auto k = u4_select<planes()>(1, false, false, nu);
+         u4_quantize<planes()><<<dim3(nu, 1), dim3(32, 8), 0, stream>>>(x, w->ne[0], nullptr, a, nu, 1, 1);
+         k.fn<<<dim3(1, (tiles + k.tiles - 1)/k.tiles), dim3(32, k.warps), k.nbytes_shared, stream>>>(mats, a, nullptr, 0.0f, nu, 1);
+     });
+@@ -435,7 +489,8 @@
+         return false;
+     }
+ #if defined(GGML_USE_HIP)
+-    if (u4_wide_prefill(mm->src[1])) {
++    const bool wide = u4_wide_prefill(mm->src[1]);
++    if (wide && !u4_wide_swiglu_enabled(mm->src[1])) {
+         return false;
+     }
+ #endif
+@@ -449,6 +504,11 @@
+         const ggml_tensor * up   = glu->src[1];
+         if (up != nullptr && ggml_cuda_u4_is_mm(gate) && ggml_cuda_u4_is_mm(up) && gate != up && gate->src[1] == up->src[1] && ggml_are_same_shape(gate, up) &&
+                 ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU && glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu)) {
++#if defined(GGML_USE_HIP)
++            if (wide && (!ggml_cuda_u4_supported(gate) || !ggml_cuda_u4_supported(up))) {
++                return false;
++            }
++#endif
+             u4_add(mats, gate, glu);
+             u4_add(mats, up,   glu);
+             plan.swiglu  = true;
+@@ -459,6 +519,11 @@
+         }
+     }
+ 
++#if defined(GGML_USE_HIP)
++    if (wide) {
++        return false;
++    }
++#endif
+     // build_lora_mm: ADD(w*x, SCALE(b*(a*x)))
+     const ggml_op ops_lora[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_ADD };
+     const int out_lora = i + 4;
+@@ -509,6 +574,15 @@
+     if (!ggml_cuda_u4_make_plan(cgraph, i, plan) || plan.last == i || (source && plan.lora_a)) {
+         return 0;
+     }
++#if defined(GGML_USE_HIP)
++    if (u4_wide_prefill(plan.x)) {
++        if (source || !plan.swiglu) {
++            return 0;
++        }
++        u4_prefill_swiglu(ctx, plan);
++        return plan.last - i;
++    }
++#endif
+     u4_run(ctx, plan, source);
+     return plan.last - i;
+ }
+diff --git a/ggml/src/ggml-cuda/u4.cuh b/ggml/src/ggml-cuda/u4.cuh
+--- a/ggml/src/ggml-cuda/u4.cuh
++++ b/ggml/src/ggml-cuda/u4.cuh
+@@ -46,7 +46,7 @@
+     int   ncg  = 0;           // groups of 8 columns per block. Up to 32 columns: act[unit][ncg], 8*ncg >= ncol
+ };
+ 
+-int      ggml_cuda_u4_planes   ();
++int      ggml_cuda_u4_planes   (int ncol = 0);
+ size_t   ggml_cuda_u4_act_size (const ggml_cuda_u4_plan & plan); // bytes of the quantized activations
+ bool     ggml_cuda_u4_make_plan(const ggml_cgraph * cgraph, int i, ggml_cuda_u4_plan & plan);
+ void     ggml_cuda_u4_launch   (ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan, const void * act);
+@@ -54,14 +54,14 @@
+ 
+ // calls fn(act, P) with the type of the activations in use
+ template <typename F>
+-static void ggml_cuda_u4_dispatch(const void * act, F fn) {
++static void ggml_cuda_u4_dispatch(const void * act, F fn, int ncol = 0) {
+ #if defined(GGML_USE_HIP)
+-    if (ggml_cuda_u4_planes() == 2) {
++    if (ggml_cuda_u4_planes(ncol) == 2) {
+         fn((u4_act<2> *) act, std::integral_constant<int, 2>());
+         return;
+     }
+ #endif
+-    if (ggml_cuda_u4_planes() == 3) {
++    if (ggml_cuda_u4_planes(ncol) == 3) {
+         fn((u4_act<3> *) act, std::integral_constant<int, 3>());
+     } else {
+         fn((u4_act<4> *) act, std::integral_constant<int, 4>());
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5595,7 +5595,11 @@
+     }
+ 
+     if (mask) {
+-        GGML_ASSERT(mask->type == GGML_TYPE_F16);
++        // A compact causal mask holds K positions followed by Q positions.
++        // Negative K positions identify unused cells.
++        GGML_ASSERT(mask->type == GGML_TYPE_F16 || (mask->type == GGML_TYPE_I32 &&
++            !kv_rows && max_bias == 0.0f && logit_softcap == 0.0f && q->ne[3] == 1 &&
++            mask->ne[0] == k->ne[1] + q->ne[1] && ggml_is_vector(mask)));
+         GGML_ASSERT(ggml_is_contiguous(mask));
+         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -620,6 +620,13 @@
+             !model.has_tensor_overrides() &&
+             cparams.moe_cache_size == 0; // not supported by the MoE cache
+ 
++        // A serving FFN-sharded Muse graph uses both devices within a single
++        // layer. The prefill replica still pipelines complete layer ranges.
++        if (model.arch == LLM_ARCH_MUSE_GLIMMER && !params.borrow_prefill_kv &&
++                !model.layers.empty() && model.layers.front().muse_ffn_up_peer) {
++            pipeline_parallel = false;
++        }
++
+         // pipeline parallelism requires support for async compute and events in all devices
+         if (pipeline_parallel) {
+             for (auto & backend : backends) {
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -75,6 +75,12 @@
+         const llama_kv_cache_context * mctx,
+         const llama_ubatch & ubatch,
+         const llama_cparams & cparams) {
++    if (attn_mask.raw && attn_mask.raw->type == GGML_TYPE_I32) {
++        return cparams.offload_kqv && cparams.causal_attn && !ubatch.tree_parent &&
++            ubatch.n_seqs_unq == 1 && !ubatch.is_pos_2d() && ubatch.n_tokens >= 128 &&
++            attn_mask.n_kv == mctx->get_n_kv() &&
++            attn_mask.raw->ne[0] == int64_t(attn_mask.n_kv) + ubatch.n_tokens;
++    }
+     const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
+     const auto     n_tokens  = ubatch.n_tokens;
+@@ -4219,7 +4225,22 @@
+         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
+         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
+ 
+-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
++        // A single causal text prefill can pass physical cache positions and
++        // query positions instead of allocating a quadratic F16 mask.
++        const bool compact = getenv("MUSE_COMPACT_PREFILL_MASK") &&
++            model.arch == LLM_ARCH_MUSE_GLIMMER && cparams.offload_kqv &&
++            cparams.flash_attn && cparams.causal_attn && !cparams.training && !cparams.kv_quantized &&
++            !hparams.use_alibi && !hparams.attn_soft_cap && ubatch.n_tokens >= 128 &&
++            ubatch.n_seqs_unq == 1 && !ubatch.is_pos_2d() && !ubatch.tree_parent;
++        if (compact) {
++            auto & mask = inp->self_attn_mask;
++            mask.n_kv = mctx_cur->get_base()->get_n_kv();
++            mask.raw = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, int64_t(mask.n_kv) + ubatch.n_tokens);
++            ggml_set_input(mask.raw);
++            ggml_set_name(mask.raw, "attn_inp_causal_positions");
++        } else {
++            inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
++        }
+     }
+ 
+     {
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <cstdlib>
+ 
+ //
+ // llama_kv_cache_iswa
+@@ -70,6 +71,15 @@
+ 
+     const uint32_t size_base = kv_size;
+ 
++    // The borrowed prefill replica may use larger physical batches than the
++    // serving context. Reserve enough ring cells for both batch geometries.
++    if (!borrow_prefill && model.arch == LLM_ARCH_MUSE_GLIMMER && n_seq_max == 1 &&
++            getenv("MUSE_GPU_PIPELINE") && getenv("MUSE_COMPACT_PREFILL_MASK")) {
++        if (const char * env = getenv("MUSE_PREFILL_UBATCH")) {
++            const int value = atoi(env);
++            if (value >= 128) n_ubatch = std::max(n_ubatch, std::min(size_base, uint32_t(value)));
++        }
++    }
+     // note: the SWA cache is always padded to 256 for performance
+     //       https://github.com/ggml-org/llama.cpp/issues/17037
+     uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -2133,6 +2133,19 @@
+         return;
+     }
+ 
++    if (attn_mask.raw && attn_mask.raw->type == GGML_TYPE_I32) {
++        if (attn_mask.raw->buffer) {
++            GGML_ASSERT(causal_attn && n_stream == 1 && ubatch->n_seqs_unq == 1 && !ubatch->tree_parent);
++            GGML_ASSERT(swa_type == LLAMA_SWA_TYPE_NONE && !ubatch->is_pos_2d());
++            GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.raw->buffer));
++            GGML_ASSERT(attn_mask.raw->ne[0] == int64_t(attn_mask.n_kv) + ubatch->n_tokens);
++            int32_t * data = (int32_t *) attn_mask.raw->data;
++            v_cells[0].get_seq_pos(ubatch->seq_id[0][0], data, attn_mask.n_kv);
++            std::copy_n(ubatch->pos, ubatch->n_tokens, data + attn_mask.n_kv);
++        }
++        return;
++    }
++
+     // the mask is left unallocated when the graph only stores K/V without attending
+     if (attn_mask.raw && attn_mask.raw->buffer) {
+         ggml_tensor * dst = attn_mask.raw;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1222,6 +1222,43 @@
+     return env == nullptr || atoi(env) != 0;
+ }
+ 
++std::array<ggml_tensor *, 2> llama_model_loader::create_muse_ffn_pair(const std::string & name,
++        int64_t k, int64_t n, int64_t local_ff, bool down, ggml_backend_dev_t local, ggml_backend_dev_t peer) {
++    const auto & w = require_weight(name.c_str());
++    const auto * t = check_tensor_dims(name, { k, n }, true, false);
++    const int64_t ff = down ? k : n;
++    if (t->type != GGML_TYPE_Q4_K || !q4u_enabled() || k % 256 || n % 16 ||
++            local_ff <= 0 || local_ff >= ff || local_ff % 256 || ff % 256 ||
++            (!use_mmap && !no_alloc) || !local || !peer) {
++        throw std::runtime_error("Muse FFN split requires mmap, the original Q4_K target and block-aligned GPU shards");
++    }
++
++    std::array<ggml_tensor *, 2> shards = {};
++    int64_t begin = 0;
++    for (int i = 0; i < 2; ++i) {
++        const int64_t width = i == 0 ? local_ff : ff - local_ff;
++        const auto dev = i == 0 ? local : peer;
++        const auto buft = ggml_backend_dev_buffer_type(dev);
++        const ctx_key key { buft, false };
++        auto & ctx = ctx_map[key];
++        if (!ctx) {
++            // There can be two tensors for each of the three FFN weights.
++            const size_t mem_size = ggml_tensor_overhead() * (n_tensors + 3*52 + 1 + 2*52);
++            ctx.reset(ggml_init({mem_size, nullptr, true}));
++            if (!ctx) throw std::runtime_error("failed to create Muse FFN weight context");
++        }
++        auto * part = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_U, down ? width : k, down ? n : width);
++        ggml_format_name(part, "%s.part%d", name.c_str(), i);
++        muse_ffn_shards.emplace(part, muse_ffn_shard{ &w, down ? begin : 0, down ? 0 : begin });
++        shards[i] = part;
++        size_data += ggml_nbytes(part);
++        begin += width;
++    }
++    size_data -= ggml_nbytes(t);
++    n_created++;
++    return shards;
++}
++
+ struct ggml_tensor * llama_model_loader::create_tensor(
+         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
+         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+@@ -1901,6 +1938,32 @@
+     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
+     ggml_backend_buffer_ptr read_buf;
+     for (struct ggml_tensor * cur : tensors) {
++        if (borrowed_tensors.count(cur)) continue;
++
++        // Preserve the original Q4_K blocks when splitting the FFN's neuron
++        // dimension. Down projections split columns; gate and up split rows.
++        if (auto it = muse_ffn_shards.find(cur); it != muse_ffn_shards.end()) {
++            const auto & shard = it->second;
++            const auto & w = *shard.weight;
++            const auto * data = static_cast<const uint8_t *>(mappings.at(w.idx)->addr()) + w.offs;
++            const int64_t nu = cur->ne[0]/256;
++            const int64_t rows = cur->ne[1];
++            const int64_t full_nu = w.tensor->ne[0]/256;
++            const int64_t blocks = nu*rows;
++            auto raw = q4u_slice_q4k(data, full_nu, nu, rows, shard.k0, shard.row0);
++            if (!q4u_is_uniform(raw.data(), blocks)) {
++                throw std::runtime_error(format("Muse FFN shard '%s' is not uniform Q4_K", cur->name));
++            }
++            std::vector<uint8_t> packed(blocks*133);
++            const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(cur->buffer));
++            const bool amd = dev && std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))) == "ROCm";
++            q4u_from_q4k(raw.data(), nu, rows/16, reinterpret_cast<uint32_t *>(packed.data()),
++                    reinterpret_cast<uint32_t *>(packed.data() + blocks*128), packed.data() + blocks*132, amd);
++            ggml_backend_tensor_set(cur, packed.data(), 0, packed.size());
++            size_done += packed.size();
++            if (progress_callback && !progress_callback(float(size_done)/size_data, progress_callback_user_data)) return false;
++            continue;
++        }
+         const auto * weight = get_weight(ggml_get_name(cur));
+         if (weight == nullptr) {
+             // this can happen with split experts models
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -9,12 +9,14 @@
+ 
+ #include "ggml-cpp.h"
+ 
++#include <array>
+ #include <cstddef>
+ #include <cstring>
+ #include <map>
+ #include <set>
+ #include <stdexcept>
+ #include <unordered_map>
++#include <unordered_set>
+ 
+ // lists of buffer types used for each layer
+ using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
+@@ -175,6 +177,16 @@
+ 
+     std::map<ctx_key, ggml_context_ptr, ctx_key_comparator> ctx_map;
+ 
++    struct muse_ffn_shard {
++        const llama_tensor_weight * weight;
++        int64_t k0;
++        int64_t row0;
++    };
++    std::unordered_map<const ggml_tensor *, muse_ffn_shard> muse_ffn_shards;
++    std::unordered_set<const ggml_tensor *> borrowed_tensors;
++    std::array<ggml_tensor *, 2> create_muse_ffn_pair(const std::string & name, int64_t k, int64_t n,
++            int64_t local_ff, bool down, ggml_backend_dev_t local, ggml_backend_dev_t peer);
++
+     // buffer types of the matmul weights, their scales are placed with them
+     std::unordered_map<std::string, ggml_backend_buffer_type_t> matmul_weight_bufts;
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2079,28 +2079,38 @@
+         // A prefill-only replica may share the read-only weights of the serving model.
+         // Buffer types are backend-specific (including the compact Q4_U layout).
+         if (params.borrow_weights && !ml.no_alloc) {
++            // With split FFNs a replica shares a subset of each device's
++            // weight buffer. The other shard must be local to its layer.
++            const bool partial = !ml.muse_ffn_shards.empty() && !ggml_backend_buft_is_host(buft);
++            auto can_share = [&](const ggml_tensor * t) {
++                const auto * src = params.borrow_weights->get_tensor(t->name);
++                return src && src->buffer && ggml_backend_buffer_get_type(src->buffer) == buft &&
++                    src->type == t->type && ggml_are_same_shape(src, t) && ggml_are_same_stride(src, t);
++            };
+             bool shared = true;
+             for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+-                const auto * src = params.borrow_weights->get_tensor(t->name);
+-                if (!src || !src->buffer || ggml_backend_buffer_get_type(src->buffer) != buft ||
+-                    (src->type != t->type || !ggml_are_same_shape(src, t) || !ggml_are_same_stride(src, t))) {
++                if (!can_share(t)) {
+                     shared = false;
+                     break;
+                 }
+             }
+-            if (shared) {
++            if (shared || partial) {
+                 size_t bytes = 0;
+                 for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
++                    if (partial && !can_share(t)) continue;
+                     const auto * src = params.borrow_weights->get_tensor(t->name);
+                     t->data = src->data;
+                     t->buffer = src->buffer;
+                     t->extra = src->extra;
+                     bytes += ggml_nbytes(t);
++                    ml.borrowed_tensors.insert(t);
+                 }
+                 ml.size_done += bytes;
+-                LLAMA_LOG_INFO("%s: borrowed %zu MiB of %s weights\n", __func__, bytes >> 20, ggml_backend_buft_name(buft));
+-                pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::vector<ggml_backend_buffer_ptr>{});
+-                continue;
++                if (bytes) LLAMA_LOG_INFO("%s: borrowed %zu MiB of %s weights\n", __func__, bytes >> 20, ggml_backend_buft_name(buft));
++                if (shared) {
++                    pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::vector<ggml_backend_buffer_ptr>{});
++                    continue;
++                }
+             }
+         }
+ 
+diff --git a/src/llama-model.h b/src/llama-model.h
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -359,6 +359,9 @@
+     struct ggml_tensor * ffn_gate     = nullptr; // w1
+     struct ggml_tensor * ffn_down     = nullptr; // w2
+     struct ggml_tensor * ffn_up       = nullptr; // w3
++    struct ggml_tensor * muse_ffn_gate_peer = nullptr;
++    struct ggml_tensor * muse_ffn_down_peer = nullptr;
++    struct ggml_tensor * muse_ffn_up_peer = nullptr;
+     struct ggml_tensor * ffn_gate_enc = nullptr;
+     struct ggml_tensor * ffn_down_enc = nullptr;
+     struct ggml_tensor * ffn_up_enc   = nullptr;
+diff --git a/src/llama-q4u.h b/src/llama-q4u.h
+--- a/src/llama-q4u.h
++++ b/src/llama-q4u.h
+@@ -14,6 +14,17 @@
+ 
+ static constexpr size_t Q4K_BLOCK_SIZE = 144; // u16 d, u16 dmin, u8 scales[12], u8 q[128]
+ 
++// Gather complete Q4_K blocks without changing scale, offset or weight codes.
++static inline std::vector<uint8_t> q4u_slice_q4k(const uint8_t * data, int64_t full_nu,
++        int64_t nu, int64_t rows, int64_t k0, int64_t row0) {
++    std::vector<uint8_t> out(nu*rows*Q4K_BLOCK_SIZE);
++    for (int64_t r = 0; r < rows; ++r) {
++        const int64_t offset = (row0 + r)*full_nu + k0/256;
++        memcpy(out.data() + r*nu*Q4K_BLOCK_SIZE, data + offset*Q4K_BLOCK_SIZE, nu*Q4K_BLOCK_SIZE);
++    }
++    return out;
++}
++
+ static inline void q4u_parallel_for(int64_t n, const std::function<void(int64_t)> & fn) {
+     const int nth = std::min<int64_t>(n, std::clamp<int>(std::thread::hardware_concurrency()/2, 1, 12));
+     std::atomic<int64_t> next{0};
+diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -4,6 +4,7 @@
+ #include "ggml-lprof.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstdlib>
+ #include <cstring>
+ 
+@@ -142,6 +143,11 @@
+ 
+ // DFlash2 selector: top-k candidates per block position plus the pairwise
+ // transition scores, packed into the nextn output slot for the CPU-side walk.
++static int dflash2_refine_prefix() {
++    const char * env = std::getenv("DFLASH2_REFINE");
++    return env ? std::min(4, std::max(0, atoi(env))) : 0;
++}
++
+ static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, bool partial) {
+     ggml_context * ctx0 = g.ctx0;
+     auto         & res  = g.res;
+@@ -248,10 +254,23 @@
+         packed = ggml_concat(ctx0, packed, score_run(1, 1, anchor_ids), 1);
+     }
+     if (block_size > 2) {
+-        ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
+-                ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
+-                        cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
+-                top_k * (block_size - 2) * n_blocks);
++        ggml_tensor * prev_ids = ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
++                cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1]));
++        if (dflash2_refine_prefix()) {
++            // Choose the actual predecessor for unmasked input positions.
++            // Token IDs fit exactly in float; arithmetic masks let the same
++            // graph handle both passes and any prefix length.
++            ggml_tensor * actual = ggml_cont(ctx0, ggml_view_2d(ctx0, tokens, block_size - 2, n_blocks,
++                    tokens_per_block * tokens->nb[0], tokens->nb[0]));
++            actual = ggml_reshape_3d(ctx0, ggml_cast(ctx0, actual, GGML_TYPE_F32), 1, block_size - 2, n_blocks);
++            ggml_tensor * known = ggml_step(ctx0, ggml_abs(ctx0,
++                    ggml_scale_bias(ctx0, actual, 1.0f, -(float) model.vocab.token_mask())));
++            ggml_tensor * actual_f = ggml_repeat(ctx0, ggml_mul(ctx0, actual, known), prev_ids);
++            ggml_tensor * candidate_f = ggml_cast(ctx0, prev_ids, GGML_TYPE_F32);
++            ggml_tensor * unknown = ggml_repeat(ctx0, ggml_scale_bias(ctx0, known, -1.0f, 1.0f), candidate_f);
++            prev_ids = ggml_cast(ctx0, ggml_add(ctx0, actual_f, ggml_mul(ctx0, candidate_f, unknown)), GGML_TYPE_I32);
++        }
++        prev_ids = ggml_reshape_1d(ctx0, prev_ids, top_k * (block_size - 2) * n_blocks);
+         packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
+     }
+ 
+@@ -261,28 +280,51 @@
+     ggml_build_forward_expand(g.gf, packed);
+ }
+ 
+-// a draft block is the anchor followed by mask tokens: the host looks up only these two embeddings and uploads them once
++// A draft block has only an anchor, mask and (when refining) a short
++// prefix. Gather each distinct embedding once. Both passes use fixed
++// input shapes so the captured GPU graph remains reusable.
+ class llm_graph_input_block_rows : public llm_graph_input_i {
+ public:
+-    static bool fits(const llama_ubatch & ubatch) {
+-        const llama_token * t = ubatch.token;
+-        return t && ubatch.n_tokens > 2 && std::all_of(t, t + ubatch.n_tokens, [t](llama_token x) { return x == t[0] || x == t[1]; });
++    static bool fits(const llama_ubatch & ubatch, size_t max_rows) {
++        if (!ubatch.token || ubatch.n_tokens <= 2) {
++            return false;
++        }
++        std::array<llama_token, 6> distinct{};
++        size_t count = 0;
++        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++            if (std::find(distinct.begin(), distinct.begin() + count, ubatch.token[i]) == distinct.begin() + count) {
++                if (count == max_rows) {
++                    return false;
++                }
++                distinct[count++] = ubatch.token[i];
++            }
++        }
++        return true;
+     }
+ 
+     void set_input(const llama_ubatch * ubatch) override {
+         std::vector<int32_t> idx(ubatch->n_tokens);
++        std::array<llama_token, 6> distinct{};
++        distinct.fill(ubatch->token[0]);
++        size_t count = 0;
+         for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+-            idx[i] = ubatch->token[i] != ubatch->token[0];
++            const auto end = distinct.begin() + count;
++            const auto it = std::find(distinct.begin(), end, ubatch->token[i]);
++            idx[i] = (int32_t) (it - distinct.begin());
++            if (it == end) {
++                GGML_ASSERT(count < (size_t) ids->ne[0]);
++                distinct[count++] = ubatch->token[i];
++            }
+         }
+-        ggml_backend_tensor_set(ids,  ubatch->token, 0, ggml_nbytes(ids));
+-        ggml_backend_tensor_set(rows, idx.data(),    0, ggml_nbytes(rows));
++        ggml_backend_tensor_set(ids,  distinct.data(), 0, ggml_nbytes(ids));
++        ggml_backend_tensor_set(rows, idx.data(),      0, ggml_nbytes(rows));
+     }
+ 
+     bool can_reuse(const llm_graph_params & params) override {
+-        return params.ubatch.n_tokens == rows->ne[0] && fits(params.ubatch);
++        return params.ubatch.n_tokens == rows->ne[0] && fits(params.ubatch, (size_t) ids->ne[0]);
+     }
+ 
+-    ggml_tensor * ids  = nullptr; // I32 [2], the anchor and the mask token
++    ggml_tensor * ids  = nullptr; // distinct token IDs, padded to the configured maximum
+     ggml_tensor * rows = nullptr; // I32 [n_tokens], index into ids
+ };
+ 
+@@ -295,9 +337,10 @@
+ 
+     ggml_tensor * inp_tokens = build_inp_tokens();
+     ggml_tensor * inp_embd   = nullptr;
+-    if ((ggml_draftopt() & 8) && llm_graph_input_block_rows::fits(ubatch)) {
++    const int32_t max_rows = 2 + dflash2_refine_prefix();
++    if ((ggml_draftopt() & 8) && llm_graph_input_block_rows::fits(ubatch, max_rows)) {
+         auto inp = std::make_unique<llm_graph_input_block_rows>();
+-        inp->ids  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 2);
++        inp->ids  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, max_rows);
+         inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+         ggml_set_input(inp->ids);
+         ggml_set_input(inp->rows);
+diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
+--- a/src/models/muse-glimmer.cpp
++++ b/src/models/muse-glimmer.cpp
+@@ -1,5 +1,7 @@
+ #include "models.h"
+ 
++#include <algorithm>
++
+ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
+@@ -19,9 +21,28 @@
+     }
+ }
+ 
+-void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
++void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader & ml) {
+     LLAMA_LOAD_LOCALS;
+ 
++    const char * split_env = getenv("MUSE_FFN_SPLIT");
++    const int peer_groups = split_env ? atoi(split_env) : 0;
++    const bool split_ffn = peer_groups != 0;
++    const int64_t local_ff = n_ff - int64_t(peer_groups)*256;
++    auto * const amd = ggml_backend_dev_by_name("ROCm0");
++    auto * const nv = ggml_backend_dev_by_name("CUDA0");
++    if (split_ffn) {
++        const bool have_both = amd && nv && devices.size() == 2 &&
++            std::any_of(devices.begin(), devices.end(), [&](const auto & d) { return d.dev == amd; }) &&
++            std::any_of(devices.begin(), devices.end(), [&](const auto & d) { return d.dev == nv; });
++        if (!have_both || local_ff <= 0 || local_ff >= n_ff || n_layer != 52 || n_ff != 19968 || n_embd != 6656 ||
++                params.split_mode != LLAMA_SPLIT_MODE_LAYER || n_gpu_layers() <= n_layer ||
++                (!params.borrow_weights && dev_output() != amd)) {
++            throw std::runtime_error("MUSE_FFN_SPLIT requires Muse 1.5 INT4, ROCm0 and CUDA0, fully offloaded layer split, main target on ROCm0");
++        }
++        LLAMA_LOG_INFO("%s: FFN neuron partitions %lld/%lld, %s\n", __func__, (long long)local_ff,
++            (long long)(n_ff-local_ff), params.borrow_weights ? "local prefill replica" : "mixed GPU target");
++    }
++
+     tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
+     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+@@ -49,9 +70,23 @@
+         layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), {n_embd}, 0);
+ 
+         // Dense FFN (unlike afmoe, no MoE branches).
+-        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
+-        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+-        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
++        if (split_ffn) {
++            auto * const local = dev_layer(i);
++            if (!params.borrow_weights && local != amd) {
++                throw std::runtime_error("MUSE_FFN_SPLIT serving layers must be placed on ROCm0 (-ts 1,0)");
++            }
++            auto * const peer = params.borrow_weights ? local : nv;
++            auto gate = ml.create_muse_ffn_pair(tn(LLM_TENSOR_FFN_GATE, "weight", i).str(), n_embd, n_ff, local_ff, false, local, peer);
++            auto down = ml.create_muse_ffn_pair(tn(LLM_TENSOR_FFN_DOWN, "weight", i).str(), n_ff, n_embd, local_ff, true, local, peer);
++            auto up   = ml.create_muse_ffn_pair(tn(LLM_TENSOR_FFN_UP,   "weight", i).str(), n_embd, n_ff, local_ff, false, local, peer);
++            layer.ffn_gate = gate[0]; layer.muse_ffn_gate_peer = gate[1];
++            layer.ffn_down = down[0]; layer.muse_ffn_down_peer = down[1];
++            layer.ffn_up   = up[0];   layer.muse_ffn_up_peer   = up[1];
++        } else {
++            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
++            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
++            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
++        }
+     }
+ }
+ 
+@@ -157,13 +192,49 @@
+         cb(cur, "ffn_norm", il);
+ 
+         // SwiGLU dense FFN
+-        cur = build_ffn(cur,
+-                model.layers[il].ffn_up,   NULL,
+-                model.layers[il].ffn_gate, NULL,
+-                model.layers[il].ffn_down, NULL,
+-                NULL,
+-                LLM_FFN_SILU, LLM_FFN_PAR, il);
+-        cb(cur, "ffn_out", il);
++        const auto & lyr = model.layers[il];
++        if (lyr.muse_ffn_up_peer) {
++            // A neuron partition needs no cross-device reduction between up,
++            // gate and down. Launch the peer first; independent local work
++            // overlaps it, then add the partials before the original norm.
++            auto backend_of = [&](ggml_tensor * w) {
++                auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
++                for (int b = 0; b < ggml_backend_sched_get_n_backends(sched); ++b) {
++                    auto backend = ggml_backend_sched_get_backend(sched, b);
++                    if (ggml_backend_get_device(backend) == dev) return backend;
++                }
++                GGML_ABORT("missing Muse FFN shard backend");
++            };
++            auto build_part = [&](ggml_tensor * up, ggml_tensor * gate, ggml_tensor * down, bool peer) {
++                auto * backend = backend_of(up);
++                auto place = [&](ggml_tensor * t, const char * name) {
++                    cb(t, name, il);
++                    ggml_backend_sched_set_tensor_backend(sched, t, backend);
++                    return t;
++                };
++                auto * u = place(build_lora_mm(up, cur), peer ? "muse_ffn_peer_up" : "muse_ffn_local_up");
++                auto * g = place(build_lora_mm(gate, cur), peer ? "muse_ffn_peer_gate" : "muse_ffn_local_gate");
++                auto * a = place(ggml_swiglu_split(ctx0, g, u), peer ? "muse_ffn_peer_act" : "muse_ffn_local_act");
++                auto * d = place(build_lora_mm(down, a), peer ? "muse_ffn_peer_down" : "muse_ffn_local_down");
++                ggml_build_forward_expand(gf, d);
++                return d;
++            };
++            auto * local_backend = backend_of(lyr.ffn_up);
++            ggml_backend_sched_set_tensor_backend(sched, cur, local_backend);
++            auto * p = build_part(lyr.muse_ffn_up_peer, lyr.muse_ffn_gate_peer, lyr.muse_ffn_down_peer, true);
++            auto * l = build_part(lyr.ffn_up, lyr.ffn_gate, lyr.ffn_down, false);
++            cur = ggml_add(ctx0, l, p);
++            cb(cur, "muse_ffn_sum", il);
++            ggml_backend_sched_set_tensor_backend(sched, cur, local_backend);
++        } else {
++            cur = build_ffn(cur,
++                    lyr.ffn_up,   NULL,
++                    lyr.ffn_gate, NULL,
++                    lyr.ffn_down, NULL,
++                    NULL,
++                    LLM_FFN_SILU, LLM_FFN_PAR, il);
++        }
++        if (!lyr.muse_ffn_up_peer) cb(cur, "ffn_out", il);
+ 
+         cur = ggml_rms_norm(ctx0, cur, post_norm_eps);
+         cur = ggml_mul(ctx0, cur, model.layers[il].ffn_post_norm);
+diff --git a/tests/test-tree-sampling.cpp b/tests/test-tree-sampling.cpp
+--- a/tests/test-tree-sampling.cpp
++++ b/tests/test-tree-sampling.cpp
+@@ -1,6 +1,6 @@
+ // statistical test of draft tree verification: text generated with trees has the distribution of plain sampling
+ // uses the real tree builder, the real acceptance and the commit by cell on a tiny random muse-glimmer (vocab 128, top-k 5)
+-// usage: test-tree-sampling [trials=100000] [N=8] [fitted=1] [break=0]   break=1: control with a wrong q, has to fail
++// usage: test-tree-sampling [trials=100000] [N=8] [fitted=1] [break=0] [refine=0]   break=1: control with a wrong q, has to fail
+ #define main archs_main
+ #include "test-llama-archs.cpp"
+ #undef main
+@@ -10,12 +10,76 @@
+ 
+ static const int D = 3; // tokens compared
+ 
++static void check_refinement_routing() {
++    constexpr int K = 3, R = 4, stride = K*(K + 1);
++    std::vector<float> first(R*stride), second(R*stride);
++    for (int r = 0; r < R; ++r) {
++        for (int k = 0; k < K; ++k) {
++            first[r*stride + k] = 100 + r*K + k;
++            second[r*stride + k] = 500 + r*K + k;
++            for (int pred = 0; pred < K; ++pred) {
++                first[r*stride + K + pred*K + k] = -0.35f*k - 0.45f*std::abs(pred - k);
++                second[r*stride + K + pred*K + k] = -0.55f*k - 0.32f*std::abs(pred - k);
++            }
++        }
++    }
++    const common_draft_tree_builder::lattice lat = { first.data(), stride, R, K };
++    const common_draft_tree_builder::refinement refined = { { second.data(), stride, R, K }, { 100, 103 } };
++    common_draft_tree_builder builder;
++    common_draft_tree_builder::options opt;
++    opt.n_nodes = 64;
++    opt.depth_max = R;
++    opt.fitted = false;
++    builder.set_history({ 1 }, 2);
++    auto tree = builder.build(lat, opt, [](const auto &, int32_t, const llama_token *, const float *, int32_t) { return 0; }, &refined);
++    int first_refined = 0, later_refined = 0, divergent = 0;
++    for (const auto & n : tree.nodes) {
++        if (n.q.empty()) {
++            continue;
++        }
++        bool matches = true;
++        for (auto * a = &n; a->parent >= 0; a = &tree.nodes[a->parent]) {
++            if (a->depth <= (int) refined.prefix.size() && a->id != refined.prefix[a->depth - 1]) {
++                matches = false;
++            }
++        }
++        const bool use_refined = matches && n.depth >= (int) refined.prefix.size();
++        const auto & chosen = use_refined ? refined.lat : lat;
++        int pred = 0;
++        if (n.depth > 0 && !(use_refined && n.depth == (int) refined.prefix.size())) {
++            const auto * previous = chosen.row(n.depth - 1);
++            pred = (int) (std::find(previous, previous + K, (float) n.id) - previous);
++            GGML_ASSERT(pred < K);
++        }
++        const float * row = chosen.row(n.depth);
++        const float * score = row + K + pred*K;
++        float z = 0.0f;
++        for (int k = 0; k < K; ++k) {
++            z += std::exp(score[k]);
++        }
++        GGML_ASSERT(n.q.size() == K);
++        for (int k = 0; k < K; ++k) {
++            GGML_ASSERT(n.q[k].id == (llama_token) row[k]);
++            GGML_ASSERT(std::abs(n.q[k].p - std::exp(score[k])/z) < 1e-6f);
++        }
++        if (use_refined) {
++            (n.depth == (int) refined.prefix.size() ? first_refined : later_refined)++;
++        } else if (!matches && n.depth >= (int) refined.prefix.size()) {
++            divergent++;
++        }
++    }
++    GGML_ASSERT(first_refined == 1 && later_refined > 0 && divergent > 0);
++    printf("refinement routing: first=%d later=%d divergent=%d OK\n", first_refined, later_refined, divergent);
++}
++
+ int main(int argc, char ** argv) {
+     ggml_backend_load_all();
+     const int  n_trials = argc > 1 ? atoi(argv[1]) : 100000;
+     const int  N        = argc > 2 ? atoi(argv[2]) : 8;
+     const bool fitted   = argc > 3 ? atoi(argv[3]) : true;
+     const bool broken   = argc > 4 ? atoi(argv[4]) : false;
++    const bool refine   = argc > 5 ? atoi(argv[5]) : false;
++    check_refinement_routing();
+ 
+     llama_log_set([](ggml_log_level l, const char * t, void *) { if (l >= GGML_LOG_LEVEL_WARN && l != GGML_LOG_LEVEL_CONT) { fputs(t, stderr); } }, nullptr);
+     init_normal_pool(1234, 0.3f);
+@@ -33,7 +97,7 @@
+     sp.seed     = 7;
+     sp.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
+     sp.top_k    = 5;
+-    sp.temp     = 0.8f;
++    sp.temp     = refine ? 1.0f : 0.8f;
+     common_sampler_ptr smpl(common_sampler_init(model.get(), sp));
+ 
+     const auto decode = [&](common_batch & b) { GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0); };
+@@ -81,7 +145,7 @@
+     opt.fitted  = fitted;
+ 
+     const int K = 16, n_rows = 4;
+-    std::vector<float> lat(n_rows*K*(K + 1));
++    std::vector<float> lat(n_rows*K*(K + 1)), lat_refined(lat.size());
+     std::normal_distribution<float> gauss(0.0f, 1.0f);
+     std::uniform_real_distribution<double> uni(0.0, 1.0);
+ 
+@@ -117,6 +181,23 @@
+                     }
+                 }
+             }
++            const common_draft_tree_builder::refinement refined = {
++                { lat_refined.data(), (size_t) K*(K + 1), n_rows, K }, { (llama_token) lat[0] },
++            };
++            if (refine) {
++                for (int r = 0; r < n_rows; ++r) {
++                    const float * src = lat.data() + r*K*(K + 1);
++                    float * dst = lat_refined.data() + r*K*(K + 1);
++                    // Different orders and distributions force a new
++                    // predecessor index and a different q on the matched branch.
++                    for (int k = 0; k < K; ++k) {
++                        dst[k] = src[(k + 1) % K];
++                        for (int pred = 0; pred < K; ++pred) {
++                            dst[K + pred*K + k] = src[K + ((pred + 1) % K)*K + (k + 1) % K] + gauss(rng);
++                        }
++                    }
++                }
++            }
+             opt.entropy = uni(rng);
+             builder.set_history(hist, last);
+             auto tree = builder.build({ lat.data(), (size_t) K*(K + 1), n_rows, K }, opt, [&](const auto &, int32_t, const llama_token *, const float * q, int32_t n) {
+@@ -132,7 +213,7 @@
+                     }
+                 }
+                 return res;
+-            });
++            }, refine ? &refined : nullptr);
+             if (broken) {
+                 for (auto & n : tree.nodes) {
+                     for (auto & e : n.q) {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4165,7 +4165,7 @@
+         });
+     }
+ 
+-    bool init_parallel_prefill() {
++    bool init_parallel_prefill(int32_t prefix) {
+         if (prefill_init_tried) {
+             return ctx_prefill != nullptr;
+         }
+@@ -4185,6 +4185,55 @@
+                 split[1] = 1.0f - frac;
+             }
+         }
++        uint32_t prefill_ubatch = 1024;
++        if (const char * env = getenv("MUSE_PREFILL_UBATCH")) {
++            const int value = atoi(env);
++            if (value >= 128) prefill_ubatch = value;
++        }
++        if (getenv("MUSE_PREFILL_AUTOBALANCE") && getenv("MUSE_COMPACT_PREFILL_MASK")) {
++            // Calibrated from native packed-linear and full-attention gates on
++            // the 7900 XTX and 4070. Choose a layer boundary for the request's
++            // average occupied depth, within the available CUDA memory.
++            constexpr double dense = 2.0*(3.0*6656*19968 + 6656.0*(4096+512+4096+4096));
++            constexpr double packed_layer = dense*0.5*(133.0/256);
++            const double avg_pos = prefix*0.5;
++            const double global = 4.0*32*128*avg_pos;
++            const double local = 4.0*32*128*std::min(avg_pos, 2048.0);
++            const double amd_attn = std::clamp(39.0 - avg_pos*(9.1/65536), 25.3, 39.0);
++            size_t free = 0, total = 0;
++            ggml_backend_dev_memory(nv, &free, &total);
++            const double mib = 1024.0*1024;
++            const double arena = 690.16*mib*prefill_ubatch/2048.0;
++            const double mask = getenv("MUSE_COMPACT_CUDA_NATIVE") ? 0.0 : 2.0*prefix*prefill_ubatch;
++            double already_packed = 0.0;
++            if (const char * env = getenv("MUSE_FFN_SPLIT")) {
++                already_packed = 3.0*6656*std::max(0, atoi(env))*256*(133.0/256);
++            }
++            const int max_layers = std::min(51, int(53*split[0]+1));
++            double best = INFINITY;
++            int best_layers = 0;
++            for (int layers = 1; layers <= max_layers; ++layers) {
++                const int global_layers = layers/4;
++                const int local_layers = layers-global_layers;
++                const double bytes = layers*(packed_layer-already_packed) +
++                    1024.0*(global_layers*double(llama_n_ctx(ctx_tgt)) + local_layers*(2048.0+prefill_ubatch)) +
++                    arena + mask + 512*mib;
++                if (bytes > double(free)) continue;
++                const double cuda_work = layers*dense/94.0 + (global_layers*global+local_layers*local)/64.0;
++                const double amd_work = (52-layers)*dense/77.6 + ((13-global_layers)*global+(39-local_layers)*local)/amd_attn;
++                const double critical = std::max(cuda_work, amd_work);
++                if (critical < best) {
++                    best = critical;
++                    best_layers = layers;
++                }
++            }
++            if (best_layers > 0) {
++                split[0] = (best_layers-0.5f)/53.0f;
++                split[1] = 1.0f-split[0];
++                SRV_INF("%s: balanced %d CUDA layers for %d prompt positions, %.0f MiB free\n", __func__,
++                        best_layers, prefix, double(free)/mib);
++            }
++        }
+         auto mp = common_model_params_to_llama(params_base);
+         mp.devices = devices;
+         mp.n_gpu_layers = 999;
+@@ -4198,12 +4247,15 @@
+         auto cp = common_context_params_to_llama(params_base);
+         cp.n_seq_max = 1;
+         cp.n_ctx = llama_n_ctx(ctx_tgt);
+-        uint32_t prefill_ubatch = 1024;
+-        if (const char * env = getenv("MUSE_PREFILL_UBATCH")) {
+-            const int value = atoi(env);
+-            if (value >= 128) prefill_ubatch = value;
++        // A replica has its own compute arena. Keeping its physical and
++        // logical batches independent of the serving graph avoids repeatedly
++        // draining the two-device pipeline for a short remainder batch.
++        cp.n_ubatch = std::min(cp.n_ctx, prefill_ubatch);
++        if (getenv("MUSE_COMPACT_PREFILL_MASK")) {
++            cp.n_batch = std::min(cp.n_ctx, cp.n_ubatch*8);
++        } else {
++            cp.n_ubatch = std::min(cp.n_ubatch, cp.n_batch);
+         }
+-        cp.n_ubatch = std::min(cp.n_ubatch, prefill_ubatch);
+         cp.ctx_other = nullptr;
+         cp.borrow_prefill_kv = ctx_tgt;
+         cp.samplers = nullptr;
+@@ -4236,7 +4288,7 @@
+         const int64_t start = ggml_time_us();
+         bool initialized = false;
+         const int task_id = slot.task->id;
+-        queue_tasks.yield_to_queue([&]() { initialized = init_parallel_prefill(); });
++        queue_tasks.yield_to_queue([&]() { initialized = init_parallel_prefill(prefix); });
+         if (initialized) {
+             llama_memory_clear(llama_get_memory(ctx_prefill.get()), false);
+             const int32_t n_batch = llama_n_batch(ctx_prefill.get());
