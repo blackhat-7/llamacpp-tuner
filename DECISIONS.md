@@ -331,3 +331,7 @@ The user removed the older `muse-glimmer15-turbo`, `-r563` and `-vk` profiles. K
 ## 2026-12-20: One preferred profile per other model family
 Keep `swift-qwen`, `birbot-a3b`, `strata-swift-flash-next`, `ornith-vk`, `inkling`, `qwen4-swift-abl`, `embed`, `h2o-lightning` and `video`. The user kept the best measured configuration of each family.
 Retire the alternative profiles and their stacks. `local` now contains Swift and embeddings. The two Muse profiles remain as selected above.
+
+## 2026-12-21: Trial Mistral 5 Nano on Valinor
+Native MXFP4 experts, Q8_0 trunk (Loom conversion, KL .00155 vs FP8-grid reference), F16 KV, DFlash2, no expert skips. `engines/llama.cpp/valinor/build.sh` pins upstream.
+T=1: 33K read2036 and fresh prose80, 209K read1302/recall3/3. Maya mixed and single, native Strata GGUF slower on prefill. User asked to keep the best trial on.

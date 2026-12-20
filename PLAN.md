@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Mistral 5 Nano native-MXFP4 engine trial.** Valinor 33K read2036, fresh prose94/80, 209K read1302/recall3/3. Compared Maya both mixed GPU directions and XTX alone, and Strata native GGUF. Keep Valinor live for the trial, no changes to upstream kernels.
+
 ### Muse Glimmer 1.5 30B (`docs/muse-glimmer15-research.md`)
 
 - [x] **Muse cold prefill 2× at 200K.** Done 2026-12-19: `build.sh prefill` builds wide FP16 matrix/attention, exact draft window and concurrent GPU pipeline. Live 204,747 cold tokens at 1,509 t/s (2.07×), full F16 KV, replica released at handoff, logits9/9/recall3/3.
