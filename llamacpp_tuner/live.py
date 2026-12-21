@@ -1,4 +1,4 @@
-"""Requests in flight and served, read from llama-server and Strata log lines, and
+"""Requests in flight and served, read from server logs and Pyroclast stats, and
 the context a Strata server holds."""
 
 import re
@@ -31,6 +31,14 @@ PREFILL = re.compile(r"dual GPU prefill: (\d+)/(\d+) tokens submitted")
 GENERATING = re.compile(r"n_gen = +(\d+), tg = +([\d.]+) t/s")
 TIMING = re.compile(r"\s*(prompt eval|eval|total) time = +([\d.]+) ms / +(\d+) tokens")
 DRAFT = re.compile(r"draft acceptance = ([\d.]+)")
+# Pyroclast prints one summary when a request finishes. Its /stats endpoint supplies
+# the in-flight token counter; the summary supplies the exact final measurements.
+PYROCLAST = re.compile(
+    r"^\d{2}:\d{2}:\d{2}Z read ([\d,]+) of ([\d,]+) tokens in ([\d.]+) s"
+    r"(?: \(conversation restored\))? \| wrote ([\d,]+) at ([\d.]+) tok/s, "
+    r"[\d.]+ per pass, ([\d.]+)% of experts in VRAM"
+    r"(?: \| \d+ picture\(s\))?(?: \| JSON, [\d,]+ tokens redrawn)? \| (\w+)$"
+)
 # Strata's engine log (its run config's "log"): the SSD tier, where the conversation cache
 # keeps the chats RAM cannot, and kept chats lost. Each run starts with "engine started".
 ENGINE_STARTED = re.compile(r"^\[strata\] .*engine started: ")
@@ -61,9 +69,7 @@ class Request:
     rate: float = 0.0  # generated tokens per second
     seconds: float = 0.0
     end: str = ""  # why it stopped: stop, length, disconnect
-    hit: float | None = (
-        None  # Strata's expert cache hit % or llama.cpp's draft acceptance %
-    )
+    hit: float | None = None  # cache hit %, draft acceptance %, or experts in VRAM %
     steps: list[tuple[str, str]] = field(default_factory=list)  # (phase, tool) in order
     order: int = 0  # finishing order across all servers
 
@@ -137,7 +143,9 @@ class Monitor:
 
     def __init__(self, name: str) -> None:
         self.name = name
-        self.backend = ""  # "strata" or "llama.cpp" once a line shows which
+        self.backend = (
+            ""  # "strata", "llama.cpp", or "pyroclast" once a line shows which
+        )
         self.lanes = 1
         self.active: dict[int, Request] = {}
         self.done: deque[Request] = deque(maxlen=200)
@@ -145,11 +153,21 @@ class Monitor:
         self.tools: Counter[str] = Counter()
         self.ends: Counter[str] = Counter()
         self.trail: dict[int, deque[str]] = {}  # each lane's phase, one per sample
+        # Pyroclast's /stats counters are cumulative; deltas give the live rate.
+        self.pyroclast_total = 0
+        self.pyroclast_decoding = False
+        self.pyroclast_base = 0
+        self.pyroclast_sample: float | None = None
 
     def feed(self, line: str, now: float) -> None:
         if line.startswith("[strata] "):
             self.backend = "strata"
             self.strata(line.removeprefix("[strata] "), now)
+        elif line.startswith("Pyroclast listening at "):
+            self.backend = "pyroclast"
+        elif found := PYROCLAST.search(line):
+            self.backend = "pyroclast"
+            self.pyroclast_done(found, now)
         elif found := SLOT.search(line):
             self.backend = "llama.cpp"
             self.llama(found[1], int(found[2]), found[3], now)
@@ -201,6 +219,58 @@ class Monitor:
             if not request.steps:  # too short for a progress line
                 request.enter("answering")
             self.close(0)
+
+    def pyroclast_done(self, found: re.Match[str], now: float) -> None:
+        request = self.open(0, now)
+        request.prompt = number(found[2])
+        request.read = number(found[1])
+        request.tokens = number(found[4])
+        request.rate = float(found[5])
+        request.hit = float(found[6])
+        request.end = found[7]
+        read_seconds = float(found[3])
+        # The summary has read time and a rounded rate, not total request time.
+        write_seconds = (
+            max(request.tokens - 1, 0) / request.rate if request.rate else 0.0
+        )
+        request.seconds = read_seconds + write_seconds
+        phase = "tool" if request.end == "tool_calls" else "answering"
+        request.steps = [("prompt", ""), (phase, "")]
+        self.close(0)
+        self.pyroclast_decoding = False
+        self.pyroclast_sample = None
+
+    def pyroclast_stats(self, stats: dict, now: float) -> None:
+        self.backend = "pyroclast"
+        total = int(stats.get("tokens_total") or 0)
+        decoding = bool(stats.get("decoding"))
+        first_sample = self.pyroclast_sample is None
+        request = self.active.get(0)
+        if decoding:
+            if request is None:
+                request = self.open(0, now)
+                request.enter("answering")
+                if first_sample or self.pyroclast_decoding:
+                    # Without an idle baseline, the first sample cannot count earlier tokens.
+                    self.pyroclast_base = total
+                else:
+                    self.pyroclast_base = self.pyroclast_total
+                request.rate = 0.0
+            elif (
+                self.pyroclast_decoding
+                and self.pyroclast_sample is not None
+                and now > self.pyroclast_sample
+            ):
+                request.rate = max(total - self.pyroclast_total, 0) / (
+                    now - self.pyroclast_sample
+                )
+            request.tokens = max(total - self.pyroclast_base, 0)
+        elif request is not None:
+            # The summary will add the exact finished request; do not leave a stale lane.
+            self.active.pop(0)
+        self.pyroclast_total = total
+        self.pyroclast_decoding = decoding
+        self.pyroclast_sample = now
 
     def llama(self, event: str, lane: int, text: str, now: float) -> None:
         if event == "launch_slot_":
@@ -268,6 +338,11 @@ class Live:
         if server not in self.monitors:
             self.monitors[server] = Monitor(server)
         self.monitors[server].feed(line, time.monotonic())
+
+    def pyroclast(self, server: str, stats: dict) -> None:
+        if server not in self.monitors:
+            self.monitors[server] = Monitor(server)
+        self.monitors[server].pyroclast_stats(stats, time.monotonic())
 
     def forget(self, server: str) -> None:
         self.monitors.pop(server, None)

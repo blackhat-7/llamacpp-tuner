@@ -40,7 +40,7 @@ from textual.widgets import (
 from textual.widgets.option_list import Option
 
 from llamacpp_tuner import servers
-from llamacpp_tuner.backends import strata
+from llamacpp_tuner.backends import pyroclast, strata
 from llamacpp_tuner.backends.llama import get_llama_binary, pick_projector
 from llamacpp_tuner.cache import get_profiles_path
 from llamacpp_tuner.cli import VIDEO_PROFILE, serve
@@ -691,7 +691,7 @@ def recent_view(live: Live, limit: int) -> RenderableType:
             ("▮" * filled, GOOD),
             ("▯" * (4 - filled), EDGE),
         )
-        cut = request.end not in ("", "stop")
+        cut = request.end not in ("", "stop", "tool_calls")
         flow = steps(request)
         if cut:
             flow.append(f"  ✕ {request.end}", style=BAD)
@@ -727,7 +727,7 @@ def tools_view(live: Live) -> RenderableType:
     ending = Text("\n")
     for end, times in ends.most_common():
         ending.append(f"{end} ", style=MUTED).append(
-            f"{times}   ", style=GOOD if end == "stop" else BAD
+            f"{times}   ", style=GOOD if end in ("stop", "tool_calls") else BAD
         )
     return Group(table, ending)
 
@@ -805,6 +805,18 @@ def tiles(live: Live, now: float) -> dict[str, Tile]:
     active = live.active
     done = live.recent(200)
     speed = sum(r.rate for r in active if r.phase != "prompt")
+    pyroclast_rates = [
+        r.rate
+        for r in done
+        if r.rate and live.monitors[r.server].backend == "pyroclast"
+    ]
+    decode_title = "tok/s"
+    peak = live.peak
+    if not active and pyroclast_rates:
+        # Pyroclast's final summaries are its only TPS while no request is active.
+        speed = pyroclast_rates[0]
+        decode_title = "tok/s · last"
+        peak = max([live.peak, *pyroclast_rates])
     timed = [r for r in done if r.rate]
     average = sum(r.tokens for r in timed) / (
         sum(r.tokens / r.rate for r in timed) or 1
@@ -818,19 +830,25 @@ def tiles(live: Live, now: float) -> dict[str, Tile]:
     took = sum(m.prompt_tokens for m in live.serving)
     made = sum(m.generated for m in live.serving)
     hit = next((r for r in done if r.hit is not None), None)
+    hit_title = "cache hit %"
     hit_kind = "draft tokens accepted"
-    if hit and live.monitors[hit.server].backend == "strata":
-        hit_kind = "expert cache hits"
+    if hit:
+        backend = live.monitors[hit.server].backend
+        if backend == "strata":
+            hit_kind = "expert cache hits"
+        elif backend == "pyroclast":
+            hit_title = "experts in VRAM %"
+            hit_kind = "of the last request"
 
     def value(number: float) -> str:
         return f"{number:.0f}" if number else "-"
 
     return {
         "decode": Tile(
-            "tok/s",
+            decode_title,
             value(speed),
             GOOD if speed else MUTED,
-            f"peak {live.peak:.0f} · avg {average:.0f}",
+            f"peak {peak:.0f} · avg {average:.0f}",
         ),
         "prompt": Tile(
             "context tok",
@@ -851,7 +869,7 @@ def tiles(live: Live, now: float) -> dict[str, Tile]:
             f"{compact(took)} in · {compact(made)} out",
         ),
         "hit": Tile(
-            "cache hit %",
+            hit_title,
             value(hit.hit) if hit and hit.hit else "-",
             WARN if hit else MUTED,
             hit_kind if hit else "of the last request",
@@ -1585,6 +1603,8 @@ class LctApp(App[None]):
         if details.get("backend") == "strata":
             # A Strata profile's model is its run config.
             self.follow_pool(name, pid, Path(details["model_tokens"][0]).expanduser())
+        elif details.get("backend") == "pyroclast":
+            self.follow_pyroclast(name, pid)
         self.render_profiles()
         self.update_state()
         log = self.query_one("#log", RichLog)
@@ -1647,6 +1667,20 @@ class LctApp(App[None]):
                     with contextlib.suppress(OSError, ValueError):
                         pool.status(await asyncio.to_thread(strata.status, url))
                 await asyncio.sleep(2)
+
+    @work(group="pyroclast")
+    async def follow_pyroclast(self, name: str, pid: int) -> None:
+        """Poll Pyroclast's read-only counters; its log has only final summaries."""
+        while servers.alive(pid):
+            if name in self.servers and (url := self.urls.get(name)):
+                try:
+                    stats = await asyncio.to_thread(pyroclast.status, url)
+                except (OSError, ValueError):
+                    pass
+                else:
+                    if name in self.servers:
+                        self.live.pyroclast(name, stats)
+            await asyncio.sleep(1)
 
     # Live page
 

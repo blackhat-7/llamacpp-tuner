@@ -7,6 +7,7 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 - [x] **Set up Pyroclast for Nano.** `mistral-nano-pyroclast` (Linux AVX2, 34538c2) loaded 262K F16, native target/MTP. Chat, streaming, tool follow-up, max effort and both API addresses passed; drafted/undrafted 32/32 at T=0/.7/1. Glimmer restored.
 
+- [x] **Show Nano Pyroclast in the TUI Live view.** Parses Pyroclast summaries and polls read-only `/stats` for live TPS; done when the real `mistral-nano-pyroclast` Live page shows lanes, TPS, recent requests and expert-VRAM data, with tests/lint/types green.
 - [x] **Mistral 5 Nano native-MXFP4 engine trial.** Valinor 33K read2036, fresh prose94/80, 209K read1302/recall3/3. Compared Maya both mixed GPU directions and XTX alone, and Strata native GGUF. Keep Valinor live for the trial, no changes to upstream kernels.
 
 ### Muse Glimmer 1.5 30B (`docs/muse-glimmer15-research.md`)

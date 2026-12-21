@@ -22,6 +22,9 @@ from llamacpp_tuner.tui import (
     card_summary,
     pool_view,
     profile,
+    recent_view,
+    tiles,
+    tools_view,
     video_command,
 )
 
@@ -477,6 +480,75 @@ def test_live_page_shows_a_request_in_flight_then_served(monkeypatch, workspace)
             assert "read › think › bash" in recent and "91%" in recent
             assert "bash" in text(app, "#tools")
             assert "idle" in text(app, "#lanes")
+
+    asyncio.run(run())
+
+
+FAKE_PYROCLAST = """
+import time
+print("Pyroclast listening at http://127.0.0.1:9", flush=True)
+try:
+    time.sleep(30)
+except KeyboardInterrupt:
+    pass
+"""
+
+
+def test_pyroclast_decode_tile_keeps_last_tps_when_idle():
+    live = Live()
+    live.feed(
+        "nano",
+        "18:16:06Z read 10 of 10 tokens in 1.00 s | wrote 20 at 10.0 tok/s, "
+        "1.00 per pass, 85% of experts in VRAM | stop",
+    )
+
+    tile = tiles(live, 0.0)["decode"]
+    assert tile.title == "tok/s · last"
+    assert tile.value == "10"
+
+
+def test_pyroclast_tool_finish_is_not_an_error():
+    live = Live()
+    live.feed(
+        "nano",
+        "18:16:06Z read 10 of 10 tokens in 1.00 s | wrote 20 at 10.0 tok/s, "
+        "1.00 per pass, 85% of experts in VRAM | tool_calls",
+    )
+    console = Console(width=120, record=True, file=io.StringIO())
+    console.print(recent_view(live, 1))
+    console.print(tools_view(live))
+
+    shown = console.export_text()
+    assert "read › tool" in shown and "tool_calls" in shown
+    assert "✕" not in shown
+
+
+def test_live_page_polls_pyroclast_stats(monkeypatch, workspace):
+    write_profiles({"nano": f"{workspace} --backend pyroclast"})
+    monkeypatch.setattr(
+        "llamacpp_tuner.servers.LCT", [sys.executable, "-c", FAKE_PYROCLAST]
+    )
+    calls = 0
+
+    def status(url):
+        nonlocal calls
+        calls += 1
+        return {"decoding": 1, "tokens_total": calls * 100}
+
+    monkeypatch.setattr("llamacpp_tuner.tui.pyroclast.status", status)
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.press("1", "enter")
+            await until(pilot, lambda: any(r.rate for r in app.live.active))
+            await pilot.press("5")
+            app.live.sample()
+            app.draw_live()
+            lanes = text(app, "#lanes")
+            assert "nano" in lanes and "answering" in lanes
+            assert "t/s" in lanes
+            assert "No model server is running" not in lanes
 
     asyncio.run(run())
 

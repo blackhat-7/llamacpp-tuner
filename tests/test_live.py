@@ -26,6 +26,15 @@ STRATA_CACHED_PROMPT_REQUEST = [
 STRATA_BARE_DONE = "[strata] done: 60 tokens in 3 s (72.7 tok/s) (stop, cancel=False), expert cache 91.1% hit"
 STRATA_DISCONNECT_DONE = "[strata] done: 157 tokens in 4 s (58.3 tok/s) (disconnect, cancel=True), expert cache 88.3% hit"
 STRATA_THINKING = "[strata] thinking: 36 of max 32768 tokens, 69.4 tok/s, 1 s"
+PYROCLAST_READY = "Pyroclast listening at http://100.64.0.1:6868"
+PYROCLAST_REQUEST = (
+    "18:16:06Z read 25251 of 25251 tokens in 9.14 s | wrote 650 at 142.7 tok/s, "
+    "1.80 per pass, 85% of experts in VRAM | tool_calls"
+)
+PYROCLAST_RESTORED = (
+    "18:17:39Z read 2847 of 52559 tokens in 1.57 s (conversation restored) | "
+    "wrote 1774 at 140.6 tok/s, 1.76 per pass, 82% of experts in VRAM | stop"
+)
 STRATA_ENGINE_STOPPED = "[strata] the engine stopped unexpectedly (exit code -6). The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a smaller model (Q2_0 / IQ2_XS). The next request starts the engine again. Its log: /home/illusion/Documents/projects/Strata/strata-iq3_s.log"
 
 SIDE_SLOTS = "0.41.478.032 I srv    load_model: initializing, n_slots = 2, n_ctx_slot = 32768, kv_unified = 'false'"
@@ -131,6 +140,50 @@ def test_strata_disconnect_end_is_recorded():
 
     assert one_done(monitor).end == "disconnect"
     assert monitor.ends == Counter({"disconnect": 1})
+
+
+def test_pyroclast_summary_populates_live_request():
+    monitor = Monitor("mistral-nano-pyroclast")
+    feed(monitor, PYROCLAST_READY, PYROCLAST_REQUEST)
+
+    assert monitor.backend == "pyroclast"
+    request = one_done(monitor)
+    assert request.prompt == 25251 and request.read == 25251
+    assert request.tokens == 650 and request.rate == pytest.approx(142.7)
+    assert request.hit == pytest.approx(85)
+    assert request.end == "tool_calls"
+    assert request.steps == [("prompt", ""), ("tool", "")]
+    assert request.seconds == pytest.approx(9.14 + 649 / 142.7)
+    assert monitor.served == 1 and monitor.ends == Counter({"tool_calls": 1})
+
+
+def test_pyroclast_stats_show_live_rate_and_summary_finishes_request():
+    monitor = Monitor("mistral-nano-pyroclast")
+    monitor.pyroclast_stats({"decoding": 1, "tokens_total": 500}, 1.0)
+    monitor.pyroclast_stats({"decoding": 1, "tokens_total": 540}, 2.0)
+
+    request = monitor.active[0]
+    assert request.phase == "answering"
+    assert request.tokens == 40 and request.rate == pytest.approx(40)
+
+    feed(monitor, PYROCLAST_RESTORED)
+    request = one_done(monitor)
+    assert request.prompt == 52559 and request.read == 2847
+    assert request.tokens == 1774 and request.rate == pytest.approx(140.6)
+    assert request.end == "stop"
+
+
+def test_pyroclast_idle_stats_drop_a_lane_before_its_summary():
+    monitor = Monitor("mistral-nano-pyroclast")
+    monitor.pyroclast_stats({"decoding": 1, "tokens_total": 500}, 1.0)
+    monitor.pyroclast_stats({"decoding": 0, "tokens_total": 540}, 2.0)
+
+    assert monitor.active == {} and list(monitor.done) == []
+
+    feed(monitor, PYROCLAST_RESTORED)
+    request = one_done(monitor)
+    assert request.tokens == 1774 and request.rate == pytest.approx(140.6)
+    assert monitor.served == 1
 
 
 def test_strata_engine_stop_clears_active_requests():

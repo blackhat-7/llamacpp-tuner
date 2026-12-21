@@ -1,8 +1,10 @@
 """Run the pinned Pyroclast Linux inference engine."""
 
 import ipaddress
+import json
 import os
 import shlex
+import urllib.request
 
 from llamacpp_tuner.backends.base import (
     ServeOptions,
@@ -69,6 +71,12 @@ def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
 
 def setup(force: bool, cmake_args: tuple[str, ...], torch_index: str | None) -> str:
     return build_engine("pyroclast", force)
+
+
+def status(url: str) -> dict:
+    """The server's /stats: live decode counters and the last request's timings."""
+    with urllib.request.urlopen(f"{url}/stats", timeout=2) as response:
+        return json.load(response)
 
 
 def address(line: str) -> str:

@@ -339,3 +339,5 @@ T=1: 33K read2036 and fresh prose80, 209K read1302/recall3/3. Maya mixed and sin
 ## 2026-12-21: Pyroclast as a second Nano engine
 Pin Linux AVX2 `34538c2` on gfx1100 with the existing native MXFP4/Q8_0 target and Unsloth MTP. Profile `mistral-nano-pyroclast` uses F16 KV at 262K and keeps Valinor available.
 The server patch sets Mistral's recommended sampling, accepts client reasoning effort and advertises the context. Bind loopback and the explicit Tailscale IP to retain the existing local API and host checks.
+
+- **Pyroclast Live uses its read-only `/stats` endpoint for in-flight decode counters.** (2026-12-22) Its log prints only completed request summaries, so log parsing alone cannot show live TPS. Other request lanes remain log-only; no engine rebuild is needed.
