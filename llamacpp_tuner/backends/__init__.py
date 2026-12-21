@@ -9,7 +9,7 @@ Shared types and helpers are in base.py. A new engine is a module here plus a
 line in BACKENDS.
 """
 
-from llamacpp_tuner.backends import comfyui, jeeves, llama, loom, strata
+from llamacpp_tuner.backends import comfyui, jeeves, llama, loom, pyroclast, strata
 from llamacpp_tuner.backends.base import Backend
 
 BACKENDS: dict[str, Backend] = {
@@ -18,4 +18,5 @@ BACKENDS: dict[str, Backend] = {
     "strata": strata,
     "loom": loom,
     "comfyui": comfyui,
+    "pyroclast": pyroclast,
 }

@@ -67,7 +67,7 @@ BACKEND = click.option(
     "--backend",
     type=click.Choice(list(BACKENDS)),
     default="llama",
-    help="llama.cpp, Jeeves's own PyTorch server, Strata, Loom, or ComfyUI for video",
+    help="llama.cpp, Jeeves's own PyTorch server, Strata, Loom, Pyroclast, or ComfyUI for video",
 )
 # The profile the Video tab and 'lct video' start; 'lct setup --backend comfyui' adds it.
 VIDEO_PROFILE = "video"
@@ -250,7 +250,7 @@ def serve(
     wrote; context and files live in that config. With --backend loom, MODEL is a
     Loom model package directory; its preset (--extra-args '--preset=NAME') sets
     context and drafting. With --backend comfyui, MODEL is ComfyUI's base
-    directory (models, input, output).
+    directory (models, input, output). Pyroclast takes a GGUF target and native server flags.
     """
     if quant and filename:
         raise click.UsageError("--quant and --file cannot be combined.")

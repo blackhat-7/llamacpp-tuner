@@ -541,7 +541,58 @@ def test_serve_loom_runs_its_package(tmp_path):
     assert bad.exit_code != 0 and "preset" in bad.output
 
 
-@pytest.mark.parametrize("engine", ["strata", "loom"])
+def test_serve_pyroclast_uses_gguf_and_explicit_address(monkeypatch, tmp_path):
+    monkeypatch.setenv("LCT_HOME", str(tmp_path))
+    binary = tmp_path / "pyroclast" / "pyroclast"
+    binary.parent.mkdir()
+    binary.touch()
+    model = tmp_path / "nano.gguf"
+    model.touch()
+    with patch("llamacpp_tuner.backends.pyroclast.run_process") as run:
+        result = CliRunner().invoke(
+            main,
+            [
+                "serve",
+                str(model),
+                "--backend",
+                "pyroclast",
+                "--ctx",
+                "262144",
+                "--host",
+                "100.64.0.1",
+                "--port",
+                "6868",
+                "--no-mmproj",
+                "--extra-args",
+                "--draft mtp.gguf",
+            ],
+        )
+        wildcard = CliRunner().invoke(
+            main, ["serve", str(model), "--backend", "pyroclast", "--host", "0.0.0.0"]
+        )
+    assert result.exit_code == 0, result.output
+    assert wildcard.exit_code != 0 and "specific IPv4 address" in wildcard.output
+    run.assert_called_once()
+    assert run.call_args.args[0] == [
+        str(binary),
+        "serve",
+        "--model",
+        str(model),
+        "--host",
+        "100.64.0.1",
+        "--port",
+        "6868",
+        "--ctx",
+        "262144",
+        "--eyes",
+        "off",
+        "--draft",
+        "mtp.gguf",
+    ]
+    assert run.call_args.kwargs["env"]["PYROCLAST_HIP"].endswith("libamdhip64.so.7")
+
+
+@pytest.mark.parametrize("engine", ["strata", "loom", "pyroclast"])
 def test_setup_runs_the_engines_build_script(monkeypatch, tmp_path, engine):
     script = tmp_path / "engines" / engine / "build.sh"
     script.parent.mkdir(parents=True)
