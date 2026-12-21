@@ -5,7 +5,7 @@ Facts measured on this machine unless marked *reported* (third party) or *est.* 
 ## Hardware and platform
 
 - RX 7900 XTX 24 GB (RDNA3, gfx1100), usable ~23.5 GB after the desktop (~0.5 GB; a wallpaper engine took up to 1.35 GB). Power cap 291 W default, adjustable 261–350 W (LACT, `amdgpu.ppfeaturemask=0xffffffff`); prefill is power-bound (GPU pinned at the cap, 2465 MHz). Runs before ~09-20 were capped at 261 W. 350 W is an untested lever; the user wants ≥50% gains before bothering.
-- i5-13600K: CPUs 0–11 = 6 P-cores with SMT, 12–19 = E-cores. 94 GB DDR5 (2×48, dual channel) running 4800 MT/s, rated 5200 (XMP off). Measured CPU decode bandwidth ~55–58 GB/s.
+- i5-13600K: CPUs 0–11 = 6 P-cores with SMT, 12–19 = E-cores. 94 GB DDR5 (2×48, dual channel) running 5200 MT/s (XMP on, verified 2026-12-21). Measured CPU decode bandwidth was ~55–58 GB/s at the former 4800 MT/s setting.
 - **Hard power-offs under load** came from a 750 W PSU (journal stops mid-line, no amdgpu lines); now 1000 W. GPU ring timeouts still happen (a HIP sweep rebooted the host at 261 W; CS2 hung the GPU at stock). Still no long runs without asking.
 - **Sustained CPU offload overheats the CPU**: Strata on ~12 cores for 3 h hit 100 °C package and throttled. Use fewer threads (decode is bandwidth-bound) and stop idle servers.
 - **Resizable BAR** must be on (`lspci -vv`: 32 GB BAR). With a 256 MiB BAR, Q4_K_M 27B decoded 16.4 t/s; `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` gave 38; BIOS F23 + ReBAR + MTP gave 67.
