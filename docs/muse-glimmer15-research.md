@@ -192,3 +192,27 @@ Fresh 204,750 tokens read at 1,657.9 t/s in 123.50 s (1789.2 t/s for the 196,558
 Final 512-token generation suite on the selected engine reads the original 204,747-token cold prompt at 1,646.4 t/s (124.36 s). Reasoning is 91.8 and 71.7 on two prompts, code workload 86.8 and edit workload 294.9. The responses in these xhigh workload tests are reasoning tokens. The longer visible-prose continuations give 42.8 and 50.3 (384 and 477 emitted tokens). A matched saved-slot control on the old build gives 47.8 and 49.3 (391 and 512 tokens). Prose remains around50 t/s, and individual sampled paths vary. The new profile improves cold prompt throughput and the narrow verifier without improving longer visible prose reliably. The actual 204,751-token cold retrieval prompt reads at 1650.2 and returns all three keys. The phase profile is 51.2 ms/round, with 46.2 ms target verification and feature injection plus 4.5 ms draft. The sampled verifier takes only 13 µs of host work.
 
 The reproducible next build reran all narrow, wide, compact attention, lattice and mixed-GPU gates successfully. Serving on the existing port6868 uses the new fast kernels, original proposal distribution, full F16 KV, one slot and 24 GiB prompt cache. The old dual-GPU configuration is `muse-glimmer15-prefill`. Live health, model alias and 262144 context passed, with the 4070 idle after a short completion. All 184 repository tests, lint and pyright passed. Format check still reports the two existing Loom files. The 150 visible-prose goal is open.
+
+
+## Pyroclast 0.5.4 on Linux (2026-12-23)
+
+[Pyroclast](https://github.com/AlienTekOrigin/Pyroclast/tree/9262b1c0422c02672e3ec1ed5ebf91ebf7d34bc3) now runs the official Glimmer INT4 target and DFlash2 drafter. The author reports 180 code, 197 reasoning and 157 prose t/s (median of five short BetterBench requests per task at T=.7/top-k20, Windows 11, XTX and 9950X3D). Our Linux trial builds the same commit using Rust 1.99.1, `PYROCLAST_CHIPS=gfx1100`, ROCm 10.2 and `cargo +1.99.1 build --locked --release`. The source archive and launcher are in `tmp/pyroclast-muse/` (`source.tar.gz` SHA-256 `9e3beb3dfc829a86988f493f7a471358bdf98515c76ee2b64db723fd81dcbd67`). `run.sh serve --port 6878 --tailscale off` uses the existing weights with `--ctx 262144 --kv f16 --park 8 --eyes off`. The model loads in 12 s, with 19.53 GiB allocated and 1,024-token prompt chunks. `run.sh same --at 128 --n 64` matches every sampled token with and without drafting at temperatures 0, .7 and 1.
+
+The same high-effort chat requests used in the December 22 Citri comparison run at temperature 1, top-p .95, top-k64, min-p0 and seed42. The 512-token code and prose workload samples spent their entire output budget reasoning. Visible continuation measurements start from the assistant's user-recipient header. Short visible results use two seeds on both engines, with the Glimmer Turbo control freshly run on the same host. The 200K visible control is the earlier xhigh run.
+
+| Workload | Glimmer Turbo | Pyroclast |
+|---|---:|---:|
+| Short prose reasoning | 149 | 100 |
+| Short code reasoning | 131 | 162 |
+| Short visible prose, two seeds | 114 / 75 | 86 / 92 |
+| Short visible code, two seeds | 223 / 231 | 262 / 245 |
+| 32K prefill | 1,593 | 1,270 |
+| 32K prose / code reasoning | 98 / 113 | 95 / 128 |
+| Cold 204,747 tokens prefill | 1,650 | 683 |
+| 200K prose / code reasoning | 73 / 82 | 51 / 58 |
+| 200K visible prose, two seeds | 43 / 50 | 33 / 36 |
+| 200K recall | 3/3 | 3/3 |
+
+Pyroclast's tool call and result pass (291/273 t/s for 74/27 generated tokens). It preserves the 200K prompt across changes to the final question and reads only 33–36 new tokens. The cold 200K read takes 300 s versus 124 s on the dual-GPU engine. The matched chat suite takes 374 s versus 185 s, excluding the new visible runs, because most time goes into prompt reading. Short visible code gains about 12%; long-context output and prefill lose. Use the existing Glimmer profile for general coding and long contexts. The trial has no permanent profile and the original Nano Pyroclast build stays pinned. Raw results and logs are in `tmp/pyroclast-muse/`; the December 22 control is `~/Documents/projects/forseti/.tmp/citri/baseline-results.jsonl`.
+
+Repository checks: 181 tests passed in the sandbox; all 11 service/process tests that failed there passed when rerun on the host. Lint and pyright passed. Format still flags the two existing Loom files.

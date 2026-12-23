@@ -12,6 +12,7 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ### Muse Glimmer 1.5 30B (`docs/muse-glimmer15-research.md`)
 
+- [x] **Try Pyroclast 0.5.4 for Glimmer.** Official INT4/F16 262K, same 64/64 at three temperatures, tools and recall3/3; T1 visible short code245–262 vs223–231, 200K prose33–36 vs43–50, cold683 vs1650. Keep Glimmer Turbo for long contexts.
 - [x] **Muse cold prefill 2× at 200K.** Done 2026-12-19: `build.sh prefill` builds wide FP16 matrix/attention, exact draft window and concurrent GPU pipeline. Live 204,747 cold tokens at 1,509 t/s (2.07×), full F16 KV, replica released at handoff, logits9/9/recall3/3.
 - [~] **Muse Glimmer 1.5 INT4 with 200K+ context, prose above 150 t/s.** `build.sh next` serves official INT4/F16, tree32, 262K. Cold 200K1646 vs1509, reasoning92/72, code87/edit295; visible long43/50 vs matched48/49 (short 53 mean). Mixed FFN and two-pass/gated refinement tested and slower on prose. Remaining: better conditional drafter and target verifier (46 ms target+inject, ~2–3 prose tokens per step). Done when 150 visible prose at T=1 and 200K with native release quality.
 
