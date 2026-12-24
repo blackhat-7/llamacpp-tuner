@@ -345,3 +345,7 @@ The server patch sets Mistral's recommended sampling, accepts client reasoning e
 ## 2026-12-24: Pyroclast 0.5.7 for Nano
 Pin `60a32c6` for faster generation. Keep the local listener alongside the configured tailnet address, the model alias, context metadata and Mistral defaults.
 Three seeds at T=1 on the XTX gave median 190.8→195.6 tokens/s for short code and 148.6→153.2 for the first 256 reasoning tokens. Prior build saved in `tmp/pyroclast-update/old-*`.
+
+## 2026-12-25: Glimmer keeps shared chats and verifies prompt copies
+`build.sh next` pins Turbo `bbd3cb71` chat patch and adds `prompt-lookup.patch`. Profile flags `GLIMMER_CHAT_CACHE=1` and `SPEC_TREE_LOOKUP=1` preserve target sampling and F16 KV.
+Three alternating chats with short replies 105→36.5 s, type rename 496→643 t/s. Keep original tree growth and attention because neither alternative improved total time.

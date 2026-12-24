@@ -1,0 +1,65 @@
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1732,6 +1732,42 @@
+     std::vector<common_draft_tree_builder> tree_builders; // one per sequence
+     common_draft_tree_builder::options     tree_opt = common_draft_tree_builder::options::from_env();
+
++    // The server verifies trees only for one slot.
++    size_t source_size = 0;
++
++    static bool lookup(common_speculative_draft_params & dp, size_t source_size, int32_t max_nodes) {
++        constexpr int match = 16;
++        const auto & text = *dp.prompt;
++        if (source_size < match + 7 || text.size() < source_size + match - 1) {
++            return false;
++        }
++
++        // Only the original request can supply candidates. A repeated loop in
++        // the new answer is not evidence that the model is copying source.
++        const auto end = text.begin() + source_size;
++        const auto hit = std::find_end(text.begin(), end - 8, text.end() - (match - 1), text.end());
++        if (hit == end - 8 || hit[match - 1] != dp.id_last) {
++            return false;
++        }
++        const auto start = hit + match - 1;
++        const int32_t n = std::min({max_nodes, dp.n_max + 1, (int32_t) (end - start)})/8*8;
++        if (!n) {
++            return false;
++        }
++
++        // Fixed children continue only if the target independently samples
++        // the same token. Keep the verifier on its normal batch shapes.
++        auto & nodes = dp.result_tree->nodes;
++        nodes.resize(n);
++        for (int i = 0; i < n; ++i) {
++            nodes[i].id = start[i];
++            nodes[i].parent = i - 1;
++            nodes[i].depth = i;
++        }
++        dp.result->assign(start + 1, start + n);
++        return true;
++    }
++
+     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
+     {
+@@ -1772,6 +1808,8 @@
+
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
++            const char * lookup_env = std::getenv("SPEC_TREE_LOOKUP");
++            source_size = n_seq == 1 && lookup_env && atoi(lookup_env) ? prompt.size() : 0;
+             // reseed per request rather than per round, or two identical requests differ
+             dflash2_seed[seq_id] = -1;
+         }
+@@ -1795,6 +1833,10 @@
+                 continue;
+             }
+
++            if (dp.result_tree && source_size && lookup(dp, source_size, tree_opt.n_nodes)) {
++                continue;
++            }
++
+             common_sampler_reset(smpls[seq_id].get());
+
+             const int32_t n = (int32_t) dp.pos0;

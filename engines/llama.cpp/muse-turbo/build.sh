@@ -17,7 +17,7 @@ case "$mode" in
     gates+=(prefill-u4-gate prefill-attention-gate)
     if [[ "$mode" == next ]]; then
       out="$LCT_HOME/llama.cpp-glimmer-turbo-next"
-      patches+=(next.patch)
+      patches+=(next.patch prompt-lookup.patch)
       gates+=(narrow-gate wide-fused-gate compact-attention-gate)
       cpp_gates+=(ffn-split-gate attention-balance)
     fi
@@ -80,6 +80,12 @@ mkdir "$src" "$work/output"
 tar -xzf "$archive" --strip-components=1 -C "$src"
 patch -s -d "$src" -p1 < "$upstream_patch"
 for file in "${patches[@]}"; do patch -s -d "$src" -p1 < "$here/$file"; done
+if [[ "$mode" == next ]]; then
+  chat_revision=bbd3cb71ed5842cb94242ef56797172435349c9f
+  chat_patch="$cache/glimmer-chat-cache-$chat_revision.patch"
+  fetch "https://raw.githubusercontent.com/NevermindNilas/glimmer-turbo/$chat_revision/patches/glimmer-chat-cache.patch" "$chat_patch" 6a8cbc4b9a7277228d928d53e1d5c7e0329c25afb8fe321efdb5ba34c2256730
+  patch -s -d "$src" -p1 < "$chat_patch"
+fi
 build="$work/build"
 if [[ -n ${MUSE_BUILD_REUSE:-} ]]; then
   build=$(realpath "$MUSE_BUILD_REUSE")

@@ -57,3 +57,13 @@ The output is `$LCT_HOME/llama.cpp-glimmer-turbo-next`. This adds `next.patch` t
 - The experimental `MUSE_FFN_SPLIT=26` (with `-dev ROCm0,CUDA0 -ts 1,0`) distributes exact FFN weight blocks across GPUs. `DFLASH2_REFINE=2`, `DFLASH2_REFINE_GATE=.20` and `DFLASH2_PROPOSAL_TEMP_SCALE=.75` test proposal-only refinement and calibration. See the research measurements before enabling these settings.
 
 The additional gates are `narrow-gate`, `wide-fused-gate`, `compact-attention-gate`, `compact-attention-cuda-gate` and `ffn-split-gate`. The last takes the directory containing both backend libraries. `attention-balance` takes the same directory and measures the attention rates at 65K and 196K. The CPU sampler can test the refined branches with `./test-tree-sampling 20000 32 1 0 1`.
+
+The `next` build also applies [Glimmer Turbo's shared chat patch](https://github.com/NevermindNilas/glimmer-turbo/pull/5).
+`GLIMMER_CHAT_CACHE=1` keeps separate conversations that share a long opening file
+in the existing RAM cache. Set it to 0 in the profile to restore the original policy.
+Replay instructions are in `experiments/glimmer/README.md`.
+
+`SPEC_TREE_LOOKUP=1` lets the single-slot DFlash2 verifier use a span of the
+original prompt after 16 matching tokens. The target samples each token. A
+mismatch ends the span. With no match, normal DFlash2 drafting continues.
+Set it to 0 to disable source lookup independently of the chat cache.

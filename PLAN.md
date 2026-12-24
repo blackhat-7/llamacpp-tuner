@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Test Glimmer agent throughput.** Shared cache 105→36.5 s across short replies, 143→74.6 s with a 512-token chat budget. Prompt lookup rename 496→643 t/s. Keep original attention and tree growth.
+
 - [x] **Update Nano to Pyroclast 0.5.7.** `60a32c6` serves both addresses. Tool calls and streaming passed. T=1 short code 191→196 t/s, max reasoning 149→153.
 - [x] **Set up Pyroclast for Nano.** `mistral-nano-pyroclast` (Linux AVX2, 34538c2) loaded 262K F16, native target/MTP. Chat, streaming, tool follow-up, max effort and both API addresses passed; drafted/undrafted 32/32 at T=0/.7/1. Glimmer restored.
 

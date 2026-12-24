@@ -216,3 +216,87 @@ The same high-effort chat requests used in the December 22 Citri comparison run 
 Pyroclast's tool call and result pass (291/273 t/s for 74/27 generated tokens). It preserves the 200K prompt across changes to the final question and reads only 33–36 new tokens. The cold 200K read takes 300 s versus 124 s on the dual-GPU engine. The matched chat suite takes 374 s versus 185 s, excluding the new visible runs, because most time goes into prompt reading. Short visible code gains about 12%; long-context output and prefill lose. Use the existing Glimmer profile for general coding and long contexts. The trial has no permanent profile and the original Nano Pyroclast build stays pinned. Raw results and logs are in `tmp/pyroclast-muse/`; the December 22 control is `~/Documents/projects/forseti/.tmp/citri/baseline-results.jsonl`.
 
 Repository checks: 181 tests passed in the sandbox; all 11 service/process tests that failed there passed when rerun on the host. Lint and pyright passed. Format still flags the two existing Loom files.
+
+## Shared chats and verification trials (2026-12-25)
+
+The [shared chat patch](https://github.com/NevermindNilas/glimmer-turbo/pull/5)
+at `bbd3cb71` fixes an expensive case for agents. With one slot, the old server
+could overwrite a conversation if another one shared more than half of its prefix.
+The replacement keeps separate conversations and ranks saved states by how many
+tokens their checkpoints can actually restore. It uses the existing 24 GiB RAM budget.
+
+Tested the original and patched server on the same machine, official INT4 target
+and DFlash2, F16 KV, one 262,144-token slot, temperature 1, top-p .95, top-k 64,
+seed 42. These are fixed replays of three chats over nine sequential turns.
+Times include reading, generating and switching. Each row is one run per build.
+
+| Replay | Original | Shared cache | Speedup |
+|---|---:|---:|---:|
+| 12K shared, about 1.7K unique, 64 tokens generated per request | 25.90 s | 18.37 s | 1.41× |
+| 9K shared, about 6K unique, short workspace answers | 105.08 s | 36.52 s | 2.88× |
+
+The second replay read 130,905 versus 43,704 tokens. First visits still took
+about 35 seconds combined. Returning visits read 15–22 tokens each. All nine
+answers matched across engines. Both returned the right workspace nine times
+and the bare name five times. `experiments/glimmer/chats.py` uses the rendered
+visible recipient because an empty assistant prefix in the chat API sometimes
+produced a parser error or no timings. The first replay measures the first
+64 generated tokens including reasoning. Neither replay measures completed coding tasks.
+
+Two verifier kernels split the attention cache across more workgroups on the XTX.
+At 204,800 positions with 16 query rows, the original took 1.37 ms per layer
+versus 1.56 and 1.59 ms. Both failed the 0.002 relative RMS comparison against
+the original. Sampled FP64 references gave the new paths lower error
+(0.00013 versus 0.00529), so the difference alone does not imply worse quality.
+Keep the faster original. See `tmp/g25/oracle.log` for all 24 measurements.
+
+### Source lookup and adaptive trees
+
+On a 324-token C++ header, seeds 42–44, the original DFlash2 tree already
+recognized repeated text. The new prompt-only path skips the draft pass after
+16 matching generated tokens. It proposes fixed children from the request,
+excluding tokens generated since the request began or resumed. The target samples independently and
+stops following the span at the first mismatch. The maximum tree size stays 32.
+The initial implementation also searched generated text. It slowed one fresh
+code run, so the profile uses the prompt-only variant.
+
+| Median visible tokens/s | Cache only | Cache and prompt lookup |
+|---|---:|---:|
+| Copy the header | 521 | 712 |
+| Rename one type | 496 | 643 |
+
+All six outputs per build matched the intended text after stripping outer
+whitespace. Combined request time fell from 5.07 to 4.16 s. The two fresh
+short code runs stayed at 201 and 229 t/s. These are continuations addressed
+to the user. The model still reasons normally on the chat API.
+
+From the same saved 200K state, two seeds each of reasoning prose, reasoning
+code and visible prose took 46.52 s with the cache alone and 46.54 s with
+prompt lookup. Code fell from 83/99 to 74/83 t/s while reasoning prose rose
+from 82/71 to 82/92. Visible prose stayed at 51/50. Different valid proposals
+change the sampled text. Two seeds do not establish a general decode gain.
+All three recall keys, a tool call and its follow-up passed on both builds.
+One restored branch processed 2,066 tokens before generation. Do not assume
+that every branch can restore at the last common token.
+
+An experimental fourth tree growth threshold of 0.1 at 128K with unrestricted
+lookup reduced verification rounds from about 50 to 45–48 ms. Fewer tokens
+per round erased the gain. The same six requests took 51.33 s. Keep the
+original thresholds. CPU sampling checks passed 20,000 tree trials and 5,000
+forced-copy trials. Prompt bounds passed 4,400 sanitizer cases. Logs and
+unadopted patches are in `tmp/g25/`, with the CPU harness in `tmp/edits25/`.
+
+### Streaming client check
+
+On the rebuilt binary, changing only `GLIMMER_CHAT_CACHE` from 0 to 1 cut the
+same nine turns from 143.17 to 74.64 s (1.92×) on `/v1/chat/completions`.
+High reasoning, temperature 1, fixed histories, 512 output tokens per turn.
+Both runs completed three answers and spent the full allowance reasoning
+on the other six. This compares a fixed generation budget. The first three
+requests took 47 s either way. The six return visits fell from 96.13 to
+27.57 s, with 87,307 versus 128 prompt tokens processed.
+
+The installed profile replayed the same chats on loopback without a client
+output limit in 100.61 s. All nine replies matched the requested name exactly.
+Only the patched build ran without a limit, so there is no paired speedup
+for completed answers. See `tmp/g25/{api0-api.log,api1-api.log,final-chat.log}`.
