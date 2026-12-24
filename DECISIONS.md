@@ -349,3 +349,7 @@ Three seeds at T=1 on the XTX gave median 190.8→195.6 tokens/s for short code 
 ## 2026-12-25: Glimmer keeps shared chats and verifies prompt copies
 `build.sh next` pins Turbo `bbd3cb71` chat patch and adds `prompt-lookup.patch`. Profile flags `GLIMMER_CHAT_CACHE=1` and `SPEC_TREE_LOOKUP=1` preserve target sampling and F16 KV.
 Three alternating chats with short replies 105→36.5 s, type rename 496→643 t/s. Keep original tree growth and attention because neither alternative improved total time.
+
+## 2026-12-25 — Glimmer cold prefill
+Use `cold-prefill.patch` in `build.sh next`, 28 CUDA layers at most and 2,048 tokens per physical batch. Transpose F16 values once and keep a full draft window at the first terminal checkpoint.
+Cold 64K rose from 1,797 to 2,085–2,133 t/s, 200K from 1,651 to 1,835. All 74 top tokens matched. Keep full attention and the original precision.

@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Speed up cold Glimmer prefill.** 64K 1,797→2,085–2,133 t/s, 200K 1,651→1,835. Top tokens 74/74, recall 3/3 and checkpoint reuse passed.
+
 - [x] **Test Glimmer agent throughput.** Shared cache 105→36.5 s across short replies, 143→74.6 s with a 512-token chat budget. Prompt lookup rename 496→643 t/s. Keep original attention and tree growth.
 
 - [x] **Update Nano to Pyroclast 0.5.7.** `60a32c6` serves both addresses. Tool calls and streaming passed. T=1 short code 191→196 t/s, max reasoning 149→153.

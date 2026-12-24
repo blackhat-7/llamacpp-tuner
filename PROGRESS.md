@@ -2,7 +2,7 @@
 
 Handoff note. Rewritten at the end of every session, never appended to. Cap 40 lines. Next task: `PLAN.md`. Rules: `AGENTS.md`.
 
-**Last session** 2026-12-25. Glimmer is the default profile. Nano Pyroclast 0.5.7 (`60a32c6`, :6868) restored on loopback and tailnet. `muse-glimmer15` now keeps shared chats and verifies repeated prompt spans. Three alternating chats 105.08→36.52 s for short visible replies. Header rename 496→643 t/s. No overall 200K decode gain. Keep F16 KV, T=1, original attention and tree thresholds. See `docs/muse-glimmer15-research.md` and `tmp/g25/`. Checks passed (192 tests, lint, types). Format check still reports two existing Loom files.
+**Last session** 2026-12-25. Glimmer remains the default. Restored Nano Pyroclast 0.5.7 on port 6868 and verified both listeners. Glimmer `build.sh next` now includes `cold-prefill.patch`. At temperature 1 with F16 KV, fresh 64K reads reached 2,085–2,133 t/s and 200K reached 1,835–1,850. All 74 top tokens matched. Recall, tools and checkpoint reuse passed. The 2× goal remains open. Measurements in `docs/muse-glimmer15-research.md`, logs in `tmp/pp25/`, rollback in `tmp/pp25/prior/` with profile from `3c23561`. All 192 tests, lint and types passed. Format still flags two existing Loom files.
 
 ## State
 

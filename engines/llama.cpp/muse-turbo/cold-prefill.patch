@@ -1,0 +1,165 @@
+--- a/ggml/src/ggml-cuda/muse-wide-prefill.cuh
++++ b/ggml/src/ggml-cuda/muse-wide-prefill.cuh
+@@ -94,6 +94,21 @@
+     return v;
+ }
+
++// Transpose V once for all query blocks, within 16-row tiles.
++static __global__ void pack_v(args a, f16 * scratch) {
++    __shared__ f16 tile[16][D+8];
++    const int c = threadIdx.x/16, d = 8*(threadIdx.x%16);
++    const int base = blockIdx.x*16, kh = blockIdx.y;
++    const auto v = a.v + (base+c)*a.v1 + kh*a.v2 + d;
++    *reinterpret_cast<uint4 *>(&tile[c][d]) = *reinterpret_cast<const uint4 *>(v);
++    __syncthreads();
++    const int col = threadIdx.x/2, row = (threadIdx.x%2)*8;
++    half8 x;
++#pragma unroll
++    for (int j = 0; j < 8; ++j) x[j] = tile[row+j][col];
++    *reinterpret_cast<half8 *>(scratch + (kh*a.nkv+base)*D + col*16 + row) = x;
++}
++
+ // A wave owns all 16 query heads of one position. The workgroup shares each
+ // K/V tile across W positions; Q is retained in registers instead of LDS.
+ // All dot products, online-softmax sums and output accumulators are FP32.
+@@ -137,19 +152,16 @@
+     }
+
+     for (int step = step0; step < step1; ++step) {
+-        // Coalesced 16-byte global loads; V is transposed in LDS for PV.
++        // The scratch tile lets every query block load V in 16-byte vectors.
+         for (int i = tid; i < C*(D/8); i += W*32) {
+             const int c = i/(D/8), d = 8*(i%(D/8));
+             const int64_t cell = step*C + c;
+             const _Float16 * k = a.k + cell*a.k1 + kh*a.k2 + d;
+-            const _Float16 * v = a.v + cell*a.v1 + kh*a.v2 + d;
++            const int channel = (i/2)%D;
++            const int offset = (i/(2*D))*16 + (i%2)*8;
++            const auto v = a.v + (kh*a.nkv+step*C)*D + i*8;
+             *reinterpret_cast<uint4 *>(&sm.k[c][d]) = *reinterpret_cast<const uint4 *>(k);
+-            const uint4 uv = *reinterpret_cast<const uint4 *>(v);
+-            const half8 values = __builtin_bit_cast(half8, uv);
+-#pragma unroll
+-            for (int r = 0; r < 8; ++r) {
+-                sm.v[d+r][c] = values[r];
+-            }
++            *reinterpret_cast<uint4 *>(&sm.v[channel][offset]) = *reinterpret_cast<const uint4 *>(v);
+         }
+         __syncthreads();
+
+@@ -266,7 +278,14 @@
+ }
+
+ template <int W, int C>
+-static void launch(args a, cudaStream_t stream) {
++static void launch(args a, cudaStream_t stream, [[maybe_unused]] f16 * scratch = nullptr) {
++#if defined(GGML_USE_HIP)
++#ifdef MUSE_PREFILL_GATE
++    CUDA_CHECK(cudaMalloc((void **) &scratch, (size_t)a.nkv*KH*D*sizeof(f16)));
++#endif
++    pack_v<<<dim3(a.nkv/16, KH), 256, 0, stream>>>(a, scratch);
++    a.v = scratch;
++#endif
+     const int groups = (a.nq + W - 1)/W;
+     mask_bounds<W><<<groups, 256, 0, stream>>>(a.mask, a.m1, a.nq, a.nkv, a.bounds, a.positions);
+     wide_attention<W,C><<<dim3(groups, KH, a.n_parts), W*32, 0, stream>>>(a);
+@@ -274,6 +293,9 @@
+         combine<<<a.nq*KH*H, D, 0, stream>>>(a.parts, a.meta, a.dst, a.n_parts, a.nq*KH*H);
+     }
+     CUDA_CHECK(cudaGetLastError());
++#if defined(GGML_USE_HIP) && defined(MUSE_PREFILL_GATE)
++    CUDA_CHECK(cudaFree(scratch));
++#endif
+ }
+
+ #ifndef MUSE_PREFILL_GATE
+@@ -303,7 +325,12 @@
+         nq, nkv, n_parts, ggml_get_op_params_f32(dst, 0),
+         m->type == GGML_TYPE_I32 ? (const int32_t *) m->data : nullptr,
+     };
++#ifdef GGML_USE_HIP
++    ggml_cuda_pool_alloc<f16> scratch(ctx.pool(), (size_t)nkv*KH*D);
++    launch<W,C>(a, ctx.stream(), scratch.ptr);
++#else
+     launch<W,C>(a, ctx.stream());
++#endif
+ }
+ #endif
+ } // namespace muse_prefill
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -449,10 +449,25 @@
+             !ggml_are_same_shape(dst.k, src.k) || !ggml_are_same_shape(dst.v, src.v) ||
+             !ggml_are_same_stride(dst.k, src.k) || !ggml_are_same_stride(dst.v, src.v)) return false;
+     }
++    // The single-stream prefill cache has one contiguous row per cell.
++    // A short prompt only needs the occupied range, including any holes.
++    std::vector<uint8_t> staging;
++    auto transfer = [&](const ggml_tensor * from, ggml_tensor * to) {
++        if (from == to) return;
++        if (n_stream != 1 || v_trans || source.v_trans) {
++            ggml_backend_tensor_copy(from, to);
++            return;
++        }
++        const size_t bytes = source.v_cells[0].used_max_p1()*from->nb[1];
++        if (bytes == 0) return;
++        if (staging.size() < bytes) staging.resize(bytes);
++        ggml_backend_tensor_get(from, staging.data(), 0, bytes);
++        ggml_backend_tensor_set(to, staging.data(), 0, bytes);
++    };
+     for (auto & dst : layers) {
+         const auto & src = source.layers[source.map_layer_ids.at(dst.il)];
+-        if (dst.k != src.k) ggml_backend_tensor_copy(src.k, dst.k);
+-        if (dst.v != src.v) ggml_backend_tensor_copy(src.v, dst.v);
++        transfer(src.k, dst.k);
++        transfer(src.v, dst.v);
+     }
+     v_cells = source.v_cells;
+     v_heads = source.v_heads;
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1937,6 +1937,7 @@
+     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
+     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
+     ggml_backend_buffer_ptr read_buf;
++    std::vector<uint8_t> q4u_staging;
+     for (struct ggml_tensor * cur : tensors) {
+         if (borrowed_tensors.count(cur)) continue;
+
+@@ -2006,7 +2007,11 @@
+                 const int64_t nu       = cur->ne[0]/256;
+                 const int64_t n_groups = cur->ne[1]/16;
+                 const int64_t n_slice  = std::clamp<int64_t>(32*1024*1024/(nu*16*133), 1, n_groups);
+-                std::vector<uint8_t> tmp(n_slice*nu*16*133);
++                // Reuse the conversion buffer across layers to avoid faulting
++                // and zeroing the same pages for each new projection.
++                const size_t capacity = n_slice*nu*16*133;
++                if (q4u_staging.size() < capacity) q4u_staging.resize(capacity);
++                auto & tmp = q4u_staging;
+                 for (int64_t i = 0; i < n_groups; i += n_slice) {
+                     const int64_t n  = std::min(n_slice, n_groups - i);
+                     const size_t  nb = n*nu*16; // blocks
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4281,7 +4281,11 @@
+         char arch[64] = {};
+         llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+         if (strcmp(arch, "muse-glimmer") != 0) return;
+-        const int32_t tail = 8192;
++        // Keep a complete draft window at the earlier of the two terminal
++        // checkpoints. The serving context also reads the final logits.
++        const int32_t window = dflash_prefill_window();
++        const int32_t tail = window > 0 ? window + int32_t(llama_n_ubatch(ctx_tgt)) + 4 : 8192;
++        if (int64_t(slot.task->n_tokens()) <= tail) return;
+         const int32_t prefix = slot.task->n_tokens() - tail;
+         int32_t done = 0;
+         bool ok = false;
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1316,5 +1316,5 @@
+     ggml_tensor op = *dst;
+     op.src[3] = &mask;
+-    ggml_cuda_flash_attn_ext_mma_f16(ctx, &op);
++    ggml_cuda_flash_attn_ext_mma_f16_case<128,128,32,2,GGML_TYPE_F16,GGML_TYPE_F16>(ctx, &op);
+ }
+ #endif

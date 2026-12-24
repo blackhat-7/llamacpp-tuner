@@ -53,10 +53,18 @@ The output is `$LCT_HOME/llama.cpp-glimmer-turbo-next`. This adds `next.patch` t
 
 - `GGML_HIP_U4_FAST_VERIFY=1` uses the measured narrow matrix tiles for widths up to 32. `GGML_HIP_U4_WIDE_SWIGLU=1` fuses the wide gate/up and activation steps.
 - `MUSE_COMPACT_PREFILL_MASK=1` moves physical cache positions and query positions through the graph. HIP computes the exact causal mask within attention. CUDA expands a scratch mask locally for its faster existing matrix-core kernel. The target's sliding-window ring is sized for the replica's physical batch.
-- `MUSE_PREFILL_AUTOBALANCE=1` uses the measured XTX and 4070 matrix and attention rates, prompt depth and available CUDA memory to choose a layer boundary. `MUSE_PREFILL_CUDA_FRACTION` caps that choice. `MUSE_PREFILL_UBATCH=3072` allows eight physical batches in a submission.
+- `MUSE_PREFILL_AUTOBALANCE=1` uses the measured XTX and 4070 matrix and attention rates, prompt depth and available CUDA memory to choose a layer boundary. `MUSE_PREFILL_CUDA_FRACTION` caps that choice. The served profile caps the split at `MUSE_PREFILL_CUDA_FRACTION=0.52` (28 layers) and uses `MUSE_PREFILL_UBATCH=2048`. Each submission holds up to eight physical batches.
 - The experimental `MUSE_FFN_SPLIT=26` (with `-dev ROCm0,CUDA0 -ts 1,0`) distributes exact FFN weight blocks across GPUs. `DFLASH2_REFINE=2`, `DFLASH2_REFINE_GATE=.20` and `DFLASH2_PROPOSAL_TEMP_SCALE=.75` test proposal-only refinement and calibration. See the research measurements before enabling these settings.
 
 The additional gates are `narrow-gate`, `wide-fused-gate`, `compact-attention-gate`, `compact-attention-cuda-gate` and `ffn-split-gate`. The last takes the directory containing both backend libraries. `attention-balance` takes the same directory and measures the attention rates at 65K and 196K. The CPU sampler can test the refined branches with `./test-tree-sampling 20000 32 1 0 1`.
+
+The `next` build applies `cold-prefill.patch` before the chat patch.
+The XTX transposes F16 values once per attention call in temporary memory.
+The 4070 handles two query heads together. The handoff copies through the last
+occupied cell on each single-stream cache with row-major values.
+With DFlash2 the XTX reads the last 4,100 tokens to keep a full draft window
+at the checkpoint 2,052 tokens before the end. Other drafts keep the 8,192-token tail.
+See `experiments/glimmer/README.md` for the cold read and follow-up test.
 
 The `next` build also applies [Glimmer Turbo's shared chat patch](https://github.com/NevermindNilas/glimmer-turbo/pull/5).
 `GLIMMER_CHAT_CACHE=1` keeps separate conversations that share a long opening file

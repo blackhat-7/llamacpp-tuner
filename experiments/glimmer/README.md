@@ -21,3 +21,19 @@ See `docs/muse-glimmer15-research.md` for results and limits.
 Add `--chat` for the streaming chat API with high reasoning and the server’s output
 budget per request. A reply that uses the whole budget on reasoning counts as
 missing. Each turn still supplies the same prior history to both builds.
+
+## Cold prefill
+
+Run the same source and lengths on each build. Use a source longer than the largest
+requested length. The benchmark tokenizes it once, sends exact prefixes to the
+native completion API at temperature 1 and requests one output token. Each cold
+request disables reuse. Its follow-up adds one source token with reuse enabled.
+
+```bash
+python experiments/glimmer/prefill.py tmp/scratch/muse-glimmer15/rendered-200k-visible.txt 16384 32768 65536 98304 204750 --url http://127.0.0.1:6878
+```
+
+Compare `rate` on the lines with `cached` equal to zero. It includes replica
+setup, handoff and the final single-GPU read. `wall_s` also includes the HTTP
+request and first generated token. The follow-up should process only the new
+token or replay up to four tokens from the last checkpoint.

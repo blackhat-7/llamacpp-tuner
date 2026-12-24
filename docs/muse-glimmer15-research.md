@@ -300,3 +300,84 @@ The installed profile replayed the same chats on loopback without a client
 output limit in 100.61 s. All nine replies matched the requested name exactly.
 Only the patched build ran without a limit, so there is no paired speedup
 for completed answers. See `tmp/g25/{api0-api.log,api1-api.log,final-chat.log}`.
+
+## Glimmer cold prefill on the XTX and 4070 (2026-12-25)
+
+The control is `3c23561` with shared chats and prompt lookup. The model is the
+official INT4 target and DFlash2, 262,144 context, F16 KV throughout. Both builds
+use the same activation formats and temperature 1, top-p .95, top-k 64, seed 42.
+The server runs on loopback port 6878. No other model used the GPUs.
+
+`experiments/glimmer/prefill.py` sends prefixes of the same rendered code dump.
+The first four rows time one fresh read each. Each follow-up reused the entire
+prefix and processed one new token. The last row uses the full prompt with
+probability reporting enabled. Rates include setup, handoff and the last
+single-GPU batch. Each cold request reported zero cached tokens.
+
+| Input tokens | Control t/s | New t/s | Control seconds | New seconds |
+|---:|---:|---:|---:|---:|
+| 16,384 | 1,190 | 1,526 | 13.76 | 10.74 |
+| 32,768 | 1,586 | 1,901 | 20.67 | 17.24 |
+| 65,536 | 1,797 | 2,085 | 36.48 | 31.43 |
+| 98,304 | 1,781 | 2,080 | 55.19 | 47.26 |
+| 204,750 | 1,651 | 1,835 | 123.99 | 111.57 |
+
+### Where time went
+
+- The control fed the last 8,192 tokens through the XTX alone. Keeping 2,048
+  draft positions before the earlier terminal checkpoint needs 4,100 tokens.
+  This alone took 32,612 tokens from 1,581 to 1,750 t/s and 204,750 from
+  1,651 to 1,695. The target still reads every token.
+- [AMD's matrix layout](https://gpuopen.com/learn/wmma_on_rdna3/) and the
+  [FlashInfer discussion of V transposition](https://rocm.blogs.amd.com/artificial-intelligence/flashinfer-release3/README.html)
+  suggested moving the transpose out of the repeated query loop. Repacking
+  F16 V once per call let the XTX load 16 bytes at a time. Scratch space is
+  128 MiB at 262,144 positions. The 1,536-query, 196,608-key test rose from
+  47 to 64–67 TFLOP/s. Reversing the matrix operands to reduce lane exchanges
+  gave 42–44. Detecting unmasked tiles alone gave 46–49. The repack plus
+  shorter tail reached 1,803 t/s at 204,750 with the same nine top tokens.
+- The profiler measured 8.45 s on CUDA and 8.33 s on HIP in matrix multiplies
+  for a 28,512-token prefix. Attention took another 1.52 and 1.27 s respectively.
+  These are device times from an instrumented run. Normally the devices overlap.
+  A CUDA matrix sweep matched every output element across 70 runs. The existing
+  fused gate/up tile won at 107 TFLOP/s. Wider tiles helped some projections
+  and hurt the down projection. Keep the current matrices.
+- On the 4070, grouping 1, 2, 4 or 8 query heads per block at 196,608 keys gave
+  28, 69, 66 and 65 TFLOP/s. Use two for compact prefill. Reuse conversion
+  storage and copy only through the highest used KV cell. Capping CUDA at 28
+  layers and using 2,048-token batches avoids assigning 30–31 layers to CUDA
+  at intermediate lengths. With only the copy changes added to the XTX and tail
+  changes, the old split and 3,072 batch gave 1,976 and 1,932 at 64K and 96K.
+
+The faster 200K prefix ran at 1,899 t/s. Even with zero setup, handoff and
+draft preparation cost, the matrix multiplies and full attention dominate.
+For a scale estimate, the 52 blocks need about 50.3 billion projection
+operations per token, counting each multiply and add separately.
+At 204,750 tokens, 13 global and 39 sliding attention layers add about
+23.1 billion per token on average. The formulas are
+`2 × 52 × 6656 × (3 × 19968 + 3 × 4096 + 512)` for projections and
+`4 × 32 × 128 × (13 × mean global length + 39 × mean local length)` for
+attention. Doubling the control would require roughly 242 trillion equivalent
+operations per second before softmax and transfers. This estimate covers the work
+in this implementation. Other algorithms may have different costs.
+
+### Verification
+
+The recipe compared a new pinned extraction with the build tree before reusing
+objects. The rebuilt binary repeated 65,536 and 98,304 at 2,133 and 2,110 t/s.
+The first candidate series overlapped CPU compilation. The repeats ran after
+compilation. All 13 HIP and CUDA attention checks passed. The HIP checks include
+reordered and missing cache positions and split reductions.
+
+At 32,612 tokens the rebuilt engine read 1,931 t/s versus 1,578 and agreed on
+65/65 top tokens. Mean lower-bound KL was 0.00000173. The 204,750-token
+comparison agreed on 9/9 with mean 0.0000256 and maximum 0.0000997. We compare
+the shared top probabilities and pool the remaining mass. This checks rounding
+at those positions only. Rewinding 128 and 2,000 tokens in a 32K request
+processed 3 and 56 tokens respectively, including three new tokens in each.
+
+The rebuilt server read 204,751 fresh tokens at 1,850 t/s and retrieved all
+three keys. The Delhi tool call and follow-up passed. No full coding evaluation
+was run. Logs under `tmp/pp25/` include `base-curve.log`, `base.log`, `pair.log`,
+`final.log`, `micro.log`, `prof.server`, `tiles.log`, `attn.log` and
+`gates-final.log`. The previous binary is in `tmp/pp25/prior/`.

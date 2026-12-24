@@ -17,7 +17,7 @@ case "$mode" in
     gates+=(prefill-u4-gate prefill-attention-gate)
     if [[ "$mode" == next ]]; then
       out="$LCT_HOME/llama.cpp-glimmer-turbo-next"
-      patches+=(next.patch prompt-lookup.patch)
+      patches+=(next.patch prompt-lookup.patch cold-prefill.patch)
       gates+=(narrow-gate wide-fused-gate compact-attention-gate)
       cpp_gates+=(ffn-split-gate attention-balance)
     fi
