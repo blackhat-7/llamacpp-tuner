@@ -1,6 +1,6 @@
 # Pyroclast on RDNA3
 
-Builds [Pyroclast's Linux/AVX2 branch](https://github.com/AlienTekOrigin/Pyroclast/tree/34538c2a22e09b1b45900d8e73b10e759021fa5b) with ROCm 10.2 and Rust 1.99.1 for `gfx1100`. Its license permits noncommercial use. The source patch retains the upstream license.
+Builds [Pyroclast 0.5.7](https://github.com/AlienTekOrigin/Pyroclast/tree/60a32c6f7f161246e447bf3e3df5c39b37bb3ec7) with ROCm 10.2 and Rust 1.99.1 for `gfx1100`. Its license permits noncommercial use. The source patch retains the upstream license.
 
 ```bash
 lct setup --backend pyroclast

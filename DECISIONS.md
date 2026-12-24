@@ -341,3 +341,7 @@ Pin Linux AVX2 `34538c2` on gfx1100 with the existing native MXFP4/Q8_0 target a
 The server patch sets Mistral's recommended sampling, accepts client reasoning effort and advertises the context. Bind loopback and the explicit Tailscale IP to retain the existing local API and host checks.
 
 - **Pyroclast Live uses its read-only `/stats` endpoint for in-flight decode counters.** (2026-12-22) Its log prints only completed request summaries, so log parsing alone cannot show live TPS. Other request lanes remain log-only; no engine rebuild is needed.
+
+## 2026-12-24: Pyroclast 0.5.7 for Nano
+Pin `60a32c6` for faster generation. Keep the local listener alongside the configured tailnet address, the model alias, context metadata and Mistral defaults.
+Three seeds at T=1 on the XTX gave median 190.8→195.6 tokens/s for short code and 148.6→153.2 for the first 256 reasoning tokens. Prior build saved in `tmp/pyroclast-update/old-*`.

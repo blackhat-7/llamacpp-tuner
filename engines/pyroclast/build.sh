@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Build the Linux AVX2 branch for the RX 7900 XTX.
+# Build Pyroclast for the RX 7900 XTX.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 LCT_HOME=${LCT_HOME:-$(cd "$here/../.." && pwd)/tmp}
-revision=34538c2a22e09b1b45900d8e73b10e759021fa5b
+revision=60a32c6f7f161246e447bf3e3df5c39b37bb3ec7
 src="$LCT_HOME/pyroclast/src"
 out="$LCT_HOME/pyroclast"
 if [[ ! -d "$src/.git" ]]; then

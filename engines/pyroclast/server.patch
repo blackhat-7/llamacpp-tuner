@@ -1,34 +1,37 @@
 diff --git a/src/main.rs b/src/main.rs
-index f97551b..ac68ba3 100644
+index 193869e..071e9a6 100644
 --- a/src/main.rs
 +++ b/src/main.rs
-@@ -24,7 +24,7 @@ use std::time::Instant;
-
- const USAGE: &str = "Pyroclast - NemoChonk Nano 95B or Qwen4 35B-A3B on this PC, with one Radeon (RDNA 3 or RDNA 4)
+@@ -34,10 +34,9 @@ use std::time::Instant;
+ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimmer 1.5 30B on this PC, with one Radeon (RDNA 2, 3 or 4)
 
 -  pyroclast serve [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
 +  pyroclast serve [--host 127.0.0.1] [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
+                   [--tailscale on|off]                               discover this machine's Tailscale Serve name (default off)
+                   [--hosts NAME,NAME]                                names under which a proxy on this PC is reached
+-                  [--bind ADDR]                                      address to listen on (default 127.0.0.1: this PC only; 0.0.0.0: the network)
    pyroclast chat TEXT [--file DOCUMENT] [--picture FILE] [--system TEXT] [--effort none|low|high|max]   one answer, printed as it is written
    pyroclast bench [--pp 4096] [--tg 256] [--rounds 3]                speed of reading and writing
    pyroclast logits --ids FILE --from N --out FILE [--mode decode|prefill]   raw logits of both paths
-@@ -422,12 +422,13 @@ fn served_name(a: &Args) -> Result<String, String> {
+@@ -643,12 +642,13 @@ fn tailscale_discovery() {
  fn serve(a: &Args) -> Result<(), String> {
      let ports: Vec<u16> = a.str("port").unwrap_or("8083,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
-     // what the folder says until the model's own tokenizer is read
--    let s = server::Server::open(&ports, model_dir(a)?.to_string_lossy().to_lowercase().contains("qwen"), served_name(a)?)?;
-+    let host = a.str("host").unwrap_or("127.0.0.1");
-+    let s = server::Server::open(&ports, host, model_dir(a)?.to_string_lossy().to_lowercase().contains("qwen"), served_name(a)?, a.str("alias"))?;
+     let hosts = a.str("hosts").unwrap_or("").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+-    let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a) }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"))?;
++    let host = a.str("host").or_else(|| a.str("bind")).unwrap_or("127.0.0.1");
++    let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a) }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, host, a.str("alias"))?;
      // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.
      let old = std::panic::take_hook();
      std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));
      let (e, tk) = load(a)?;
 -    println!("listening on http://127.0.0.1:{}/v1", ports[0]);
 +    println!("Pyroclast listening at http://{host}:{}", ports[0]);
-     s.run(e, tk, eyes_file(a));
+     let eyes = eyes_file(a).filter(|f| match picture::usable(f, picture::Kind::for_model(tk.family), e.width()) { Ok(()) => true, Err(x) => { eprintln!("  no pictures: {x}"); false } });
+     s.run(e, tk, eyes);
      Ok(())
- }
 diff --git a/src/prompt.rs b/src/prompt.rs
-index f65cf3c..d815d21 100644
+index b99daef..2e60bb1 100644
 --- a/src/prompt.rs
 +++ b/src/prompt.rs
 @@ -111,7 +111,10 @@ pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> R
@@ -44,62 +47,38 @@ index f65cf3c..d815d21 100644
      let choice = body.get("tool_choice");
      let no_tools = choice.and_then(|c| c.str()) == Some("none");
 diff --git a/src/server.rs b/src/server.rs
-index 973b8ca..69f9549 100644
+index b2d08ce..01fe068 100644
 --- a/src/server.rs
 +++ b/src/server.rs
-@@ -36,6 +36,8 @@ pub struct Shared {
-     qwen: AtomicBool,
+@@ -45,6 +45,7 @@ pub struct Shared {
+     kind: AtomicUsize, // which of KINDS
      /// the model's name, with its quantization
      name: String,
 +    alias: String,
-+    host: String,
      album: Album,
      words: OnceLock<Arc<Words>>,
- }
-@@ -64,11 +66,13 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
+     https_host: Option<String>, // automatically discovered Tailscale Serve name
+@@ -76,13 +77,16 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 
  impl Server {
      /// Takes the ports. Requests that come in while the model is loading wait for it.
--    pub fn open(ports: &[u16], qwen: bool, name: String) -> Result<Server, String> {
--        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), qwen: AtomicBool::new(qwen), name, album: Album::default(), words: OnceLock::new() });
-+    pub fn open(ports: &[u16], host: &str, qwen: bool, name: String, alias: Option<&str>) -> Result<Server, String> {
+-    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str) -> Result<Server, String> {
+-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host });
++    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str, alias: Option<&str>) -> Result<Server, String> {
 +        let alias = alias.unwrap_or(&name).to_string();
-+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), qwen: AtomicBool::new(qwen), name, alias, host: host.into(), album: Album::default(), words: OnceLock::new() });
++        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, alias, album: Album::default(), words: OnceLock::new(), hosts, https_host });
          let (tx, jobs) = channel();
--        // this PC only: nothing is reachable from the network
--        let open = ports.iter().map(|&p| TcpListener::bind(("127.0.0.1", p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
-+        // Keep the local listener and allow an explicitly selected interface for remote clients.
-+        let hosts = if host == "127.0.0.1" { vec![host] } else { vec!["127.0.0.1", host] };
-+        let open = hosts.iter().flat_map(|h| ports.iter().map(move |&p| TcpListener::bind((*h, p)).map_err(|e| format!("{h}:{p}: {e}")))).collect::<Result<Vec<_>, _>>()?;
+         // By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
+         let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
+         if !ip.is_loopback() { eprintln!("  warning: --bind {ip}: every device that reaches this address can use the model and read its answers; there is no password and no encryption"); }
+-        let open = ports.iter().map(|&p| TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
++        let mut addresses = vec![ip];
++        if !ip.is_loopback() && !ip.is_unspecified() { addresses.push(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)); }
++        let open = addresses.into_iter().flat_map(|addr| ports.iter().map(move |&p| (addr, p))).map(|(addr, p)| TcpListener::bind((addr, p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
          for l in open {
              let (shared, tx) = (shared.clone(), tx.clone());
              std::thread::Builder::new().name("http accept".into()).spawn(move || for s in l.incoming() {
-@@ -178,10 +182,12 @@ fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Request,
-     Ok(Ok(q))
- }
- /// Is this host name (perhaps with scheme and port) this PC?
--fn local(s: &str) -> bool {
-+fn hostname(s: &str) -> &str {
-     let h = s.strip_prefix("http://").or(s.strip_prefix("https://")).unwrap_or(s);
--    let h = if h.starts_with('[') { h.split_inclusive(']').next().unwrap_or("") } else { h.split(':').next().unwrap_or("") };
--    matches!(h.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "[::1]")
-+    if h.starts_with('[') { h.split_inclusive(']').next().unwrap_or("") } else { h.split(':').next().unwrap_or("") }
-+}
-+fn local(s: &str) -> bool {
-+    matches!(hostname(s).to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "[::1]")
- }
- fn reason(code: u16) -> &'static str { match code { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 411 => "Length Required", 413 => "Content Too Large", _ => "Error" } }
- fn cors(q: Option<&Request>) -> String {
-@@ -210,7 +216,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
-     loop {
-         let rq = match read_request(&mut r)? { Ok(q) => q, Err((code, why)) => return reply(&mut s, None, code, &fail("invalid_request_error", why)) };
-         // A web page must not reach the engine through the browser of this PC.
--        if !local(&rq.host) || rq.origin.as_ref().is_some_and(|o| !local(o)) { return reply(&mut s, None, 403, &fail("forbidden", "only programs on this PC may use this server")); }
-+        if !(local(&rq.host) || hostname(&rq.host).eq_ignore_ascii_case(&sh.host)) || rq.origin.as_ref().is_some_and(|o| !local(o)) { return reply(&mut s, None, 403, &fail("forbidden", "use the configured host; browser origins must be local")); }
-         let path = rq.path.strip_prefix("/v1").unwrap_or(&rq.path);
-         match (rq.method.as_str(), path) {
-             ("OPTIONS", _) => reply(&mut s, Some(&rq), 204, "")?,
-@@ -227,7 +233,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
+@@ -293,7 +297,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
              }
              ("GET", "/models") => {
                  let ctx = sh.ready.get().map_or(0, |x| x.1);
@@ -108,19 +87,16 @@ index 973b8ca..69f9549 100644
              }
              ("GET", "/props") => {
                  let ctx = sh.ready.get().map_or(0, |x| x.1);
-@@ -273,9 +279,9 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
+@@ -339,7 +343,7 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
      };
      let fresh = now().to_bits() ^ 0x5DEE_CE66_D1CE_4E5B;
      // what the makers of the model recommend
--    let (temp, min_p, top_k) = if tk.family == Family::Qwen { (1.0, 0.0, 20.0) } else { (0.7, 0.005, 0.0) };
-+    let (temp, top_p, min_p, top_k) = if tk.family == Family::Qwen { (1.0, 0.95, 0.0, 20.0) } else { (1.0, 1.0, 0.005, 0.0) };
+-    let (temp, top_p, min_p, top_k) = match tk.family { Family::Qwen => (1.0, 0.95, 0.0, 20.0), Family::Muse => (1.0, 0.95, 0.0, 64.0), Family::DeepSeek => (1.0, 1.0, 0.0, 0.0), Family::Tekken => (0.7, 0.95, 0.005, 0.0) };
++    let (temp, top_p, min_p, top_k) = match tk.family { Family::Qwen => (1.0, 0.95, 0.0, 20.0), Family::Muse => (1.0, 0.95, 0.0, 64.0), Family::DeepSeek => (1.0, 1.0, 0.0, 0.0), Family::Tekken => (1.0, 1.0, 0.005, 0.0) };
      let sp = Sampling {
--        temp: number(b, "temperature", temp, 0.0, 10.0).map_err(bad)? as f32, top_p: number(b, "top_p", 0.95, 0.0, 1.0).map_err(bad)?.max(1e-6) as f32,
-+        temp: number(b, "temperature", temp, 0.0, 10.0).map_err(bad)? as f32, top_p: number(b, "top_p", top_p, 0.0, 1.0).map_err(bad)?.max(1e-6) as f32,
+         temp: number(b, "temperature", temp, 0.0, 10.0).map_err(bad)? as f32, top_p: number(b, "top_p", top_p, 0.0, 1.0).map_err(bad)?.max(1e-6) as f32,
          min_p: number(b, "min_p", min_p, 0.0, 1.0).map_err(bad)? as f32, top_k: number(b, "top_k", top_k, -1.0, 1e9).map_err(bad)?.max(0.0) as i32,
-         seed: b.get("seed").and_then(|s| s.num()).map_or(fresh, |s| s as i64 as u64), penalty,
-     };
-@@ -310,7 +316,7 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>) -> std
+@@ -385,7 +389,7 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>) -> std
      let (p, sp, stops, max, rules) = match plan(&b, tk, *ctx, sh) { Ok(x) => x, Err((kind, e)) => { reply(s, Some(rq), 400, &fail(kind, &e))?; return Ok(rq.keep); } };
      let id = format!("chatcmpl-pyro{:x}-{}", now() as u64, sh.serial.fetch_add(1, SeqCst));
      let made = now() as u64;
