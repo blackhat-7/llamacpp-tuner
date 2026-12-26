@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Rebuild Serve around active servers and a flat library.** Verified Sumi colors, terminal background, filtering, logs, settings and Live metrics.
+
 - [x] **Restore readable Mac terminal colors.** Verified Serve and Live output in 256-color and truecolor modes against the Mac Kitty palette.
 
 - [x] **Redesign lct tui for serving and live monitoring.** Verified keyboard and mouse controls, filtering, compact layouts and detached servers.

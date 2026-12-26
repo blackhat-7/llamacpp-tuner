@@ -57,29 +57,34 @@ from llamacpp_tuner.tui_live import (
     MEDIA,
     MUTED,
     NUMBER,
-    PANEL,
     SOFT,
     WARN,
     draw_live,
     live_page,
+    recent_view,
+    serve_activity,
+    tools_view,
 )
 
-CAP = "#303030"
+CAP = "#2c2926"
 THEME = Theme(
     name="lct",
     primary=ACCENT,
     accent=ACCENT,
     foreground=SOFT,
-    background="#181616",
-    surface="#181616",
-    panel=PANEL,
+    ansi=True,
+    background="ansi_default",
+    surface="ansi_default",
+    panel="ansi_default",
     variables={
+        "ansi-background": "ansi_default",
+        "ansi-foreground": SOFT,
         "edge": EDGE,
         "muted": MUTED,
         "number": NUMBER,
         "media": MEDIA,
         "raised": CAP,
-        "selected": "#2d4f67",
+        "selected": "#423c32",
     },
     success=GOOD,
     warning=WARN,
@@ -94,6 +99,21 @@ Screen { padding: 0 1; }
 * { scrollbar-size-vertical: 1; scrollbar-background: transparent; scrollbar-color: $edge; }
 #top { height: 3; align-vertical: middle; }
 #title { width: 11; height: 1; }
+#logo { display: none; }
+.-wide #top { height: 5; padding: 1 1; }
+.-wide Tabs, .-wide #state { margin-top: 1; }
+.-wide #preview { padding: 0 2; max-height: 5; margin-bottom: 1; }
+.-wide #library { border-bottom: solid $edge; height: 2; }
+.-wide #columns { color: $muted; }
+.-wide #title { display: none; }
+.-wide #logo { display: block; width: 22; height: 3; }
+.-wide #meters { height: 2; }
+
+.-wide #activity { padding: 0 2; }
+.-wide #state { padding-right: 1; }
+
+.-wide #hints { margin-bottom: 1; }
+
 #state { width: 1fr; text-align: right; height: 1; text-overflow: ellipsis; text-wrap: nowrap; }
 Tabs { height: 1; width: 25; }
 Tabs Underline { display: none; }
@@ -101,28 +121,47 @@ Tabs Tab { padding: 0 2; color: $muted; }
 Tabs Tab.-active { background: $raised; color: $accent; text-style: bold; }
 #meters { height: 1; padding: 0 1; margin-bottom: 1; text-wrap: nowrap; }
 ContentSwitcher { height: 1fr; }
-#catalog { width: 3fr; margin-right: 1; }
-#inspector { width: 2fr; }
-#catalog, #inspector { background: $panel; border-left: thick $edge; }
-#catalog:focus-within, #inspector:focus-within { border-left: thick $accent; }
+#activity { height: auto; padding: 0 1; border-left: thick $success; margin-bottom: 1; }
+#activity:hover { border-left: thick $accent; }
+#library { height: 1; padding-left: 1; margin-bottom: 1; }
+.scope { width: auto; padding: 0 1; color: $muted; margin-right: 1; }
+.scope:hover { color: $accent; }
+.scope.-chosen { background: $raised; color: $accent; text-style: bold; }
+#scope-help { width: 1fr; text-align: right; color: $muted; padding-right: 1; }
+#columns { color: $muted; height: 1; padding: 0 1; text-wrap: nowrap; }
+#preview { height: auto; max-height: 3; padding: 0 1; border-left: thick $accent; margin-top: 1; }
+#history { height: 9; margin-top: 1; display: none; }
+#history.-available { display: block; }
+#history Static { border-top: solid $edge; border-title-color: $accent; padding: 0 1; }
+#last-requests { width: 2fr; margin-right: 2; }
+#finishes { width: 1fr; }
+#inspector { display: none; width: 45%; margin-left: 1; border-left: thick $accent; }
+.-details #inspector { display: block; }
+.-details #preview { display: none; }
+.-short #activity, .-short #library, .-short #preview { margin: 0; }
+.-short #preview { max-height: 1; }
+.-narrow #scope-help, .-narrow #available { display: none; }
+.-narrow #inspector { width: 100%; margin: 0; }
+.-narrow .scope { margin: 0; }
+
 .heading { height: 1; background: $raised; padding: 0 1; color: $muted; text-style: bold; text-wrap: nowrap; text-overflow: ellipsis; }
 #catalog:focus-within .heading, #inspector:focus-within .heading { color: $accent; }
 #summary { height: auto; max-height: 4; padding: 1 1 0 1; }
-#profiles-column, #settings { margin-top: 1; }
+#settings { margin-top: 1; }
 #resources { height: auto; margin: 0 1 1 1; }
 .-short #resources { margin: 0 1; }
 #settings { text-wrap: wrap; }
 OptionList, OptionList:focus { border: none; background: transparent; padding: 0 1; height: 1fr; text-wrap: nowrap; text-overflow: ellipsis; background-tint: transparent; }
-OptionList > .option-list--option-highlighted { background: #393836; text-style: none; }
+OptionList > .option-list--option-highlighted { background: #2c2926; text-style: none; }
 OptionList:focus > .option-list--option-highlighted { background: $selected; color: $foreground; text-style: bold; }
-OptionList > .option-list--option-hover { background: #393836; }
+OptionList > .option-list--option-hover { background: #2c2926; }
 Input, Input:focus { border: none; height: 1; padding: 0 1; background: $selected; width: 1fr; }
 #filter, #editor { display: none; }
 #filter.-open, #editor.-open { display: block; }
 #editor { height: 3; padding: 1; background: $panel; }
 #editor Label { width: auto; color: $accent; text-style: bold; padding-right: 2; }
-#log { height: 6; max-height: 45%; background: $surface; padding: 0 1; }
-#log.-empty { height: 1; }
+#log { height: 10; max-height: 45%; background: $surface; padding: 0 1; }
+
 #splitter { height: 1; margin-top: 1; color: $muted; background: $raised; padding: 0 1; }
 #splitter:hover { color: $accent; }
 #hints { height: 1; margin-top: 1; text-wrap: nowrap; }
@@ -133,8 +172,8 @@ Input, Input:focus { border: none; height: 1; padding: 0 1; background: $selecte
 .-short #top { height: 1; }
 .-short #editor { height: 1; padding: 0; }
 .-narrow #catalog { margin: 0; }
-.-narrow #inspector, .-narrow.-details #catalog { display: none; }
-.-narrow.-details #inspector { display: block; }
+.-narrow.-details #catalog { display: none; }
+
 .-narrow #title { width: 7; }
 .-narrow #meters { padding: 0; }
 """
@@ -167,35 +206,53 @@ def hint_line(keys: str) -> Text:
     return text
 
 
-def meter(
-    label: str,
-    percent: float,
-    detail: str = "",
-    temp: int | None = None,
-    hot: int = 85,
-    width: int = 8,
-) -> Text:
-    """A labelled bar such as 'gpu ▕████▌   ▏ 58% 71°', coloured by load and heat."""
-    percent = max(0.0, min(percent, 100.0))
-    if width == 0:
-        return Text.assemble(
-            (label + " ", MUTED), (f"{percent:.0f}% ", NUMBER if percent < 85 else WARN)
-        )
-    eighths = round(percent / 100 * width * 8)
-    bar = "█" * (eighths // 8) + (" ▏▎▍▌▋▊▉"[eighths % 8] if eighths % 8 else "")
-    colour = GOOD if percent < 60 else WARN if percent < 85 else BAD
-    return Text.assemble(
-        (f"{label} ", MUTED),
-        (bar, colour),
-        ("━" * (width - len(bar)), EDGE),
-        (f"{percent:3.0f}%", NUMBER),
-        (f" {detail}" if detail else "", SOFT),
-        (
-            f" {temp}°" if temp is not None else "",
-            GOOD if temp is None or temp < hot - 15 else WARN if temp < hot else BAD,
-        ),
-        "   ",
-    )
+def hardware_meters(system: dict[str, int], cpu: float, width: int, wide: bool) -> Text:
+    """Use a shared scale for each resource and show memory in GiB."""
+    labels = Text()
+    bars = Text()
+    devices = ["cpu", "ram"]
+    if "vram_total" in system:
+        devices.extend(["gpu", "vram"])
+    cell = (width + 3) // len(devices) - 3
+    for name, colour in zip(
+        devices, (ACCENT, NUMBER, "#96c6be", "#91b6cb"), strict=False
+    ):
+        if name in ("cpu", "gpu"):
+            percent = cpu if name == "cpu" else system["gpu_busy"]
+            temp = system.get(name + "_temp")
+            detail = f"{temp}°C" if temp is not None else ""
+            if temp is not None and temp >= (90 if name == "cpu" else 100):
+                colour = BAD
+        else:
+            used, total = system[name + "_used"], system[name + "_total"]
+            percent = 100 * used / total
+            detail = f"{used / 2**30:.1f} / {total / 2**30:.1f} GiB"
+        value = f"{percent:.0f}%"
+        if labels:
+            labels.append("   " if cell >= 10 else " ")
+            bars.append("   ")
+        if cell < 10:
+            labels.append(name + " ", style=MUTED).append(value, style=colour)
+            continue
+        block = Text.assemble((name + " ", f"bold {colour}"), (value, f"bold {SOFT}"))
+        if wide:
+            if block.cell_len + len(detail) < cell:
+                block.pad_right(cell - block.cell_len - len(detail))
+                block.append(detail, style=MUTED)
+            length = cell
+        else:
+            length = cell - block.cell_len - 1
+        fill = min(length, max(0, round(percent * length / 100)))
+        gauge = Text.assemble(("▰" * fill, colour), ("▱" * (length - fill), EDGE))
+        if wide:
+            bars.append_text(gauge)
+        else:
+            block.append(" ").append_text(gauge)
+        block.truncate(cell, pad=True)
+        labels.append_text(block)
+    if wide:
+        labels.append("\n").append_text(bars)
+    return labels
 
 
 def setting_row(label: str, value: Text | str) -> Text:
@@ -250,7 +307,8 @@ def profile(args: str) -> dict:
     run_tokens += ["--no-keep-awake"] if p["keep_awake"] is False else []
     extra = (p["extra_args"] or "").split()
     slots = next(
-        (v for flag, v in pairwise(extra) if flag in ("-np", "--parallel")), "1"
+        (v for flag, v in pairwise(extra) if flag in ("-np", "--parallel", "--slots")),
+        "1",
     )
     return {
         "backend": p["backend"],
@@ -297,6 +355,8 @@ class PickList(OptionList):
     """An OptionList where a click only highlights; enter or a double-click acts."""
 
     def on_resize(self) -> None:
+        if self.id == "profiles" and isinstance(self.app, LctApp):
+            self.app.redraw_rows()
         self.call_after_refresh(self.scroll_to_highlight)
 
     async def _on_click(self, event: events.Click) -> None:
@@ -320,7 +380,11 @@ class LctApp(App[None]):
         Binding("j", "move(1)"),
         Binding("k", "move(-1)"),
         Binding("o", "output"),
+        Binding("s", "scope"),
+        Binding("r", "running"),
         Binding("c", "copy_url"),
+        Binding("w", "copy_command"),
+        Binding("a", "available"),
         Binding("n", "new"),
         Binding("d", "delete"),
         Binding("y", "confirm"),
@@ -337,6 +401,7 @@ class LctApp(App[None]):
         self.theme = "lct"
         self.profiles: dict[str, dict] = {}
         self.stacks: dict[str, list[str]] = {}
+        self.name_width = 16
         # Running servers by profile: pid, address once listening, and live usage
         # (CPU % of the machine, GPU %, RAM, VRAM) from the last two samples.
         self.servers: dict[str, int] = {}
@@ -346,9 +411,8 @@ class LctApp(App[None]):
         self.system_sample: dict[str, int] = {}
         self.cpu_percent = 0.0
         self.stopping: set[str] = set()
-        # Profile-list row ids per profile and the tree branch each draws, so live
-        # usage can redraw rows in place.
-        self.rows: dict[str, list[tuple[str, str]]] = {}
+        self.scope = "all"
+        self.available_only = False
         self.models: dict[str, Path] = {}
         self.projectors: dict[str, Path] = {}
         self.editing = ""
@@ -361,16 +425,37 @@ class LctApp(App[None]):
     def compose(self) -> ComposeResult:
         with Horizontal(id="top"):
             yield Static(Text(" ▞ lct", style=f"bold {ACCENT}"), id="title")
+            yield Static(
+                Text(
+                    "██     █▀▀▀▀ ▀▀██▀▀\n██     ██      ██\n▀▀▀▀▀  ▀▀▀▀▀   ▀▀",
+                    style=ACCENT,
+                ),
+                id="logo",
+            )
             yield Tabs(Tab("1 Serve", id="serve"), Tab("2 Live", id="live"))
             yield Static(id="state")
         yield Static(id="meters")
+        yield Static(id="activity")
         with ContentSwitcher(initial="serve-page"):
             with Horizontal(id="serve-page"):
                 with Vertical(id="catalog"):
-                    yield Static(id="catalog-title", classes="heading")
+                    with Horizontal(id="library"):
+                        for scope in ("all", "profiles", "stacks"):
+                            yield Static(id=scope + "-scope", classes="scope")
+                        yield Static("a  Local only", id="available", classes="scope")
+                        yield Static("s cycle   / filter", id="scope-help")
                     yield Input(placeholder="Filter by name or engine", id="filter")
+                    yield Static(id="columns")
                     with Vertical(id="profiles-column"):
                         yield PickList(id="profiles")
+                    yield Static(id="preview")
+                    with Horizontal(id="history"):
+                        recent = Static(id="last-requests")
+                        recent.border_title = "Recent requests"
+                        yield recent
+                        finishes = Static(id="finishes")
+                        finishes.border_title = "Tools & finishes"
+                        yield finishes
                 with Vertical(id="inspector"):
                     yield Static(id="detail-title", classes="heading")
                     yield Static(id="summary")
@@ -381,22 +466,25 @@ class LctApp(App[None]):
             yield Label("", id="editor-label")
             yield Input(id="editor-input")
         yield Splitter(id="splitter")
-        yield RichLog(
-            id="log", wrap=True, min_width=1, max_lines=5000, classes="-empty"
-        )
+        yield RichLog(id="log", wrap=True, min_width=1, max_lines=5000)
         yield Static(id="hints")
 
     def on_resize(self, event: events.Resize) -> None:
+        self.screen.set_class(
+            event.size.width >= 100 and event.size.height >= 38, "-wide"
+        )
         self.screen.set_class(event.size.width < 74, "-narrow")
         self.screen.set_class(event.size.height < 31, "-short")
         self.call_after_refresh(self.resize_layout)
 
     def resize_layout(self) -> None:
         self.update_hints()
+        self.draw_live()
         if self.system_sample:
             self.show_meters()
 
     def on_mount(self) -> None:
+        self.screen.add_class("-hidden-log")
         self.refresh_models()
         running = servers.running()
         self.refresh_profiles(select=next(iter(running), ""))
@@ -406,7 +494,7 @@ class LctApp(App[None]):
                 self.follow_server(name, pid)
         self.measure()
         self.set_interval(2, self.measure)
-        self.set_interval(1, self.live.sample)
+        self.set_interval(1, self.sample_live)
         self.set_interval(0.25, self.draw_live)
 
     @property
@@ -426,10 +514,16 @@ class LctApp(App[None]):
                 if name not in self.urls:
                     state.append(f"◌ {name}  ", style=WARN)
             if ready := [n for n in self.servers if n in self.urls]:
-                port = self.urls[ready[0]].rsplit(":", 1)[-1]
+                port = (
+                    self.urls[ready[0]]
+                    .split("://")[-1]
+                    .split("/")[0]
+                    .rsplit(":", 1)[-1]
+                )
                 summary = (
                     f"{ready[0]} :{port}"
                     if len(ready) == 1
+                    and (self.page == "live" or self.size.width < 120)
                     else f"{len(ready)} serving"
                 )
                 state.append(f"● {summary}", style=GOOD)
@@ -437,6 +531,11 @@ class LctApp(App[None]):
             if not state:
                 state = Text("○ idle", style=MUTED)
         self.query_one("#state", Static).update(state)
+        self.query_one("#scope-help", Static).update(
+            ("r running    " if self.servers else "")
+            + ("s cycle    " if self.stacks else "")
+            + "/ filter"
+        )
 
         self.update_hints()
 
@@ -457,11 +556,7 @@ class LctApp(App[None]):
             keys = "↑↓ scroll  ctrl+l clear  esc profiles"
         else:
             selected = self.selected_profile()
-            members = (
-                self.stacks.get(selected.removeprefix("stack:"), [])
-                if selected.startswith("stack:")
-                else [selected]
-            )
+            members = self.selected_members()
             action = (
                 "stop"
                 if members and all(n in self.servers for n in members)
@@ -513,6 +608,7 @@ class LctApp(App[None]):
         self.query_one(ContentSwitcher).current = f"{page}-page"
         # The live page fills the screen, for watching it from across the room.
         self.screen.set_class(page == "live", "-live")
+        self.query_one("#activity").display = page == "serve"
 
         self.screen.remove_class("-details")
         self.query_one("#live-page" if page == "live" else "#profiles").focus()
@@ -547,6 +643,65 @@ class LctApp(App[None]):
             self.call_after_refresh(self.resize_layout)
             self.focus_pane()
 
+    def selected_members(self) -> list[str]:
+        selected = self.selected_profile()
+        if selected.startswith("stack:"):
+            return self.stacks.get(selected[6:], [])
+        return [selected] if selected else []
+
+    def selection_command(self) -> str:
+        names = self.selected_members()
+        if not names:
+            return ""
+        verb = "down" if all(n in self.servers for n in names) else "up"
+        target = self.selected_profile().removeprefix("stack:")
+        return shlex.join(
+            ["lct", verb, *(["--"] if target.startswith("-") else []), target]
+        )
+
+    @on(events.Click, "#preview")
+    def action_copy_command(self) -> None:
+        if self.page == "serve" and (command := self.selection_command()):
+            self.copy_to_clipboard(command)
+            self.notify("Copied " + command, timeout=2)
+
+    def action_available(self) -> None:
+        if self.page == "serve" and not self.edit_target:
+            self.available_only = not self.available_only
+            self.render_profiles()
+            self.focus_pane()
+
+    @on(events.Click, ".scope")
+    def choose_scope(self, event: events.Click) -> None:
+        if event.widget and event.widget.id:
+            if event.widget.id == "available":
+                self.action_available()
+            else:
+                self.action_scope(event.widget.id.removesuffix("-scope"))
+
+    def action_scope(self, scope: str = "") -> None:
+        if self.page != "serve" or self.edit_target:
+            return
+        scopes = ("all", "profiles", "stacks")
+        self.scope = (
+            (scope or scopes[(scopes.index(self.scope) + 1) % 3])
+            if self.stacks
+            else "all"
+        )
+        self.render_profiles()
+        self.focus_pane()
+
+    @on(events.Click, "#activity")
+    def action_running(self) -> None:
+        if self.page != "serve" or not self.servers or self.edit_target:
+            return
+        names = list(self.servers)
+        current = self.selected_profile()
+        index = names.index(current) + 1 if current in names else 0
+        self.clear_filter()
+        self.render_profiles(names[index % len(names)])
+        self.focus_pane()
+
     def action_search(self) -> None:
         if self.page == "serve" and not self.edit_target:
             self.screen.remove_class("-details")
@@ -566,6 +721,8 @@ class LctApp(App[None]):
 
     def clear_filter(self) -> None:
         field = self.query_one("#filter", Input)
+        self.scope = "all"
+        self.available_only = False
         field.value = ""
         field.remove_class("-open")
 
@@ -573,7 +730,10 @@ class LctApp(App[None]):
         if self.edit_target:
             self.close_editor()
         elif self.page == "serve":
-            self.clear_filter()
+            if not self.screen.has_class("-details"):
+                self.clear_filter()
+                self.render_profiles()
+                self.screen.add_class("-hidden-log")
             self.focus_pane()
 
     def open_editor(self, target: str, label: str, value: str) -> None:
@@ -612,16 +772,11 @@ class LctApp(App[None]):
         self.models = {p.name: p for p in files if "mmproj" not in p.name.lower()}
         self.projectors = {p.name: p for p in files if "mmproj" in p.name.lower()}
 
-    def selected_row(self) -> str:
+    def selected_profile(self) -> str:
         options = self.query_one("#profiles", OptionList)
         if options.highlighted is None:
             return ""
         return str(options.get_option_at_index(options.highlighted).id)
-
-    def selected_profile(self) -> str:
-        """The highlighted profile, or 'stack:<name>' on a stack's own row."""
-        row = self.selected_row()
-        return row.split("/", 1)[1] if row.startswith("stack:") and "/" in row else row
 
     def refresh_profiles(self, select: str = "") -> None:
         try:
@@ -639,6 +794,7 @@ class LctApp(App[None]):
             for name, members in self.stacks.items()
             if members and all(m in self.profiles for m in members)
         }
+        self.name_width = max([16, *map(len, self.profiles), *map(len, self.stacks)])
         self.render_profiles(select)
 
     def server_mark(self, name: str) -> tuple[str, str]:
@@ -647,52 +803,48 @@ class LctApp(App[None]):
         return ("◌ ", WARN) if name in self.servers else ("○ ", MUTED)
 
     def render_profiles(self, select: str = "") -> None:
-        """Stacks with their profiles nested under them, then the other profiles."""
         options = self.query_one("#profiles", OptionList)
-        current = select or self.selected_row()
-        items: list[Option] = []
-        self.rows = {}
+        current = select or self.selected_profile()
         query = self.query_one("#filter", Input).value.strip().casefold()
-        grouped = {member for members in self.stacks.values() for member in members}
-        stacks = [name for name in self.stacks if query in name.casefold()]
-        others = [
+        self.query_one("#available").set_class(self.available_only, "-chosen")
+        available = {
             name
-            for name, details in self.profiles.items()
-            if (
-                query in f"{name} {details['backend']}".casefold()
-                if query
-                else name not in grouped
-            )
+            for name, d in self.profiles.items()
+            if not self.available_only or not d["missing"] or name in self.servers
+        }
+        stacks = [
+            name
+            for name, members in self.stacks.items()
+            if available.issuperset(members)
+            if query in " ".join([name, *members]).casefold()
         ]
-        title = (
-            f"{len(stacks) + len(others)} results"
-            if query
-            else f"{len(self.profiles)} profiles   ·   {len(stacks)} stacks"
-        )
-        self.query_one("#catalog-title", Static).update(Text("SERVERS    " + title))
-
-        def add_profile(name: str, row: str, branch: str = "") -> None:
-            self.rows.setdefault(name, []).append((row, branch))
-            items.append(Option(self.profile_label(name, branch), row))
-
-        for stack in stacks:
-            items.append(Option(self.stack_label(stack), f"stack:{stack}"))
-            if not query:
-                members = self.stacks[stack]
-                for i, member in enumerate(members):
-                    add_profile(
-                        member,
-                        f"stack:{stack}/{member}",
-                        "└─ " if i == len(members) - 1 else "├─ ",
-                    )
-        if stacks and others:
-            items.append(Option(Text("  PROFILES", style=MUTED), disabled=True))
-        for name in others:
-            add_profile(name, name)
+        profiles = [
+            name
+            for name, d in self.profiles.items()
+            if name in available
+            and query in f"{name} {d['backend']} {d['model']}".casefold()
+        ]
+        for scope, count in (
+            ("all", len(stacks) + len(profiles)),
+            ("profiles", len(profiles)),
+            ("stacks", len(stacks)),
+        ):
+            button = self.query_one("#" + scope + "-scope", Static)
+            button.update(f"{scope.title()} {count}")
+            button.display = bool(self.stacks) or scope == "all"
+            button.set_class(self.scope == scope, "-chosen")
+        items = []
+        if self.scope != "profiles":
+            items.extend(
+                Option(self.stack_label(name), f"stack:{name}") for name in stacks
+            )
+        if self.scope != "stacks":
+            items.extend(Option(self.profile_label(name), name) for name in profiles)
+        self.show_columns()
         if not items:
             message = (
                 "No matches · Esc clears filter"
-                if query
+                if query or self.profiles
                 else "Press n to create a profile"
             )
             items.append(Option(Text(message, style=MUTED), disabled=True))
@@ -701,55 +853,75 @@ class LctApp(App[None]):
             options.set_options(items)
             if not items[0].disabled:
                 options.highlighted = next(
-                    (
-                        i
-                        for i, opt in enumerate(items)
-                        if opt.id
-                        and (opt.id == current or opt.id.endswith(f"/{current}"))
-                    ),
+                    (i for i, opt in enumerate(items) if opt.id == current),
                     0,
                 )
         self.call_after_refresh(options.scroll_to_highlight)
         self.show_settings()
 
-    def name_width(self) -> int:
-        """Pad names so the numbers after them line up, nested rows included."""
-        widths = [len(name) for name in [*self.stacks, *self.profiles]]
-        nested = [len(m) + 4 for members in self.stacks.values() for m in members]
-        return min(max([*widths, *nested], default=0), 26) + 2
+    def row_prefix(
+        self, name: str, engine: str, port: str, style: str, mark: str
+    ) -> Text:
+        width = self.query_one("#profiles").size.width or self.size.width
+        label = Text.assemble((mark, style))
+        title = Text(name, style=style)
+        title.truncate(
+            min(
+                self.name_width,
+                30 if width >= 86 else 25 if width >= 56 else max(12, width - 17),
+            ),
+            overflow="ellipsis",
+            pad=True,
+        )
+        label.append_text(title)
+        label.append("  ")
+        if width >= 56:
+            label.append(engine.ljust(12), style=MEDIA if engine == "stack" else MUTED)
+        if width >= 70:
+            label.append(port.ljust(9), style=MUTED)
+        return label
+
+    def show_columns(self) -> None:
+        title = self.row_prefix("NAME", "ENGINE", "PORT", MUTED, "  ")
+        title.append("DETAILS", style=MUTED)
+        if self.query_one("#profiles").size.width >= 125:
+            title.pad_right(85 - title.cell_len)
+            title.append("MODEL  /  MEMBERS", style=MUTED)
+        self.query_one("#columns", Static).update(title)
+
+    def redraw_rows(self) -> None:
+        self.show_columns()
+        options = self.query_one("#profiles", OptionList)
+        for item in options.options:
+            if item.id:
+                label = (
+                    self.profile_label(item.id)
+                    if item.id in self.profiles
+                    else self.stack_label(item.id.removeprefix("stack:"))
+                )
+                options.replace_option_prompt(item.id, label)
 
     def stack_label(self, stack: str) -> Text:
         members = self.stacks[stack]
-        up = [m for m in members if m in self.servers]
-        mark = "● " if up and len(up) == len(members) else "◐ " if up else "○ "
-        label = Text.assemble(
-            (mark, GOOD if up else MUTED),
-            (stack.ljust(self.name_width()), "bold"),
-            (f"{len(up)}/{len(members)} up  ", GOOD if up else MUTED),
-        )
-        if up:
-            ram = sum(self.usage.get(m, (0, 0, 0, 0))[2] for m in up)
-            vram = sum(self.usage.get(m, (0, 0, 0, 0))[3] for m in up)
-            label.append("ram ", style=MUTED).append(
-                f"{ram / 1024**3:.1f}G  ", style=NUMBER
-            )
-            label.append("vram ", style=MUTED).append(
-                f"{vram / 1024**3:.1f}G", style=NUMBER
-            )
+        count = sum(m in self.servers for m in members)
+        label = self.row_prefix(stack, "stack", "—", f"bold {ACCENT}", "◇ ")
+        label.append(f"{count}/{len(members)} up   ", style=GOOD if count else MUTED)
+        if self.query_one("#profiles").size.width >= 125:
+            label.pad_right(85 - label.cell_len)
+        label.append("  +  ".join(members), style=SOFT)
         return label
 
-    def profile_label(self, name: str, branch: str = "") -> Text:
+    def profile_label(self, name: str) -> Text:
         details = self.profiles[name]
         mark, style = self.server_mark(name)
-        indent = " " + branch if branch else ""
-        label = Text.assemble(
-            (indent, MUTED),
-            (mark, style),
-            (
-                name.ljust(self.name_width() - len(indent)),
-                style if name in self.servers else SOFT,
-            ),
+        label = self.row_prefix(
+            name,
+            details["backend"],
+            details["port"] or DEFAULTS["port"],
+            style if name in self.servers else SOFT,
+            mark,
         )
+        width = self.query_one("#profiles").size.width
         if name in self.usage:
             cpu, gpu, ram, vram = self.usage[name]
             for unit, value in (
@@ -758,21 +930,31 @@ class LctApp(App[None]):
                 ("ram", f"{ram / 1024**3:4.1f}G"),
                 ("vram", f"{vram / 1024**3:4.1f}G" if vram else "    –"),
             ):
-                label.append(f"{unit} ", style=MUTED).append(f"{value}  ", style=NUMBER)
-            if details["slots"] != "1":
-                label.append(f"{details['slots']} slots", style=NUMBER)
+                if width and label.cell_len + len(value) + len(unit) + 1 > width - 1:
+                    break
+                label.append(unit + " ", style=MUTED).append(value + "  ", style=NUMBER)
         elif details["missing"]:
-            label.append("model missing", style=WARN)
+            label.append("model missing  ", style=WARN)
         else:
             label.append(f"{tokens(int(details['ctx'] or 0))} ctx  ", style=NUMBER)
-            if details["slots"] != "1":
-                label.append(f"{details['slots']} slots  ", style=NUMBER)
-            if details["mmproj"] != "none":
-                label.append("images", style=MEDIA)
+        if details["slots"] != "1":
+            label.append(f"{details['slots']} slots  ", style=NUMBER)
+        if details["mmproj"] != "none":
+            label.append("images", style=MEDIA)
+        if width >= 125 and label.cell_len <= 83:
+            label.pad_right(85 - label.cell_len)
+            label.append(
+                Path(details["model_tokens"][0]).name
+                if details["missing"]
+                else Path(details["model"]).name,
+                style=MUTED,
+            )
         return label
 
     def measure(self) -> None:
         """Sample each server and the machine; CPU % comes from the change since the last sample."""
+        if not self.is_running:
+            return
         now, cpus = time.monotonic(), os.cpu_count() or 1
         options = self.query_one("#profiles", OptionList)
         for name, pid in self.servers.items():
@@ -784,15 +966,10 @@ class LctApp(App[None]):
             gpu = min((used.gpu_seconds - before.gpu_seconds) / elapsed * 100, 100.0)
             self.samples[name] = (now, used)
             self.usage[name] = (cpu, gpu, used.ram, used.vram)
-            if name in self.profiles:
-                # In place, so the highlight and scroll position stay put.
-                for row, branch in self.rows.get(name, []):
-                    options.replace_option_prompt(row, self.profile_label(name, branch))
-        for option in options.options:
-            if option.id and option.id.startswith("stack:") and "/" not in option.id:
-                options.replace_option_prompt(
-                    option.id, self.stack_label(option.id[6:])
-                )
+            if name in self.profiles and any(
+                item.id == name for item in options.options
+            ):
+                options.replace_option_prompt(name, self.profile_label(name))
         self.show_resources()
         system, before = servers.system(), self.system_sample
         self.system_sample = system
@@ -820,46 +997,15 @@ class LctApp(App[None]):
             )
 
     def show_meters(self) -> None:
-        system = self.system_sample
-        width = 8 if self.size.width >= 110 else 4 if self.size.width >= 74 else 0
-        show_detail = self.size.width >= 96
-        ram = system["ram_used"] / system["ram_total"] * 100
-        line = Text.assemble(
-            # Intel's limit is 100 °C; the 7900 XTX hotspot's is 110 °C.
-            meter(
-                "cpu",
+        widget = self.query_one("#meters", Static)
+        widget.update(
+            hardware_meters(
+                self.system_sample,
                 self.cpu_percent,
-                temp=system.get("cpu_temp") if show_detail else None,
-                hot=90,
-                width=width,
-            ),
-            meter(
-                "ram",
-                ram,
-                f"{system['ram_used'] / 1024**3:.0f}G" if show_detail else "",
-                width=width,
-            ),
+                self.size.width - 4,
+                self.screen.has_class("-wide"),
+            )
         )
-        if "vram_total" in system:
-            vram = system["vram_used"] / system["vram_total"] * 100
-            line.append_text(
-                meter(
-                    "gpu",
-                    system["gpu_busy"],
-                    temp=system.get("gpu_temp") if show_detail else None,
-                    hot=100,
-                    width=width,
-                )
-            )
-            line.append_text(
-                meter(
-                    "vram",
-                    vram,
-                    f"{system['vram_used'] / 1024**3:.1f}G" if show_detail else "",
-                    width=width,
-                )
-            )
-        self.query_one("#meters", Static).update(line)
 
     @on(OptionList.OptionHighlighted, "#profiles")
     def show_settings(self) -> None:
@@ -867,6 +1013,38 @@ class LctApp(App[None]):
         self.editing = self.selected_profile()
         self.show_resources()
         details = self.profiles.get(self.editing)
+        preview = self.query_one("#preview", Static)
+        members = self.selected_members()
+        info = Text()
+        if members:
+            info.append(self.selection_command(), style=f"bold {ACCENT}").append(
+                "    w copy command", style=MUTED
+            )
+            ports = {self.profiles[n]["port"] or DEFAULTS["port"] for n in members}
+            peers = [
+                n
+                for n in self.servers
+                if n not in members
+                and n in self.profiles
+                and (self.profiles[n]["port"] or DEFAULTS["port"]) in ports
+            ]
+            missing = [
+                n
+                for n in members
+                if self.profiles[n]["missing"] and n not in self.servers
+            ]
+            if missing:
+                info.append("    Missing model · " + ", ".join(missing), style=WARN)
+            elif peers:
+                info.append(
+                    "    Same port as " + ", ".join(peers) + "   ·   r running",
+                    style=WARN,
+                )
+            if details:
+                info.append("\n" + details["model"], style=SOFT)
+            else:
+                info.append("\n" + "   +   ".join(members), style=SOFT)
+        preview.update(info)
         options = self.query_one("#settings", OptionList)
         title = self.query_one("#detail-title", Static)
         summary = self.query_one("#summary", Static)
@@ -928,8 +1106,6 @@ class LctApp(App[None]):
                 shown = Text(value, style=NUMBER)
             else:
                 shown = Text(value, style=SOFT if key == "extra" else "")
-            if key == "extra" and len(value) > 65:
-                shown = Text(value[:64] + "…", style=MUTED)
             options.add_option(Option(setting_row(label, shown), key))
         options.highlighted = highlighted or 0
 
@@ -938,7 +1114,7 @@ class LctApp(App[None]):
         key = str(event.option.id)
         if self.editing.startswith("stack:"):
             self.clear_filter()
-            self.render_profiles(f"{self.editing}/{key}")
+            self.render_profiles(key)
             self.focus_pane()
             return
         details = self.profiles[self.editing]
@@ -1043,9 +1219,9 @@ class LctApp(App[None]):
     @on(OptionList.OptionSelected, "#profiles")
     def toggle_server(self) -> None:
         """Enter on a profile starts or stops it; on a stack, all of its profiles."""
-        selected = self.selected_profile()
-        stack = self.stacks.get(selected.removeprefix("stack:"))
-        names = stack if selected.startswith("stack:") and stack else [selected]
+        names = self.selected_members()
+        if not names:
+            return
         if all(name in self.servers for name in names):
             for name in names:
                 self.stopping.add(name)
@@ -1067,7 +1243,6 @@ class LctApp(App[None]):
     @work(group="server")
     async def follow_server(self, name: str, pid: int) -> None:
         """Show one server's log, prefixed with its name, until it exits."""
-        self.query_one("#log").remove_class("-empty")
         self.servers[name] = pid
         details = self.profiles.get(name, {})
         if details.get("backend") == "strata":
@@ -1108,7 +1283,7 @@ class LctApp(App[None]):
                 else:
                     break
         if name not in self.stopping:
-            self.fail(f"{name} stopped. See the output log.")
+            self.fail(f"{name} stopped. Press o on Serve to inspect the log.")
         self.stopping.discard(name)
         for state in (self.servers, self.urls, self.usage, self.samples):
             state.pop(name, None)
@@ -1157,6 +1332,39 @@ class LctApp(App[None]):
                         self.live.pyroclast(name, stats)
             await asyncio.sleep(1)
 
+    def sample_live(self) -> None:
+        if not self.is_running:
+            return
+        self.live.sample()
+        if self.page != "serve":
+            return
+        history = self.query_one("#history")
+        room = (
+            self.size.width >= 104
+            and self.size.height >= 44
+            and self.screen.has_class("-hidden-log")
+            and not self.screen.has_class("-details")
+            and self.query_one("#profiles", OptionList).option_count
+            <= self.size.height - 34
+        )
+        history.set_class(room and bool(self.live.recent(1)), "-available")
+        if history.display:
+            self.query_one("#last-requests", Static).update(recent_view(self.live, 7))
+            self.query_one("#finishes", Static).update(tools_view(self.live))
+
     def draw_live(self) -> None:
+        if not self.is_running:
+            return
         if self.page == "live":
             draw_live(self.query_one("#live-page", VerticalScroll), self.live)
+        else:
+            activity = self.query_one("#activity", Static)
+            activity.update(
+                serve_activity(
+                    self.live,
+                    self.urls,
+                    self.servers,
+                    activity.size.width,
+                    self.profiles,
+                )
+            )

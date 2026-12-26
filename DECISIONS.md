@@ -375,3 +375,6 @@ Serve uses filled panes and a mint focus bar. Live uses the same palette and pri
 
 - **Use Kanagawa Dragon with neutral dark surfaces in both TUI views.** (2026-12-26) Without truecolor, Rich mapped the blue-black backgrounds to 16 and 17. Kitty on the Mac renders both as tan.
 Check actual terminal output with `env -u COLORTERM -u NO_COLOR TERM=xterm-256color lct tui`. The background and panels should use 233 and 234.
+
+- **Use Sumi and the terminal background.** (2026-12-26) The user wants Hopus Sumi colors and transparency. Use `ansi_default` on both pages so Kitty controls opacity. This replaces the Dragon palette and filled panels.
+Serve shows one row per profile. Open members and settings with Tab and output with o. Serve and Live share request counters and graphs.

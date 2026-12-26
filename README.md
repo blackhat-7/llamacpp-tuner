@@ -173,13 +173,22 @@ lct down video                                     # free the GPU
 Press `Enter` to start or stop it. Switch to **Live** (`2`) to watch requests, speed and context use.
 Press `q` to quit. Servers keep running.
 
+Serve lists each profile once. The activity strip follows requests across servers. On large screens you
+also see recent requests below the list. Live uses large numbers from 120 columns by 32 rows.
+Both views use Sumi colors and leave the background to your terminal. Set opacity in the terminal.
+Serve shows server addresses. Check what is visible before sharing your screen.
+
 | On Serve | Keys |
 |---|---|
-| Filter by name or backend | `/` to type, `Enter` to browse matches, `Esc` to clear |
+| Switch between all entries, profiles and stacks | `s` or click a category |
+| Hide missing models and stacks that need them | `a` to toggle Local only |
+| Jump between running servers | `r` or click the activity strip |
+| Filter by name, model or backend | `/` to type, `Enter` to browse matches, `Esc` to clear |
 | Edit a profile | `Tab` to settings, `Enter` to edit or save, `Esc` to cancel |
 | Copy the selected profile or create one | `n` |
 | Delete a profile | `d`, then `y` to confirm |
 | Open a stack member without starting it | Select the stack, then `Tab`, choose a member and press `Enter` |
+| Copy the displayed `lct up` or `lct down` command | `w` or click the command |
 | Copy the selected server URL | `c` in terminals that support clipboard access |
 | Show or hide server output | `o` (drag the divider to resize) |
 

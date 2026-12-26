@@ -9,7 +9,7 @@ import signal
 import sys
 
 import pytest
-from rich.color import Color, ColorSystem
+from rich.color import ColorSystem
 from rich.console import Console
 from textual.widgets import Input, OptionList, Static, Tab
 
@@ -49,7 +49,9 @@ def row(app: LctApp, selector: str, option_id: str) -> str:
 async def edit(pilot, app: LctApp, key: str, value: str) -> None:
     """Open a setting with enter, type a new value and press enter."""
     settings = app.query_one("#settings", OptionList)
-    settings.focus()
+    if app.focused is not settings:
+        await pilot.press("tab")
+    assert app.focused is settings
     settings.highlighted = settings.get_option_index(key)
     await pilot.press("enter")
     app.query_one("#editor-input", Input).value = value
@@ -73,12 +75,28 @@ def workspace(monkeypatch, tmp_path):
             os.killpg(json.loads(state.read_text())["pid"], signal.SIGKILL)
 
 
-def test_dark_surfaces_use_the_grayscale_ramp_in_256_colors():
-    # Kitty's Kanagawa Dragon assigns tan to the usual near-black slots.
-    for value in (THEME.background, THEME.surface, THEME.panel):
-        assert value
-        index = Color.parse(value).downgrade(ColorSystem.EIGHT_BIT).number
-        assert index is not None and 232 <= index <= 236
+def test_terminal_background_and_safe_highlight_in_256_colors(monkeypatch, workspace):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    write_profiles({"one": str(workspace), "two": str(workspace)})
+    assert THEME.ansi
+    assert THEME.background == THEME.surface == THEME.panel == "ansi_default"
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test() as pilot:
+            area = app.query_one("#profiles").content_region
+            for x, y in [(0, 0), (area.x, area.bottom - 1)]:
+                color = app.screen.get_style_at(x, y).bgcolor
+                assert color is not None and color.is_default
+            # Kitty's Kanagawa Dragon maps these near-black slots to tan.
+            await pilot.hover("#profiles", offset=(4, 1))
+            await pilot.pause()
+            for y in (area.y, area.y + 1):
+                highlight = app.screen.get_style_at(area.x, y).bgcolor
+                assert highlight is not None and not highlight.is_default
+                assert highlight.downgrade(ColorSystem.EIGHT_BIT).number not in (16, 17)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("width", [40, 80, 120])
@@ -88,12 +106,13 @@ def test_renders_every_page_at_common_widths(width, workspace):
     async def run() -> None:
         app = LctApp()
         async with app.run_test(size=(width, 40)) as pilot:
-            assert "4096" in row(app, "#settings", "ctx")
             assert [tab.id for tab in app.query(Tab)] == ["serve", "live"]
             assert app.query_one("#catalog").display
-            assert app.query_one("#inspector").display == (width >= 80)
+            assert not app.query_one("#inspector").display
+            assert not app.query_one("#log").display
             await pilot.press("tab")
             assert app.query_one("#inspector").display
+            assert "4096" in row(app, "#settings", "ctx")
             assert app.focused is app.query_one("#settings")
             await pilot.press("2")
             assert app.page == "live"
@@ -169,6 +188,8 @@ def test_compact_navigation_and_filter(workspace):
         async with app.run_test(size=(80, 24)) as pilot:
             profiles = app.query_one("#profiles", OptionList)
             assert app.selected_profile() == "alpha"
+            await pilot.press("s")
+            assert [o.id for o in profiles.options if o.id] == ["alpha", "q2"]
             await pilot.press("j")
             assert app.selected_profile() == "q2"
             assert "8192" in row(app, "#settings", "ctx")
@@ -192,6 +213,30 @@ def test_compact_navigation_and_filter(workspace):
             assert [o.id for o in profiles.options if o.id] == ["alpha", "q2"]
             await pilot.press("2")
             assert app.page == "live"
+
+    asyncio.run(run())
+
+
+def test_local_only_filters_whole_stacks_and_preserves_selection(workspace):
+    write_profiles({"local": str(workspace), "missing": "owner/repo --quant Q4"})
+    path = workspace.parent / "aliases.toml"
+    path.write_text(path.read_text() + '[stacks]\ncombo = ["local","missing"]\n')
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test(size=(140, 48)) as pilot:
+            profiles = app.query_one("#profiles", OptionList)
+            await pilot.press("w")
+            assert app.clipboard == "lct up combo"
+            assert "Missing model" in text(app, "#preview")
+            await pilot.press("a")
+            assert [o.id for o in profiles.options] == ["local"]
+            await pilot.click("#preview")
+            assert app.clipboard == "lct up local"
+            await pilot.press("escape")
+            assert app.selected_profile() == "local"
+            assert profiles.option_count == 3
+            assert not app.servers
 
     asyncio.run(run())
 
@@ -229,6 +274,8 @@ def test_enter_starts_and_stops_the_highlighted_profile(monkeypatch, workspace):
             await pilot.press("enter")
             await until(pilot, lambda: "mine" in app.urls)
             assert "● mine :9" in text(app, "#state")
+            await pilot.press("w")
+            assert app.clipboard == "lct down mine"
             await pilot.press("c")
             assert app.clipboard == "http://127.0.0.1:9"
             await pilot.press("enter")
@@ -370,6 +417,9 @@ def test_dragging_the_output_rule_resizes_the_log(workspace):
         app = LctApp()
         async with app.run_test(size=(100, 40)) as pilot:
             log = app.query_one("#log")
+            assert not log.display
+            await pilot.press("o")
+            assert log.display
             before = log.region.height
             await pilot.mouse_down("#splitter")
             await pilot.hover("#splitter", offset=(5, -10))
@@ -385,7 +435,7 @@ def test_dragging_the_output_rule_resizes_the_log(workspace):
 
 
 def test_running_servers_show_live_usage(monkeypatch, workspace):
-    write_profiles({"mine": str(workspace)})
+    write_profiles({"mine": str(workspace), "other": str(workspace)})
     monkeypatch.setattr(
         "llamacpp_tuner.servers.LCT", [sys.executable, "-c", FAKE_SERVER]
     )
@@ -393,12 +443,18 @@ def test_running_servers_show_live_usage(monkeypatch, workspace):
     async def run() -> None:
         app = LctApp()
         async with app.run_test(size=(120, 40)) as pilot:
+            assert "No servers running" in text(app, "#activity")
             await pilot.press("enter")
-            await until(pilot, lambda: "mine" in app.urls)
+            await until(pilot, lambda: "http://127.0.0.1:9" in text(app, "#activity"))
+            assert "mine" in app.urls
             app.measure()
             await pilot.pause()
             assert "cpu" in row(app, "#profiles", "mine")
             assert "ram" in text(app, "#meters")
+            await pilot.press("down")
+            assert app.selected_profile() == "other"
+            await pilot.click("#activity")
+            assert app.selected_profile() == "mine"
 
     asyncio.run(run())
 
@@ -585,7 +641,7 @@ def test_the_context_panel_names_a_chat_on_the_solo_path():
     assert "solo writing" in shown and "197k of 262k tok" in shown
 
 
-def test_stack_members_are_nested_once_and_start_alone(monkeypatch, workspace):
+def test_stack_and_profile_views_and_starting_a_single_member(monkeypatch, workspace):
     write_profiles({"a": str(workspace), "b": str(workspace), "solo": str(workspace)})
     (workspace.parent / "aliases.toml").write_text(
         (workspace.parent / "aliases.toml").read_text()
@@ -599,19 +655,29 @@ def test_stack_members_are_nested_once_and_start_alone(monkeypatch, workspace):
         app = LctApp()
         async with app.run_test(size=(120, 40)) as pilot:
             options = app.query_one("#profiles", OptionList)
-            ids = [
-                str(options.get_option_at_index(i).id)
-                for i in range(options.option_count)
-            ]
-            assert "stack:both/a" in ids and "stack:both/b" in ids and "solo" in ids
-            assert "a" not in ids  # only under its stack
-            assert "└─" in row(app, "#profiles", "stack:both/b")
-            await pilot.press("tab", "down", "enter")
-            assert app.selected_profile() == "b"
-            assert not app.servers
-            await pilot.press("home")
 
-            await pilot.press("down")
+            def ids():
+                return [o.id for o in options.options if o.id]
+
+            assert ids() == ["stack:both", "a", "b", "solo"]
+            await pilot.press("s")
+            assert ids() == ["a", "b", "solo"]
+            await pilot.press("s")
+            assert ids() == ["stack:both"]
+            await pilot.press("s")
+            assert ids() == ["stack:both", "a", "b", "solo"]
+            await pilot.click("#stacks-scope")
+            assert ids() == ["stack:both"]
+            await pilot.press("escape")
+            assert ids() == ["stack:both", "a", "b", "solo"]
+            await pilot.press("tab")
+            members = app.query_one("#settings", OptionList)
+            assert [o.id for o in members.options if o.id] == ["a", "b"]
+            await pilot.press("down", "enter")
+            assert app.selected_profile() == "b"
+            assert app.focused is options
+            assert not app.servers
+            await pilot.press("up")
             assert app.selected_profile() == "a"
             assert "Model" in row(app, "#settings", "model")
             await pilot.press("enter")
