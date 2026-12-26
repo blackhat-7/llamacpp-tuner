@@ -1,20 +1,17 @@
 diff --git a/src/main.rs b/src/main.rs
-index 193869e..071e9a6 100644
+index 0e5da74..90a6c0e 100644
 --- a/src/main.rs
 +++ b/src/main.rs
-@@ -34,10 +34,9 @@ use std::time::Instant;
- pub const VERSION: &str = env!("CARGO_PKG_VERSION");
- const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimmer 1.5 30B on this PC, with one Radeon (RDNA 2, 3 or 4)
-
--  pyroclast serve [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
-+  pyroclast serve [--host 127.0.0.1] [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
+@@ -40,7 +40,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
+                  [--slots 1]                                        chats at once; more requests than that wait in line
                    [--tailscale on|off]                               discover this machine's Tailscale Serve name (default off)
                    [--hosts NAME,NAME]                                names under which a proxy on this PC is reached
 -                  [--bind ADDR]                                      address to listen on (default 127.0.0.1: this PC only; 0.0.0.0: the network)
++                  [--host ADDR]                                      address to listen on (default 127.0.0.1: this PC only; 0.0.0.0: the network)
+   pyroclast ui [--port 8090] [--browser off] [--models DIR]           a page in the browser: start and stop models, settings, chat (also without the word ui)
    pyroclast chat TEXT [--file DOCUMENT] [--picture FILE] [--system TEXT] [--effort none|low|high|max]   one answer, printed as it is written
    pyroclast bench [--pp 4096] [--tg 256] [--rounds 3]                speed of reading and writing
-   pyroclast logits --ids FILE --from N --out FILE [--mode decode|prefill]   raw logits of both paths
-@@ -643,12 +642,13 @@ fn tailscale_discovery() {
+@@ -719,12 +719,13 @@ fn tailscale_discovery() {
  fn serve(a: &Args) -> Result<(), String> {
      let ports: Vec<u16> = a.str("port").unwrap_or("8083,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
      let hosts = a.str("hosts").unwrap_or("").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
@@ -47,10 +44,19 @@ index b99daef..2e60bb1 100644
      let choice = body.get("tool_choice");
      let no_tools = choice.and_then(|c| c.str()) == Some("none");
 diff --git a/src/server.rs b/src/server.rs
-index b2d08ce..01fe068 100644
+index 31eb96f..1263c30 100644
 --- a/src/server.rs
 +++ b/src/server.rs
-@@ -45,6 +45,7 @@ pub struct Shared {
+@@ -21,7 +21,7 @@ fn model(sh: &Shared) -> (&str, &'static str) {
+ fn model_details(sh: &Shared) -> String {
+     let ctx = sh.ready.get().map_or(0, |x| x.1);
+     let input = if sh.sees.load(SeqCst) { "[\"text\",\"image\"]" } else { "[\"text\"]" };
+-    format!("{{\"id\":{},\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx},\"max_model_len\":{ctx},\"meta\":{{\"n_ctx\":{ctx}}},\"architecture\":{{\"input_modalities\":{input},\"output_modalities\":[\"text\"]}}}}", q(model(sh).0))
++    format!("{{\"id\":{},\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx},\"max_model_len\":{ctx},\"meta\":{{\"n_ctx\":{ctx}}},\"architecture\":{{\"input_modalities\":{input},\"output_modalities\":[\"text\"]}}}}", q(&sh.alias))
+ }
+ const KINDS: [(Family, &str); 4] = [(Family::Tekken, "nemochonk"), (Family::Qwen, "qwen4"), (Family::Muse, "muse"), (Family::DeepSeek, "deepseek")];
+ fn kind(f: Family) -> usize { KINDS.iter().position(|k| k.0 == f).unwrap() }
+@@ -65,6 +65,7 @@ pub struct Shared {
      kind: AtomicUsize, // which of KINDS
      /// the model's name, with its quantization
      name: String,
@@ -58,15 +64,15 @@ index b2d08ce..01fe068 100644
      album: Album,
      words: OnceLock<Arc<Words>>,
      https_host: Option<String>, // automatically discovered Tailscale Serve name
-@@ -76,13 +77,16 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
+@@ -109,13 +110,16 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 
  impl Server {
      /// Takes the ports. Requests that come in while the model is loading wait for it.
 -    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str) -> Result<Server, String> {
--        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host });
+-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host });
 +    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str, alias: Option<&str>) -> Result<Server, String> {
 +        let alias = alias.unwrap_or(&name).to_string();
-+        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, alias, album: Album::default(), words: OnceLock::new(), hosts, https_host });
++        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, alias, album: Album::default(), words: OnceLock::new(), hosts, https_host });
          let (tx, jobs) = channel();
          // By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
          let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
@@ -78,16 +84,20 @@ index b2d08ce..01fe068 100644
          for l in open {
              let (shared, tx) = (shared.clone(), tx.clone());
              std::thread::Builder::new().name("http accept".into()).spawn(move || for s in l.incoming() {
-@@ -293,7 +297,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
-             }
+@@ -478,10 +482,10 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
              ("GET", "/models") => {
+                 reply(&mut s, Some(&rq), 200, &format!("{{\"object\":\"list\",\"data\":[{}]}}", model_details(sh)))?
+             }
+-            ("GET", p) if p.strip_prefix("/models/").is_some_and(|id| id == model(sh).0) => reply(&mut s, Some(&rq), 200, &model_details(sh))?,
++            ("GET", p) if p.strip_prefix("/models/").is_some_and(|id| id == sh.alias) => reply(&mut s, Some(&rq), 200, &model_details(sh))?,
+             ("GET", "/context") => {
                  let ctx = sh.ready.get().map_or(0, |x| x.1);
--                reply(&mut s, Some(&rq), 200, &format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx}}}]}}", model(sh).0))?
-+                reply(&mut s, Some(&rq), 200, &format!("{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx},\"meta\":{{\"n_ctx\":{ctx}}}}}]}}", q(&sh.alias)))?
+-                reply(&mut s, Some(&rq), 200, &format!("{{\"model\":{},\"n_ctx\":{ctx},\"context_length\":{ctx}}}", q(model(sh).0)))?
++                reply(&mut s, Some(&rq), 200, &format!("{{\"model\":{},\"n_ctx\":{ctx},\"context_length\":{ctx}}}", q(&sh.alias)))?
              }
              ("GET", "/props") => {
                  let ctx = sh.ready.get().map_or(0, |x| x.1);
-@@ -339,7 +343,7 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
+@@ -528,7 +532,7 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
      };
      let fresh = now().to_bits() ^ 0x5DEE_CE66_D1CE_4E5B;
      // what the makers of the model recommend
@@ -96,7 +106,7 @@ index b2d08ce..01fe068 100644
      let sp = Sampling {
          temp: number(b, "temperature", temp, 0.0, 10.0).map_err(bad)? as f32, top_p: number(b, "top_p", top_p, 0.0, 1.0).map_err(bad)?.max(1e-6) as f32,
          min_p: number(b, "min_p", min_p, 0.0, 1.0).map_err(bad)? as f32, top_k: number(b, "top_k", top_k, -1.0, 1e9).map_err(bad)?.max(0.0) as i32,
-@@ -385,7 +389,7 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>) -> std
+@@ -590,7 +594,7 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>, respon
      let (p, sp, stops, max, rules) = match plan(&b, tk, *ctx, sh) { Ok(x) => x, Err((kind, e)) => { reply(s, Some(rq), 400, &fail(kind, &e))?; return Ok(rq.keep); } };
      let id = format!("chatcmpl-pyro{:x}-{}", now() as u64, sh.serial.fetch_add(1, SeqCst));
      let made = now() as u64;

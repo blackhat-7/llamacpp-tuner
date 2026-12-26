@@ -353,3 +353,30 @@ def test_strata_pool_counts_an_eviction_as_lost_only_without_an_ssd_tier():
 
     assert without.lost == 1
     assert with_ssd.lost == 0
+
+
+def test_pyroclast_tracks_concurrent_slots_independently():
+    monitor = Monitor("nano")
+    agents = [
+        {"slot": 0, "state": "reading", "prompt": 900, "read": 300, "written": 0},
+        {"slot": 1, "state": "writing", "prompt": 35, "read": 35, "written": 12},
+        {"slot": 2, "state": "idle"},
+        {"slot": 3, "state": "writing", "prompt": 34, "read": 34, "written": 20},
+    ]
+    monitor.pyroclast_stats({"agents": agents}, 1.0)
+    agents[1]["written"] = 52
+    agents[3]["written"] = 55
+    monitor.pyroclast_stats({"agents": agents}, 1.5)
+    assert monitor.lanes == 4
+    assert monitor.active[0].phase == "prompt" and monitor.active[0].read == 300
+    assert monitor.active[1].rate == 80 and monitor.active[3].rate == 70
+    feed(
+        monitor,
+        "13:47:06Z [1] read 35 of 35 tokens in 0.10 s | wrote 512 at 77.6 tok/s, 1.06 per pass, 85% of experts in VRAM | length",
+    )
+    assert monitor.done[-1].lane == 1 and monitor.generated == 512
+    assert set(monitor.active) == {0, 3}
+    agents[0]["state"] = agents[1]["state"] = "idle"
+    agents[3]["written"] = 92
+    monitor.pyroclast_stats({"agents": agents}, 2.0)
+    assert set(monitor.active) == {3} and monitor.active[3].rate == 74

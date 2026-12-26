@@ -34,7 +34,7 @@ DRAFT = re.compile(r"draft acceptance = ([\d.]+)")
 # Pyroclast prints one summary when a request finishes. Its /stats endpoint supplies
 # the in-flight token counter; the summary supplies the exact final measurements.
 PYROCLAST = re.compile(
-    r"^\d{2}:\d{2}:\d{2}Z read ([\d,]+) of ([\d,]+) tokens in ([\d.]+) s"
+    r"^\d{2}:\d{2}:\d{2}Z (?:\[(\d+)\] )?read ([\d,]+) of ([\d,]+) tokens in ([\d.]+) s"
     r"(?: \(conversation restored\))? \| wrote ([\d,]+) at ([\d.]+) tok/s, "
     r"[\d.]+ per pass, ([\d.]+)% of experts in VRAM"
     r"(?: \| \d+ picture\(s\))?(?: \| JSON, [\d,]+ tokens redrawn)? \| (\w+)$"
@@ -221,14 +221,15 @@ class Monitor:
             self.close(0)
 
     def pyroclast_done(self, found: re.Match[str], now: float) -> None:
-        request = self.open(0, now)
-        request.prompt = number(found[2])
-        request.read = number(found[1])
-        request.tokens = number(found[4])
-        request.rate = float(found[5])
-        request.hit = float(found[6])
-        request.end = found[7]
-        read_seconds = float(found[3])
+        lane = int(found[1] or 0)
+        request = self.open(lane, now)
+        request.prompt = number(found[3])
+        request.read = number(found[2])
+        request.tokens = number(found[5])
+        request.rate = float(found[6])
+        request.hit = float(found[7])
+        request.end = found[8]
+        read_seconds = float(found[4])
         # The summary has read time and a rounded rate, not total request time.
         write_seconds = (
             max(request.tokens - 1, 0) / request.rate if request.rate else 0.0
@@ -236,12 +237,39 @@ class Monitor:
         request.seconds = read_seconds + write_seconds
         phase = "tool" if request.end == "tool_calls" else "answering"
         request.steps = [("prompt", ""), (phase, "")]
-        self.close(0)
+        self.close(lane)
+        if found[1] is not None:
+            return
         self.pyroclast_decoding = False
         self.pyroclast_sample = None
 
     def pyroclast_stats(self, stats: dict, now: float) -> None:
         self.backend = "pyroclast"
+        if agents := stats.get("agents"):
+            self.lanes = len(agents)
+            for agent in agents:
+                lane = agent["slot"]
+                state = agent["state"]
+                if state == "idle":
+                    self.active.pop(lane, None)
+                    continue
+                request = self.open(lane, now)
+                request.prompt = agent["prompt"]
+                request.read = agent["read"]
+                request.enter(
+                    {"reading": "prompt", "writing": "answering"}.get(state, "busy")
+                )
+                if (
+                    self.pyroclast_sample is not None
+                    and now > self.pyroclast_sample
+                    and request.started < now
+                ):
+                    request.rate = max(0, agent["written"] - request.tokens) / (
+                        now - self.pyroclast_sample
+                    )
+                request.tokens = agent["written"]
+            self.pyroclast_sample = now
+            return
         total = int(stats.get("tokens_total") or 0)
         decoding = bool(stats.get("decoding"))
         first_sample = self.pyroclast_sample is None

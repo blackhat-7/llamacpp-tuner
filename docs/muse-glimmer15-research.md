@@ -381,3 +381,23 @@ three keys. The Delhi tool call and follow-up passed. No full coding evaluation
 was run. Logs under `tmp/pp25/` include `base-curve.log`, `base.log`, `pair.log`,
 `final.log`, `micro.log`, `prof.server`, `tiles.log`, `attn.log` and
 `gates-final.log`. The previous binary is in `tmp/pp25/prior/`.
+
+## Short chat prefixes (2026-12-26)
+
+A shared 145-token chat header kept the 4070 idle. The dual-GPU reader
+requires an empty slot. `short-prefix.patch` now replays a matching prefix
+of at most one microbatch when the prompt qualifies for that reader.
+Longer matches still use the existing checkpoints.
+
+First streamed token in seconds, same chat prompts, high effort, temperature 1,
+seed 42, official INT4 and F16 KV. A short warmup preceded the first request.
+The baseline generated up to 512 tokens per sample and the verification run
+up to 128. Only time to first token is compared.
+
+| Input tokens | Before | After | New tokens read on follow-up |
+|---:|---:|---:|---:|
+| 65,049 | 55.67 | 30.52 | 23 |
+| 204,760 | 222.04 | 110.61 | 23 |
+
+Both runs recovered all three strings at 200K and passed a tool call and
+follow-up. Local logs are in `tmp/trial26/{turbo,fixed}-results.jsonl`.

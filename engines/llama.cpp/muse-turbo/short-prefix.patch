@@ -1,0 +1,39 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4271,16 +4271,20 @@
+
+     // A cold, single-slot text completion can compute its early prefix on
+     // both GPUs. The normal serving context reads the final draft window.
+-    void parallel_prefill(server_slot & slot, const server_tokens & input_tokens) {
+-        if (!getenv("MUSE_GPU_PIPELINE") || slots.size() != 1 || slot.prompt.n_tokens() != 0 ||
++    bool can_parallel_prefill(server_slot & slot, const server_tokens & input_tokens) {
++        if (!getenv("MUSE_GPU_PIPELINE") || slots.size() != 1 ||
+             slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->n_tokens() < 16384 ||
+             slot.need_embd() || !slot.lora.empty() || !params_base.control_vectors.empty() || input_tokens.has_mtmd || mctx ||
+             slot.task->is_parent() || slot.task->is_child()) {
+-            return;
++            return false;
+         }
+         char arch[64] = {};
+         llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+-        if (strcmp(arch, "muse-glimmer") != 0) return;
++        return strcmp(arch, "muse-glimmer") == 0;
++    }
++
++    void parallel_prefill(server_slot & slot, const server_tokens & input_tokens) {
++        if (slot.prompt.n_tokens() != 0 || !can_parallel_prefill(slot, input_tokens)) return;
+         // Keep a complete draft window at the earlier of the two terminal
+         // checkpoints. The serving context also reads the final logits.
+         const int32_t window = dflash_prefill_window();
+@@ -4839,6 +4843,11 @@
+                                 n_past = 0;
+                             }
+
++                            // Replaying one microbatch costs less than reading a long prompt on a single GPU.
++                            if (n_past > 0 && n_past <= int(llama_n_ubatch(ctx_tgt)) && can_parallel_prefill(slot, input_tokens)) {
++                                n_past = 0;
++                            }
++
+                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
+
+                             // number of cached tokens shared with the new prompt, before any checkpoint is restored

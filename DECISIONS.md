@@ -353,3 +353,11 @@ Three alternating chats with short replies 105→36.5 s, type rename 496→643 t
 ## 2026-12-25 — Glimmer cold prefill
 Use `cold-prefill.patch` in `build.sh next`, 28 CUDA layers at most and 2,048 tokens per physical batch. Transpose F16 values once and keep a full draft window at the first terminal checkpoint.
 Cold 64K rose from 1,797 to 2,085–2,133 t/s, 200K from 1,651 to 1,835. All 74 top tokens matched. Keep full attention and the original precision.
+
+## 2026-12-26 — Four Nano agents
+Pin Pyroclast 0.6.1 at `ffb1d4a9` with `--slots 4`. Four short coding requests at temperature 1 finished in 7.03 s instead of 13.54 s. Slots share GPU memory.
+Keep the same model, draft, API alias, effort and listeners. Use per-slot counters in Live because the total combines all agents.
+
+## 2026-12-26 — Glimmer short chat headers
+Replay at most one microbatch when a long prompt qualifies for dual-GPU processing. Keeping 145 header tokens disabled the 4070 and doubled time to first token at 200K.
+Keep longer matches. Follow-ups read 23 tokens at both 64K and 200K.

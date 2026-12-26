@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Enable four Nano agents and restore dual-GPU Glimmer reads after tiny cache hits.** Nano 151→291 combined t/s. Glimmer 200K first token 222→111 s. Reuse and both listeners passed.
+
 - [x] **Speed up cold Glimmer prefill.** 64K 1,797→2,085–2,133 t/s, 200K 1,651→1,835. Top tokens 74/74, recall 3/3 and checkpoint reuse passed.
 
 - [x] **Test Glimmer agent throughput.** Shared cache 105→36.5 s across short replies, 143→74.6 s with a 512-token chat budget. Prompt lookup rename 496→643 t/s. Keep original attention and tree growth.

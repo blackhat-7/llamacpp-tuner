@@ -3,8 +3,8 @@
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 LCT_HOME=${LCT_HOME:-$(cd "$here/../.." && pwd)/tmp}
-revision=60a32c6f7f161246e447bf3e3df5c39b37bb3ec7
-src="$LCT_HOME/pyroclast/src"
+revision=ffb1d4a937e7e0537803e3d708c643973bdd7668
+src="$LCT_HOME/pyroclast/src-$revision"
 out="$LCT_HOME/pyroclast"
 if [[ ! -d "$src/.git" ]]; then
     mkdir -p "$out"

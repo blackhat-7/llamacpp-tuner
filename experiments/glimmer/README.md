@@ -37,3 +37,10 @@ Compare `rate` on the lines with `cached` equal to zero. It includes replica
 setup, handoff and the final single-GPU read. `wall_s` also includes the HTTP
 request and first generated token. The follow-up should process only the new
 token or replay up to four tokens from the last checkpoint.
+
+To check short prefix reuse, send a short user question followed by a fresh
+64K user message with the same chat template and caching enabled. The shared
+header should fit in one microbatch. Check for `dual GPU prefill` in the log
+and `cache_n: 0` in the second response timings. Change only the last question
+on the long message. That turn should keep the shared body and read only the
+changed suffix, with no new dual-GPU read.
