@@ -372,3 +372,6 @@ Measure the slowest active reply at 200K+ and report queue delay separately. Sho
 
 - **Keep `lct tui` focused on serving and monitoring.** (2026-12-26) The user removed Download, Benchmark and Video. ComfyUI profiles and stacks containing them stay in the file and outside the UI.
 Serve uses filled panes and a mint focus bar. Live uses the same palette and prioritizes active requests in small terminals. See `llamacpp_tuner/tui_live.py`.
+
+- **Use Kanagawa Dragon with neutral dark surfaces in both TUI views.** (2026-12-26) Without truecolor, Rich mapped the blue-black backgrounds to 16 and 17. Kitty on the Mac renders both as tan.
+Check actual terminal output with `env -u COLORTERM -u NO_COLOR TERM=xterm-256color lct tui`. The background and panels should use 233 and 234.

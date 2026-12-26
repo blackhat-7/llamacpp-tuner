@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Restore readable Mac terminal colors.** Verified Serve and Live output in 256-color and truecolor modes against the Mac Kitty palette.
+
 - [x] **Redesign lct tui for serving and live monitoring.** Verified keyboard and mouse controls, filtering, compact layouts and detached servers.
 
 - [x] **Protect Nano generation speed at 200K+.** One active slot, 20 GiB parked chats. All 14 measured streams averaged 120–136 t/s. Queue delays reached 327 s.

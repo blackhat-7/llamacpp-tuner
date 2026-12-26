@@ -9,12 +9,13 @@ import signal
 import sys
 
 import pytest
+from rich.color import Color, ColorSystem
 from rich.console import Console
 from textual.widgets import Input, OptionList, Static, Tab
 
 from llamacpp_tuner.live import Live, Pool
 from llamacpp_tuner.profiles import load_profiles, write_profiles
-from llamacpp_tuner.tui import LctApp, profile
+from llamacpp_tuner.tui import THEME, LctApp, profile
 from llamacpp_tuner.tui_live import pool_view, recent_view, tiles, tools_view
 
 FAKE_SERVER = """
@@ -70,6 +71,14 @@ def workspace(monkeypatch, tmp_path):
     for state in (tmp_path / "servers").glob("*.json"):
         with contextlib.suppress(ProcessLookupError):
             os.killpg(json.loads(state.read_text())["pid"], signal.SIGKILL)
+
+
+def test_dark_surfaces_use_the_grayscale_ramp_in_256_colors():
+    # Kitty's Kanagawa Dragon assigns tan to the usual near-black slots.
+    for value in (THEME.background, THEME.surface, THEME.panel):
+        assert value
+        index = Color.parse(value).downgrade(ColorSystem.EIGHT_BIT).number
+        assert index is not None and 232 <= index <= 236
 
 
 @pytest.mark.parametrize("width", [40, 80, 120])

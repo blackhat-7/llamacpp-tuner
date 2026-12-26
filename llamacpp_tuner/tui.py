@@ -57,21 +57,30 @@ from llamacpp_tuner.tui_live import (
     MEDIA,
     MUTED,
     NUMBER,
+    PANEL,
     SOFT,
     WARN,
     draw_live,
     live_page,
 )
 
-CAP = "#263848"
+CAP = "#303030"
 THEME = Theme(
     name="lct",
     primary=ACCENT,
     accent=ACCENT,
     foreground=SOFT,
-    background="#10151d",
-    surface="#121a24",
-    panel="#171f2a",
+    background="#181616",
+    surface="#181616",
+    panel=PANEL,
+    variables={
+        "edge": EDGE,
+        "muted": MUTED,
+        "number": NUMBER,
+        "media": MEDIA,
+        "raised": CAP,
+        "selected": "#2d4f67",
+    },
     success=GOOD,
     warning=WARN,
     error=BAD,
@@ -82,21 +91,21 @@ CSS = (
     LIVE_CSS
     + """
 Screen { padding: 0 1; }
-* { scrollbar-size-vertical: 1; scrollbar-background: transparent; scrollbar-color: #354557; }
+* { scrollbar-size-vertical: 1; scrollbar-background: transparent; scrollbar-color: $edge; }
 #top { height: 3; align-vertical: middle; }
 #title { width: 11; height: 1; }
 #state { width: 1fr; text-align: right; height: 1; text-overflow: ellipsis; text-wrap: nowrap; }
 Tabs { height: 1; width: 25; }
 Tabs Underline { display: none; }
-Tabs Tab { padding: 0 2; color: #90a3b8; }
-Tabs Tab.-active { background: #25413f; color: $accent; text-style: bold; }
+Tabs Tab { padding: 0 2; color: $muted; }
+Tabs Tab.-active { background: $raised; color: $accent; text-style: bold; }
 #meters { height: 1; padding: 0 1; margin-bottom: 1; text-wrap: nowrap; }
 ContentSwitcher { height: 1fr; }
 #catalog { width: 3fr; margin-right: 1; }
 #inspector { width: 2fr; }
-#catalog, #inspector { background: $panel; border-left: thick #293647; }
+#catalog, #inspector { background: $panel; border-left: thick $edge; }
 #catalog:focus-within, #inspector:focus-within { border-left: thick $accent; }
-.heading { height: 1; background: #202c3a; padding: 0 1; color: #90a3b8; text-style: bold; text-wrap: nowrap; text-overflow: ellipsis; }
+.heading { height: 1; background: $raised; padding: 0 1; color: $muted; text-style: bold; text-wrap: nowrap; text-overflow: ellipsis; }
 #catalog:focus-within .heading, #inspector:focus-within .heading { color: $accent; }
 #summary { height: auto; max-height: 4; padding: 1 1 0 1; }
 #profiles-column, #settings { margin-top: 1; }
@@ -104,17 +113,17 @@ ContentSwitcher { height: 1fr; }
 .-short #resources { margin: 0 1; }
 #settings { text-wrap: wrap; }
 OptionList, OptionList:focus { border: none; background: transparent; padding: 0 1; height: 1fr; text-wrap: nowrap; text-overflow: ellipsis; background-tint: transparent; }
-OptionList > .option-list--option-highlighted { background: #253345; text-style: none; }
-OptionList:focus > .option-list--option-highlighted { background: #24464b; color: $foreground; text-style: bold; }
-OptionList > .option-list--option-hover { background: #253345; }
-Input, Input:focus { border: none; height: 1; padding: 0 1; background: #24464b; width: 1fr; }
+OptionList > .option-list--option-highlighted { background: #393836; text-style: none; }
+OptionList:focus > .option-list--option-highlighted { background: $selected; color: $foreground; text-style: bold; }
+OptionList > .option-list--option-hover { background: #393836; }
+Input, Input:focus { border: none; height: 1; padding: 0 1; background: $selected; width: 1fr; }
 #filter, #editor { display: none; }
 #filter.-open, #editor.-open { display: block; }
 #editor { height: 3; padding: 1; background: $panel; }
 #editor Label { width: auto; color: $accent; text-style: bold; padding-right: 2; }
 #log { height: 6; max-height: 45%; background: $surface; padding: 0 1; }
 #log.-empty { height: 1; }
-#splitter { height: 1; margin-top: 1; color: #90a3b8; background: #202c3a; padding: 0 1; }
+#splitter { height: 1; margin-top: 1; color: $muted; background: $raised; padding: 0 1; }
 #splitter:hover { color: $accent; }
 #hints { height: 1; margin-top: 1; text-wrap: nowrap; }
 .-live #log, .-live #splitter, .-hidden-log #log, .-hidden-log #splitter { display: none; }
@@ -324,6 +333,8 @@ class LctApp(App[None]):
 
     def __init__(self) -> None:
         super().__init__()
+        self.register_theme(THEME)
+        self.theme = "lct"
         self.profiles: dict[str, dict] = {}
         self.stacks: dict[str, list[str]] = {}
         # Running servers by profile: pid, address once listening, and live usage
@@ -386,8 +397,6 @@ class LctApp(App[None]):
             self.show_meters()
 
     def on_mount(self) -> None:
-        self.register_theme(THEME)
-        self.theme = "lct"
         self.refresh_models()
         running = servers.running()
         self.refresh_profiles(select=next(iter(running), ""))

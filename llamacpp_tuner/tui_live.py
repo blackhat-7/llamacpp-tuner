@@ -14,23 +14,26 @@ from textual.widgets import Static
 
 from llamacpp_tuner.live import Live, Request
 
-ACCENT = GOOD = "#66e3bd"
-MUTED, SOFT, EDGE = "#90a3b8", "#e3ebf3", "#354557"
-NUMBER, MEDIA, WARN, BAD = "#83baff", "#c0a4ff", "#ffc477", "#ff8989"
+# Kanagawa Dragon reuses indices 16 and 17 for tan. Near-neutral grays
+# stay on the grayscale ramp when Rich reduces colors over SSH.
+ACCENT, GOOD = "#c8c093", "#87a987"
+PANEL = "#222121"
+MUTED, SOFT, EDGE = "#a6a69c", "#c5c9c5", "#484646"
+NUMBER, MEDIA, WARN, BAD = "#8ba4b0", "#a292a3", "#e6c384", "#c4746e"
 
 LIVE_CSS = """
 #tiles, #live-bottom { height: auto; }
 .tile {
     width: 1fr; height: 3; padding: 0 1; background: $panel;
-    margin-right: 1; border-left: thick #354557;
+    margin-right: 1; border-left: thick $edge;
 }
-#tile-decode { border-left: thick #66e3bd; }
-#tile-flight { border-left: thick #c0a4ff; }
-#tile-prompt { border-left: thick #83baff; }
-#tile-hit { border-left: thick #ffc477; margin-right: 0; }
+#tile-decode { border-left: thick $success; }
+#tile-flight { border-left: thick $media; }
+#tile-prompt { border-left: thick $number; }
+#tile-hit { border-left: thick $warning; margin-right: 0; }
 #live-page .section {
     height: auto; background: $panel; padding: 0 1 1 1;
-    border-top: solid #354557; border-title-color: #e3ebf3;
+    border-top: solid $edge; border-title-color: $foreground;
     border-title-style: bold; margin-top: 1;
 }
 #recent { width: 3fr; }
@@ -298,7 +301,7 @@ class Pulse:
                 if eighths >= 8:
                     line.append(
                         "█",
-                        style=shade(colour, "#171f2a", 0.45 * (1 - row / self.height)),
+                        style=shade(colour, PANEL, 0.45 * (1 - row / self.height)),
                     )
                 elif eighths > 0:
                     line.append(" ▁▂▃▄▅▆▇"[eighths], style=colour)
