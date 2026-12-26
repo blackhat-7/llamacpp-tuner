@@ -2,7 +2,7 @@
 
 Handoff note. Rewritten at the end of every session, never appended to. Cap 40 lines. Next task: `PLAN.md`. Rules: `AGENTS.md`.
 
-**Last session** 2026-12-26. Nano Pyroclast 0.6.1 live on both addresses at 6868 with 16 slots. Up to six generate per GPU pass. Six led at 340 combined t/s on short prompts. All 20 burst requests finished. Shared 33K code review passed 16/16 identifiers with 35.5 GiB RAM available. 262K is per chat, subject to shared memory. See `tmp/trial26/{scale,long16}.log`. Glimmer short-prefix fix remains installed. See `docs/muse-glimmer15-research.md`.
+**Last session** 2026-12-26. Nano Pyroclast 0.6.1 live on both listeners at 6868. Use one active slot and 20 GiB parked chats. The user needs at least 60 t/s per active agent at 200K+. A concurrent cold read cut two-slot generation to 32.5. All 14 queued test streams averaged 120–136 t/s. First-token delay reached 327 s. Live counters briefly stalled. See `engines/pyroclast/README.md` and `tmp/rate26/{mixed,single}.log`. Glimmer short-prefix fix remains installed.
 
 ## State
 

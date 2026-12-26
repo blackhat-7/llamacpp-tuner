@@ -365,3 +365,7 @@ Keep longer matches. Follow-ups read 23 tokens at both 64K and 200K.
 ## 2026-12-26 — Nano at maximum supported concurrency
 Use `--slots 16` for Nano. Six requests per GPU pass gave the best short throughput (340 t/s). The engine rotates larger groups and queues excess requests.
 All 16 shared 33K chats returned their own identifiers with 35.5 GiB system RAM available. Keep the 4 GiB GPU reserve and 262K per-chat limit.
+
+## 2026-12-26 — Prioritize each Nano stream over combined throughput
+Use `--slots 1 --park 20` to queue other clients and retain long chats in RAM. Reading 228K during a 209K answer cut generation to 32.5 t/s with two slots. One slot gave 128 and 135 t/s.
+Measure the slowest active reply at 200K+ and report queue delay separately. Short bursts and shared prompts missed this slowdown.

@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Protect Nano generation speed at 200K+.** One active slot, 20 GiB parked chats. All 14 measured streams averaged 120–136 t/s. Queue delays reached 327 s.
+
 - [x] **Maximize Nano concurrency.** 16 slots, up to six per GPU pass. All 20 burst requests finished. 16 shared 33K prompts passed isolation and both APIs stayed healthy.
 
 - [x] **Enable four Nano agents and restore dual-GPU Glimmer reads after tiny cache hits.** Nano 151→291 combined t/s. Glimmer 200K first token 222→111 s. Reuse and both listeners passed.
