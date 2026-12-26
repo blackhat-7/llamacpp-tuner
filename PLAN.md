@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Maximize Nano concurrency.** 16 slots, up to six per GPU pass. All 20 burst requests finished. 16 shared 33K prompts passed isolation and both APIs stayed healthy.
+
 - [x] **Enable four Nano agents and restore dual-GPU Glimmer reads after tiny cache hits.** Nano 151→291 combined t/s. Glimmer 200K first token 222→111 s. Reuse and both listeners passed.
 
 - [x] **Speed up cold Glimmer prefill.** 64K 1,797→2,085–2,133 t/s, 200K 1,651→1,835. Top tokens 74/74, recall 3/3 and checkpoint reuse passed.

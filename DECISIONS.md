@@ -361,3 +361,7 @@ Keep the same model, draft, API alias, effort and listeners. Use per-slot counte
 ## 2026-12-26 — Glimmer short chat headers
 Replay at most one microbatch when a long prompt qualifies for dual-GPU processing. Keeping 145 header tokens disabled the 4070 and doubled time to first token at 200K.
 Keep longer matches. Follow-ups read 23 tokens at both 64K and 200K.
+
+## 2026-12-26 — Nano at maximum supported concurrency
+Use `--slots 16` for Nano. Six requests per GPU pass gave the best short throughput (340 t/s). The engine rotates larger groups and queues excess requests.
+All 16 shared 33K chats returned their own identifiers with 35.5 GiB system RAM available. Keep the 4 GiB GPU reserve and 262K per-chat limit.
