@@ -16,5 +16,6 @@ Adopted results do not live here; they go to `engines/` and `profiles.toml` (`do
 | `flash-next/` | Strata decode harness for Qwen3.8 Flash-Next (`docs/flash-next-speed-research.md`) |
 | `dual-gpu/` | the 4070 as the XTX engine's expert helper: agent replay and coding tests (`docs/dual-gpu-research.md`) |
 | `inkling-loom/` | Loom kernels and benchmarks for Inkling-2-Mini (`docs/inkling-loom-research.md`) |
-| `benchmarks/` | public benchmarks against a served model: GPQA Diamond (`docs/gpqa-diamond-2026-11-26.md`) |
+| `nano-int8/` | Pyroclast dense INT8 prefill and decode trials (`docs/nano-int8-research.md`) |
+| `benchmarks/` | sampled agent checks, logit comparison and GPQA Diamond (`docs/gpqa-diamond-2026-11-26.md`) |
 | `qwen4/` | Qwen4-35B-A3B speed, slots and depth on llama.cpp and Strata (`docs/qwen4-research.md`) |

@@ -2,7 +2,7 @@
 
 Handoff note. Rewritten at the end of every session, never appended to. Cap 40 lines. Next task: `PLAN.md`. Rules: `AGENTS.md`.
 
-**Last session** 2026-12-26. Nano Pyroclast 0.6.1 with `engines/pyroclast/nano.patch` is live on both listeners at 6868. Keep one active slot, 20 GiB parked, FP16 KV and 262K context. The user needs ≥60 tokens/s per generating agent at 200K+. The 210 tokens/s single-stream target remains open. Measure only at temperature 1. Conversation and prose now take about 11 ms per pass. At 1.8 tokens per pass we need 8.6 ms. See `engines/pyroclast/README.md` and `tmp/fast26/{prof.log,sw2.log,candidate.log,matcandidate.log,candidate.same}`. Rollback binary `tmp/fast26/control` goes with profile at 48a3a72. Two unrelated Loom files fail the format check.
+**Last session** 2026-12-27. Nano Pyroclast 0.6.1 at `b827590` restored on both listeners at 6868. Keep one active slot, 20 GiB parked, FP16 KV and 262K context. The user needs ≥60 tokens/s per generating agent at 200K+. The 210 tokens/s target remains open. Test with `python experiments/benchmarks/agent.py --output tmp/base.json` after loading, add `--long` for 208K. Use temperature 1. Compare with `--baseline tmp/base.json` and a different output file. Keep `experiments/nano-int8/` isolated. INT8 slowed both paths. See `docs/nano-int8-research.md` and `tmp/experiments/nano-int8/`. Two unrelated Loom files fail the format check.
 
 ## State
 

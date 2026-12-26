@@ -1,0 +1,105 @@
+diff --git a/kernels/nemochonk.cpp b/kernels/nemochonk.cpp
+index 1ce7ab8..322e47d 100644
+--- a/kernels/nemochonk.cpp
++++ b/kernels/nemochonk.cpp
+@@ -58,6 +58,7 @@ struct GemvArgs { const u8* w; const u8* s; const f32* x; f32* y; i32 rows; };
+     GEMV(d_gemv_6144, T, 32, 4, 6, false)                                                                        \
+     GEMV(d_gemv_12288, T, 32, 4, 12, false)
+ PER_T(GEMVS)
++#include "int8.h"
+
+ // ================================================================ wide residual
+ // Optionally adds an update to the three streams, then produces one or two normalized reads of them.
+diff --git a/src/nemochonk/graph.rs b/src/nemochonk/graph.rs
+index dc66a5d..9c81947 100644
+--- a/src/nemochonk/graph.rs
++++ b/src/nemochonk/graph.rs
+@@ -140,6 +140,7 @@ impl SpillKernels {
+ #[repr(C)] #[derive(Clone, Copy)] struct Norm { x: Ptr, u1: Ptr, u2: Ptr, n1: Ptr, o1: Ptr, n2: Ptr, o2: Ptr, xs: i32, os: i32, eps: f32 }
+
+ kernels! {
++    d_i8_pack p_i8_pack p_i8
+     d_few d_wide p_wide d_embed d_route d_table
+     d_merge d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
+     p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row a_dot a_soft a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
+@@ -148,7 +149,7 @@ kernels! {
+ }
+
+ // Decode kernels that exist once per number of tokens in the pass; index with T - 1.
+-batch_kernels! { d_gemv_768 d_gemv_1536 d_gemv_3072 d_gemv_3072_act d_gemv_4096 d_gemv_6144 d_gemv_12288 d_router d_ffn1 d_ffn2 d_idx_score d_gdp_beside d_prep_beside c_gdp_beside c_prep_beside }
++batch_kernels! { d_i8 d_gemv_768 d_gemv_1536 d_gemv_3072 d_gemv_3072_act d_gemv_4096 d_gemv_6144 d_gemv_12288 d_router d_ffn1 d_ffn2 d_idx_score d_gdp_beside d_prep_beside c_gdp_beside c_prep_beside }
+
+ /// How prompts are read: PYROCLAST_PROMPT = fp32 (token by token, without the matrix units) or exact (the recurrence and the
+ /// attention in f64, slow), both for measuring; otherwise the matrix units.
+@@ -1129,11 +1130,28 @@ impl Engine {
+     fn expert_shape(&self, t: usize) -> (usize, u32, Kernel, Kernel) {
+         if t >= WIDE_FROM { (XT_WIDE.0, XT_WIDE.1, self.k.p_expert1_wide, self.k.p_expert2_wide) } else { (XT.0, XT.1, self.k.p_expert1, self.k.p_expert2) }
+     }
++    fn i8_product(&self, m: &Mat, x: Ptr, y: Ptr, t: usize, prefill: bool, act: bool) {
++        #[repr(C)] #[derive(Clone, Copy)]
++        struct Product { w: Ptr, ws: Ptr, x: Ptr, y: Ptr, q: Ptr, xs: Ptr, tokens: i32, k: i32, rows: i32, activate: i32 }
++        let n = t * m.k;
++        let capacity = if prefill { super::model::I8_PROMPT_VALUES } else { super::model::I8_DECODE_VALUES };
++        assert!(n <= capacity && m.k % 32 == 0, "INT8 input {t} x {}", m.k);
++        let q = self.m.i8_buf;
++        let a = Product { w: m.w, ws: m.s, x, y, q, xs: q + n as Ptr, tokens: t as i32, k: m.k as i32, rows: m.n as i32, activate: act as i32 };
++        self.main.launch(if prefill { self.k.p_i8_pack } else { self.k.d_i8_pack }, (groups(n, 512), 1), 128, &a);
++        if prefill {
++            self.main.launch(self.k.p_i8, (groups(t, 64), groups(m.n, 64)), 128, &a);
++        } else {
++            self.main.launch(self.kt.d_i8[t - 1], (groups(m.n, 4), 1), 128, &a);
++        }
++    }
+     fn gemv(&self, m: &Mat, x: Ptr, y: Ptr, t: usize) {
++        if self.m.i8_decode { return self.i8_product(m, x, y, t, false, false); }
+         let (k, per, th) = match m.k { 768 => (self.kt.d_gemv_768, 16, 96), 1536 => (self.kt.d_gemv_1536, 8, 96), 3072 => (self.kt.d_gemv_3072, 4, 96), 4096 => (self.kt.d_gemv_4096, 4, 128), 6144 => (self.kt.d_gemv_6144, 4, 192), 12288 => (self.kt.d_gemv_12288, 4, 384), _ => unreachable!() };
+         self.main.launch(k[t - 1], (groups(m.n, per), 1), th, &Gemv { w: m.w, s: m.s, x, y, rows: m.n as i32 });
+     }
+     fn gemm(&self, m: &Mat, x: Ptr, y: Ptr, t: usize, act: bool) {
++        if self.m.i8_prompt { return self.i8_product(m, x, y, t, true, act); }
+         let (g, rows) = hip::tiles(t, m.n);
+         self.main.launch(if act { self.k.p_gemm_act } else { self.k.p_gemm }, g, if self.m.any { 128 } else { 256 }, &Gemm { w: m.w, s: m.s, x, y, t: t as i32, k: m.k as i32, n: m.n as i32, rows: rows as i32 });
+     }
+diff --git a/src/nemochonk/model.rs b/src/nemochonk/model.rs
+index 484acad..42e09cb 100644
+--- a/src/nemochonk/model.rs
++++ b/src/nemochonk/model.rs
+@@ -74,7 +74,15 @@ pub const FEW: usize = 65536;
+ /// matters more there.
+ pub const SHORT: usize = 32768;
+
++// Shared experts process a full 16K chunk at width 4096. Wider dense
++// matrices run in smaller batches. Decode verifies at most eight rows.
++pub const I8_PROMPT_VALUES: usize = 16384 * 4096;
++pub const I8_DECODE_VALUES: usize = 8 * 12288;
++
+ pub struct Model {
++    pub i8_prompt: bool,
++    pub i8_decode: bool,
++    pub i8_buf: Ptr,
+     pub draft: Option<Draft>,
+     pub blocks: Vec<Block>,
+     pub head: Mat,
+@@ -318,11 +326,21 @@ impl Model {
+         if any { assert!(embed_dev % 4096 == 0); embed_dev += held(words).unwrap() as Ptr; } // see `any_word`
+         mem::told(host, 0, t);
+         let mut later = [l.run(threads, embed)?, vec![]];
++        let mode = std::env::var("LCT_INT8").unwrap_or_else(|_| "off".into());
++        let (i8_prompt, i8_decode) = match mode.as_str() {
++            "off" => (false, false), "prefill" => (true, false),
++            "decode" => (false, true), "both" => (true, true),
++            _ => return Err("LCT_INT8 must be off, prefill, decode or both".into()),
++        };
++        if any && (i8_prompt || i8_decode) { return Err("INT8 requires the native Nano Q8_0 dense layout".into()); }
++        eprintln!("Nano dense INT8 activations: {mode}");
++        let i8_buf = if i8_prompt { l.v.get(I8_PROMPT_VALUES / 32 * 36) }
++                     else if i8_decode { l.v.get(I8_DECODE_VALUES / 32 * 36) } else { 0 };
+         let mut vram = l.v.total;
+         let draft = match draft { None => None, Some(g) => { let (mut d, n, jobs, kinds) = Draft::load(g, threads, any, l.round)?; l.kinds.extend(kinds); vram += n; later[1] = jobs; if roomy { d.few = Some(if any { few_of(&l.s, l.g, threads, &mut vram)? } else { few(&l.s, &head, threads, &mut vram) }); } Some(d) } };
+         let eps = match g.meta.get("nemochonk.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
+         let ctx = g.int("nemochonk.context_length").unwrap_or(1 << 20) as usize;
+-        Ok(Model { draft, blocks, head, head_read, embed_dev, store: Store::none(), names: vec![], source: None, later, host, eps, ctx, vram, any, classes: if any { Sizes::of(&l.kinds.iter().map(|&k| mix::used(k as usize)).collect::<Vec<_>>()) } else { (vec![], Sizes::one(SLOT)) }, kinds: l.kinds })
++        Ok(Model { i8_prompt, i8_decode, i8_buf, draft, blocks, head, head_read, embed_dev, store: Store::none(), names: vec![], source: None, later, host, eps, ctx, vram, any, classes: if any { Sizes::of(&l.kinds.iter().map(|&k| mix::used(k as usize)).collect::<Vec<_>>()) } else { (vec![], Sizes::one(SLOT)) }, kinds: l.kinds })
+     }
+     /// The plan of the blocks, the head and what the head reads; `l` then has the jobs that load it all.
+     fn plan(l: &mut Loader) -> Result<(Vec<Block>, Mat, ReadOp), String> {

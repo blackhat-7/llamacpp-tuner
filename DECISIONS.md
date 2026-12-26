@@ -382,3 +382,7 @@ Serve shows one row per profile. Open members and settings with Tab and output w
 ## 2026-12-26 — Tune Nano without changing target sampling
 Use `nano.patch` and `--reserve 2 --bar 0.42 --memory 64 --swaps 24`. More resident experts, shared random draws for draft and target, and eight waves per dense prompt tile improved matched runs.
 Keep full target scoring, FP16 KV and temperature 1. The 4090 uses different precision and benchmarks conversation at 0.6. See `engines/pyroclast/README.md`.
+
+## 2026-12-27 — Keep INT8 activation experiments outside the live Nano build
+Dense INT8 inputs cut sampled decode by 4% and prompt throughput by 19% at 208K. All modes passed the seven checks. Use `experiments/benchmarks/agent.py` and compare at fixed task weights.
+Keep the deployed precision and exact draft checks. The short logit sample cannot establish equal quality. See `docs/nano-int8-research.md`.

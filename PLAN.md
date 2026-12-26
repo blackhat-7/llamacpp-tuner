@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Benchmark sampled agent workloads and test INT8 activations.** All four modes passed 7/7 at 208K. Keep the original engine. Dense INT8 decode fell 4%, prefill fell 19%. See `docs/nano-int8-research.md`.
+
 - [ ] **Close the remaining Nano gap to 210 tokens/s.** At temperature 1 measure time per pass and tokens per pass on the same conversation and prose. Keep full precision and exact verification.
 
 - [x] **Tune Nano decode and prefill on the XTX.** At temperature 1, conversation 154 → 162 tokens/s, prose 155 → 160, research at 209K 122 → 132. Verified 576 tokens and both listeners.

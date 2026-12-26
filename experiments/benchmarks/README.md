@@ -1,7 +1,30 @@
-# Public benchmarks
+# Agent checks and public benchmarks
 
-Question: how do the local models score on public benchmarks next to published numbers?
-Results: `docs/gpqa-diamond-2026-11-26.md`.
+## Fast agent check
+
+Run on an idle streaming Chat Completions server after the model finishes loading. The seven checks took 38 seconds here, or 80 seconds with `--long` on Nano. Use the same Python version for both runs. The long prompt contains Python standard library source. The benchmark sends no files from your project. It never executes generated code or calls real tools.
+
+```bash
+out=tmp/experiments/benchmarks
+python experiments/benchmarks/agent.py --output "$out/base.json"
+# Start the candidate with the same model ID, sampling and empty cache.
+python experiments/benchmarks/agent.py --baseline "$out/base.json" --output "$out/trial.json"
+```
+
+- Default is 127.0.0.1:6868, high effort, temperature 1, top-p 1, min-p 0.005, seed 42. No token or thinking cap. Use `--url http://127.0.0.1:6878` for a separate engine. Select `--model ID` if the server lists more than one. The endpoint must return streaming usage and support the sampling settings.
+- Use `--effort low` for a quick smoke test. Use `--long` on both runs to replace the 13K case with about 208K tokens. Adjust `--chars` for another tokenizer. The long test requires 200K to 260K prompt tokens. Change `--seed` across pairs to vary both the draw and hidden records.
+- On a local Radeon, add `--amd-device /sys/class/drm/card2/device` to sample total card VRAM and estimate board energy and mean power every half second. Select the actual device on your host.
+- A pair must share the model ID, prompt data and sampling. Keep separate output files. The JSON includes expected answers, visible responses, tool calls, finish reason, timing and server counters. It excludes private reasoning text.
+
+The seven checks cover cache eviction, a binary search repair, dependency scheduling, tool choice and arguments, interpretation of a tool result, scattered current IDs and a follow-up calculation on retired IDs. Factual answers are scored by their final JSON. The repair score checks the syntax tree of the returned function and its two replacement lines. It does not grade the explanation or run the proposed tests. Follow-ups use the same correct history for both builds, even if the preceding answer was wrong.
+
+Compare failures first. Then check total wall time, first generated and first visible delays, the longest gap between stream events, new and cached prompt tokens, prefill speed and draft acceptance where reported. Only a zero-cache retrieval counts for cold prefill. Check the follow-up cache count before comparing wall times. Client decode speed counts generated tokens after the first through stream completion, including reasoning. A single buffered event has no rate. `fixed_mix_decode_change_pct` applies each run's rates to the baseline token counts so a longer answer cannot change the task weights.
+
+This is a regression screen. Repeat with several paired seeds and real project work before choosing a new engine. For a numerical comparison, `compare_logits.py` reads two little-endian FP32 matrices from the same token sequence. It needs NumPy. See [Nano INT8](../nano-int8/README.md) for an example.
+
+## Public benchmarks
+
+See `docs/gpqa-diamond-2026-11-26.md` for published comparisons.
 
 - `gpqa.py DATA.parquet OUT.jsonl --model ID [--sampling JSON] [--limit N] [--stop-at UNIX] [--cool-below °C]`:
   GPQA Diamond against an OpenAI-compatible server on :6868, one question at a time, seeded order, resumable.
