@@ -8,7 +8,7 @@ never the only copy of anything we rely on.
 
 | Path | Holds | In git |
 |---|---|---|
-| `llamacpp_tuner/` | lct: CLI (`cli.py`), TUI (`tui.py`), library modules | yes |
+| `llamacpp_tuner/` | CLI (`cli.py`), terminal UI (`tui.py`, `tui_live.py`), library modules | yes |
 | `llamacpp_tuner/backends/` | one module per engine lct runs, and the registry `BACKENDS` | yes |
 | `profiles.toml` | the profiles and stacks lct serves; paths written as `${LCT_HOME}/...` | yes |
 | `engines/<engine>/` | how to rebuild an engine with our changes: pin, changes, `build.sh`, `README.md` | yes |

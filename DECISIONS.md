@@ -369,3 +369,6 @@ All 16 shared 33K chats returned their own identifiers with 35.5 GiB system RAM 
 ## 2026-12-26 — Prioritize each Nano stream over combined throughput
 Use `--slots 1 --park 20` to queue other clients and retain long chats in RAM. Reading 228K during a 209K answer cut generation to 32.5 t/s with two slots. One slot gave 128 and 135 t/s.
 Measure the slowest active reply at 200K+ and report queue delay separately. Short bursts and shared prompts missed this slowdown.
+
+- **Keep `lct tui` focused on serving and monitoring.** (2026-12-26) The user removed Download, Benchmark and Video. ComfyUI profiles and stacks containing them stay in the file and outside the UI.
+Serve uses filled panes and a mint focus bar. Live uses the same palette and prioritizes active requests in small terminals. See `llamacpp_tuner/tui_live.py`.

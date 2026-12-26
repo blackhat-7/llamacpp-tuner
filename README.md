@@ -169,16 +169,21 @@ lct down video                                     # free the GPU
 
 ## Terminal UI
 
-`lct tui` runs everything from the keyboard: `1`-`5` switch pages, `tab` moves between panes, `enter` acts,
-`esc` backs out, `q` quits. The bottom line shows the keys for where you are.
+`lct tui` opens **Serve** (`1`). Select a profile or stack with the arrow keys or `j` and `k`.
+Press `Enter` to start or stop it. Switch to **Live** (`2`) to watch requests, speed and context use.
+Press `q` to quit. Servers keep running.
 
-| Page | What it does |
+| On Serve | Keys |
 |---|---|
-| Serve | start and stop profiles and stacks, edit their settings, watch CPU, RAM and VRAM |
-| Download | search Hugging Face GGUF repositories and download exact files |
-| Benchmark | run `llama-bench` on a model |
-| Video | browse clips; make, edit, extend or upscale one |
-| Live | a full-screen dashboard of the running servers: speed, context, slots, cache hits, recent requests |
+| Filter by name or backend | `/` to type, `Enter` to browse matches, `Esc` to clear |
+| Edit a profile | `Tab` to settings, `Enter` to edit or save, `Esc` to cancel |
+| Copy the selected profile or create one | `n` |
+| Delete a profile | `d`, then `y` to confirm |
+| Open a stack member without starting it | Select the stack, then `Tab`, choose a member and press `Enter` |
+| Copy the selected server URL | `c` in terminals that support clipboard access |
+| Show or hide server output | `o` (drag the divider to resize) |
+
+Use `lct pull` for downloads, `llama-bench` for benchmarks and [`lct video`](#video) for clips.
 
 ## More
 

@@ -186,7 +186,7 @@ lct video status | lct video guide [--ref] | lct down video
 
 - The first job starts ComfyUI, which takes a minute or two. Each job prints `step N/M`, then
   `Saved: PATH (WxH, S s)`. Pass `--out` to get the file where you want it. Every
-  result also stays in the library that `lct tui` shows on its Video page.
+  result also stays in the clip library.
 - Commands run until the clip is done (many minutes). Run them in the background or with a long
   timeout, and check on them rather than starting them again.
 - `--seed` repeats a result exactly with the same inputs. Change it to get another take.

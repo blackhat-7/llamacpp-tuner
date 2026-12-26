@@ -14,7 +14,7 @@ six things:
 3. start a server with explicit pass-through arguments, directly or from a saved profile; `lct up/down/ps` run several detached at once (stacks)
 4. list downloaded GGUF files
 5. make and edit video clips with MiniMax H3 on ComfyUI (`lct video`; ComfyUI runs as the `video` profile)
-6. offer a terminal UI (`lct tui`) for the above plus `llama-bench` runs
+6. manage profiles and stacks and monitor live requests in a terminal UI (`lct tui`)
 
 The repo also rebuilds every engine change we serve. Layout and the optimization workflow: `docs/architecture.md`.
 

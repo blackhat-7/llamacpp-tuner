@@ -73,7 +73,9 @@ def start(name: str) -> int:
     if shutil.which("systemd-run"):
         cmd = ["systemd-run", "--user", "--scope", "--collect", "--", *cmd]
     with log_path(name).open("w") as log:
-        log.write(f"$ {shlex.join(cmd)}\n")
+        # A multiline argument must never look like a server readiness message.
+        command = shlex.join(cmd).replace("\n", r"\n")
+        log.write(f"$ {command}\n")
         log.flush()
         proc = subprocess.Popen(
             cmd,
@@ -89,6 +91,8 @@ def start(name: str) -> int:
 
 def address(line: str) -> str:
     """The address a server announces in a log line, if this is that line."""
+    if line.startswith("$ "):
+        return ""
     return next(
         (found for backend in BACKENDS.values() if (found := backend.address(line))),
         "",
