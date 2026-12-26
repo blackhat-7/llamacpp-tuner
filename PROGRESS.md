@@ -2,7 +2,7 @@
 
 Handoff note. Rewritten at the end of every session, never appended to. Cap 40 lines. Next task: `PLAN.md`. Rules: `AGENTS.md`.
 
-**Last session** 2026-12-26. `lct tui` uses Sumi on Serve (1) and Live (2). Verified terminal-default backgrounds in 256-color and truecolor modes. Local previews with simulated data in `tmp/tui-previews/`. See `README.md` for shortcuts. No change to running servers. Nano Pyroclast 0.6.1 live on both listeners at 6868. Use one active slot and 20 GiB parked chats. The user needs at least 60 t/s per active agent at 200K+. A concurrent cold read cut two-slot generation to 32.5. All 14 queued test streams averaged 120–136 t/s. First-token delay reached 327 s. Live counters briefly stalled. See `engines/pyroclast/README.md` and `tmp/rate26/{mixed,single}.log`. Glimmer short-prefix fix remains installed.
+**Last session** 2026-12-26. Nano Pyroclast 0.6.1 with `engines/pyroclast/nano.patch` is live on both listeners at 6868. Keep one active slot, 20 GiB parked, FP16 KV and 262K context. The user needs ≥60 tokens/s per generating agent at 200K+. The 210 tokens/s single-stream target remains open. Measure only at temperature 1. Conversation and prose now take about 11 ms per pass. At 1.8 tokens per pass we need 8.6 ms. See `engines/pyroclast/README.md` and `tmp/fast26/{prof.log,sw2.log,candidate.log,matcandidate.log,candidate.same}`. Rollback binary `tmp/fast26/control` goes with profile at 48a3a72. Two unrelated Loom files fail the format check.
 
 ## State
 

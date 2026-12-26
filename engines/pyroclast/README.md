@@ -48,3 +48,57 @@ after waiting 193–223 seconds for their first token behind other work.
 During a separate live research reply, the server token counter did not
 advance for about three seconds. The queue protects average generation
 speed but cannot guarantee a minimum every second.
+
+## Nano on the 7900 XTX, 2026-12-26
+
+The profile uses `--reserve 2 --memory 64 --swaps 24 --bar 0.42`.
+The smaller reserve left room for 4,922 target experts at startup, up from
+4,266. The cache now puts more weight on recent expert use
+and can move up to 24 per pass. The higher draft threshold stops a chain
+sooner when the next guess is unlikely to pay. Keep 2 GiB free for the
+driver and other applications. Stop Nano before another large GPU load.
+
+`nano.patch` changes only how Nano proposes and processes tokens.
+
+- With full-vocabulary sampling, the draft uses the target's random draw
+  for each position and token. Multiplying only the draft logits by 1.4
+  before adding that noise gave the best results in the short trials.
+  It searches 65,536 common tokens. The target still scores all 262,144
+  tokens, applies the client's sampling settings and checks each guess.
+- For Q8 prompt matrices, eight waves share a 128 × 128 tile. Each wave
+  computes half as many results as before. FP16 inputs, FP32 sums and
+  the order of the products stay the same. Three GPU comparisons gave
+  identical output bytes, including partial tiles.
+
+### Results
+
+Single stream, temperature 1, top-p 1, min-p 0.005, FP16 KV, 262,144
+context. Each row is one before/after pair. Rates count reasoning and
+visible tokens. Small differences can vary between runs.
+
+| Request | Before, tokens/s | After, tokens/s |
+| --- | ---: | ---: |
+| B-tree vs LSM, 1,200 output tokens | 153.7 | 162.3 |
+| Odyssey essay, 1,200 output tokens | 154.9 | 160.1 |
+| C++ LRU cache, 512 output tokens | 157.5 | 168.8 |
+| Research at 208,749 tokens, 768 output tokens | 122.2 | 132.4 |
+| Cold prefill, 15,589 tokens | 4,780 | 4,851 |
+| Cold prefill, 208,749 tokens | 4,424 | 4,484 |
+
+The first two rows use [Basalt's prompts](https://github.com/antoinewakim/Basalt-4090/tree/9596d7be90f318a1372debfc847a136ba7e7851a/data/bench/mistral5)
+with low reasoning effort and seed 1. The research test uses max effort
+and seed 42. The 209K prompt took 47.19 s before and 46.55 s after.
+Local scripts and results are in `tmp/fast26/` (`bench.py`, `matched.py`,
+`r4.log`, `candidate.log`, `matbase.log`, `matcandidate.log`, `candidate.same`).
+
+With expert placement fixed, `same --at 128,4096 --n 96` matched all
+576 tokens with drafting on and off. When experts move between CPU and
+GPU, summation order can change. Some seeded answers diverged between
+the two server builds.
+
+The [4090 comparison](https://github.com/antoinewakim/Basalt-4090/blob/9596d7be90f318a1372debfc847a136ba7e7851a/src/program/bench_common.hpp)
+uses temperature 0.6 for conversation and prose. Its [precision notes](https://github.com/antoinewakim/Basalt-4090/blob/9596d7be90f318a1372debfc847a136ba7e7851a/docs/precision/mistral5.md)
+describe 8-bit activations, 8-bit KV and an approximate output shortlist.
+We kept full target scoring and the existing precision. The XTX reads the
+856 MB output head at 901 GB/s. At 1.8 tokens per pass, 210 tokens/s
+requires a pass under 8.6 ms. Conversation took about 11.1 ms per pass.

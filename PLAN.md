@@ -5,6 +5,10 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [ ] **Close the remaining Nano gap to 210 tokens/s.** At temperature 1 measure time per pass and tokens per pass on the same conversation and prose. Keep full precision and exact verification.
+
+- [x] **Tune Nano decode and prefill on the XTX.** At temperature 1, conversation 154 → 162 tokens/s, prose 155 → 160, research at 209K 122 → 132. Verified 576 tokens and both listeners.
+
 - [x] **Rebuild Serve around active servers and a flat library.** Verified Sumi colors, terminal background, filtering, logs, settings and Live metrics.
 
 - [x] **Restore readable Mac terminal colors.** Verified Serve and Live output in 256-color and truecolor modes against the Mac Kitty palette.

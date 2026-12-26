@@ -1,0 +1,144 @@
+diff --git a/kernels/nemochonk.cpp b/kernels/nemochonk.cpp
+index 5af44d5..1ce7ab8 100644
+--- a/kernels/nemochonk.cpp
++++ b/kernels/nemochonk.cpp
+@@ -26,6 +26,14 @@ enum {
+ #include "gemv.h"
+ #include "gemm.h"
+ #include "sample.h"
++
++// Couple guesses to the verifier's Gumbel draw. Only the draft scratch logits change.
++struct Noise { f32* logits; f32 inv_temp, u; };
++KERNEL WG(256) void m_noise(Noise a) {
++    const u32 j = gid() * 256 + tid();
++    a.logits[j] = a.logits[j] * a.inv_temp - gumbel(j, a.u);
++}
++
+ #include "tiles.h"
+ // A dense matrix times T vectors: Q8_0, or in the build for files with other formats (-DANY) whatever its parts are in.
+ #ifdef ANY
+@@ -413,8 +421,8 @@ KERNEL WG(256) void c_gdp(GdpChatsArgs a) { gdp_chats(a.g, a.c); }
+ KERNEL WG(128) void p_gemm(GemmArgs a) { dense_any<false, 2, 2, 4, 4, 32>(a); }
+ KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_any<true, 2, 2, 4, 4, 32>(a); }
+ #else
+-KERNEL WG(128) void p_gemm(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32>(a); }
+-KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32>(a); }
++KERNEL WG(256) void p_gemm(GemmArgs a) { dense_gemm<Q8, false, 4, 2, 2, 4, 32>(a); }
++KERNEL WG(256) void p_gemm_act(GemmArgs a) { dense_gemm<Q8, true, 4, 2, 2, 4, 32>(a); }
+ #endif
+
+ struct GateArgs { const f16* gate; const f16* x; f32* y; i32 T; };
+diff --git a/kernels/sample.h b/kernels/sample.h
+index 1d865dd..9a9ca1a 100644
+--- a/kernels/sample.h
++++ b/kernels/sample.h
+@@ -278,6 +278,10 @@ DEV u32 rnd(u32 x, u32 y, u32 z) {                         // pcg3d hash
+     x += y * z; y += z * x; z += x * y;
+     return x;
+ }
++DEV f32 gumbel(u32 j, f32 u) {
++    const f32 w = ((f32)rnd(j, 0x9E3779B9u, as_u32(u)) + 0.5f) * 2.3283062e-10f;
++    return __ocml_log_f32(-__ocml_log1p_f32(w < 0.99999994f ? -w : -0.99999994f));
++}
+ // Full-vocabulary sampling (no top-k, top-p = 1) by the Gumbel-max trick: exact, no sort. red[64 + g] = {key, token}
+ KERNEL WG(256) void s_gum(SampleArgs a) {
+     own_row(a);
+@@ -290,8 +294,7 @@ KERNEL WG(256) void s_gum(SampleArgs a) {
+     for (int i = 0; i < 16; ++i) {
+         const u32 j = g * 4096 + i * 256 + l;
+         const f32 z = (a.logits[j] - m) * a.inv_temp;
+-        const f32 w = ((f32)rnd(j, 0x9E3779B9u, as_u32(a.u[0])) + 0.5f) * 2.3283062e-10f;
+-        const f32 k = z - __ocml_log_f32(-__ocml_log1p_f32(w < 0.99999994f ? -w : -0.99999994f));
++        const f32 k = z - gumbel(j, a.u[0]);
+         if (__ocml_exp_f32(z) >= a.min_p && k > b) { b = k; bi = j; }
+     }
+     auto mg = [&](u32 o, u32 oi) { const f32 f = as_f32(o); if (f > b || (f == b && oi < bi)) { b = f; bi = oi; } };
+diff --git a/src/nemochonk/graph.rs b/src/nemochonk/graph.rs
+index 4f8b1d4..dc66a5d 100644
+--- a/src/nemochonk/graph.rs
++++ b/src/nemochonk/graph.rs
+@@ -143,7 +143,7 @@ kernels! {
+     d_few d_wide p_wide d_embed d_route d_table
+     d_merge d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
+     p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row a_dot a_soft a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
+-    d_copy d_flag d_stamp m_norm m_norm_many m_norm_half m_sum m_pick
++    d_copy d_flag d_stamp m_norm m_norm_many m_norm_half m_sum m_pick m_noise
+     c_gdp c_attn_prep c_dot c_soft c_val c_attn_sum
+ }
+
+@@ -1135,7 +1135,7 @@ impl Engine {
+     }
+     fn gemm(&self, m: &Mat, x: Ptr, y: Ptr, t: usize, act: bool) {
+         let (g, rows) = hip::tiles(t, m.n);
+-        self.main.launch(if act { self.k.p_gemm_act } else { self.k.p_gemm }, g, 128, &Gemm { w: m.w, s: m.s, x, y, t: t as i32, k: m.k as i32, n: m.n as i32, rows: rows as i32 });
++        self.main.launch(if act { self.k.p_gemm_act } else { self.k.p_gemm }, g, if self.m.any { 128 } else { 256 }, &Gemm { w: m.w, s: m.s, x, y, t: t as i32, k: m.k as i32, n: m.n as i32, rows: rows as i32 });
+     }
+     /// Update the streams (if u1), then up to two normalized reads.
+     fn wide(&self, k: Kernel, t: usize, up: Option<(Ptr, Ptr, &WriteOp)>, o1: Option<(Ptr, &ReadOp)>, o2: Option<(Ptr, &ReadOp)>) {
+@@ -1324,7 +1324,7 @@ impl Engine {
+     }
+     /// One guess: takes in `n` pairs, then puts the most likely token after the last one at `out` and into `host`.
+     /// The hidden state that led to it goes to sc.dh. Nothing here touches the model's own state.
+-    fn draft_step(&self, d: &Draft, ids: Ptr, hs: Ptr, n: usize, at: usize, out: Ptr, host: Ptr, mail: Ptr) {
++    fn draft_step(&self, d: &Draft, ids: Ptr, hs: Ptr, n: usize, at: usize, out: Ptr, host: Ptr, mail: Ptr, inv_temp: f32, u: f32) {
+         self.draft_in(d, ids, hs, n, at);
+         let (k, s, sc, eps) = (self.k, self.main, &self.sc, self.m.eps);
+         let row = |p: Ptr, w: usize| p + ((n - 1) * w * 4) as Ptr;
+@@ -1349,6 +1349,11 @@ impl Engine {
+         self.gemv(&q.up, sc.conv, sc.uu, 1);
+         s.launch(k.m_norm, (1, 1), 256, &Norm { u1: sc.us, u2: sc.uu, n1: d.norm, o1: sc.dh, ..nm });
+         let rows = if let Some((w, by)) = d.few { s.launch(k.d_few, (groups(FEW, 4), 1), 32, &Gemv { w, s: by, x: sc.dh, y: sc.vocab, rows: FEW as i32 }); FEW } else { self.gemv(&Mat { n: SHORT, ..self.m.head }, sc.dh, sc.vocab, 1); SHORT };
++        if inv_temp > 0.0 {
++            // A sharper draft better predicts the target after min-p filtering.
++            #[repr(C)] #[derive(Clone, Copy)] struct Noise { logits: Ptr, inv_temp: f32, u: f32 }
++            s.launch(k.m_noise, (groups(rows, 256), 1), 256, &Noise { logits: sc.vocab, inv_temp: 1.4 * inv_temp, u });
++        }
+         s.launch(k.s_max, ((rows / 4096) as u32, 1), 256, &SampleA { logits: sc.vocab, red: sc.red, list: 0, token: 0, out: 0, seq: 0, mode: 1, top_k: 0, inv_temp: 1.0, top_p: 1.0, min_p: 0.0, u: [0.0; ROWS] });
+         let ga = Guess { logits: sc.vocab, red: sc.red, token: out, host, n: (rows / 4096) as i32 };
+         s.launch(k.m_sum, ((rows / 4096) as u32, 1), 256, &ga);
+@@ -1356,7 +1361,7 @@ impl Engine {
+     }
+     /// Guesses up to `most` tokens after `input`, going on while the chance that all of them are right is good enough.
+     /// Returns where the pass finds [input, guesses], and the guesses with the draft head's own confidence.
+-    fn draft(&mut self, input: u32, most: usize, _: (f32, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
++    fn draft(&mut self, input: u32, most: usize, (inv_temp, us): (f32, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
+         let m = self.m.clone();
+         let d = m.draft.as_ref().unwrap();
+         let c = self.new_pairs(input);
+@@ -1367,7 +1372,7 @@ impl Engine {
+             let (ids, hs, c, at) = if i == 0 { (self.pair_ids(), self.last_h, c, self.pairs) } else { (gid + (i * 4) as Ptr, self.sc.dh, 1, self.pairs + c + i - 1) };
+             let host = unsafe { &*(self.guess_at(i) as *const [AtomicU32; 2]) };
+             host[0].store(u32::MAX, Release);
+-            self.draft_step(d, ids, hs, c, at, gid + (i * 4 + 4) as Ptr, p(self.guess_at(i)), p(self.mails) + ((MOE * VT + i) * 4096) as Ptr);
++            self.draft_step(d, ids, hs, c, at, gid + (i * 4 + 4) as Ptr, p(self.guess_at(i)), p(self.mails) + ((MOE * VT + i) * 4096) as Ptr, inv_temp, us[i]);
+             self.flush();
+             spin(|| host[0].load(Acquire) != u32::MAX);
+             let (tok, prob) = (host[0].load(Acquire), f32::from_bits(host[1].load(Acquire)));
+@@ -1430,7 +1435,7 @@ impl Engine {
+         t("dense up", 4, du.bytes(), &|| s.launch(self.kt.d_gemv_3072_act[0], (groups(du.n, 4), 1), 96, &Gemv { w: du.w, s: du.s, x: sc.xr, y: sc.hid, rows: du.n as i32 }));
+         t("dense down", 4, dd.bytes(), &|| self.gemv(&dd, sc.hid, sc.us, 1));
+         t("output head", 1, m.head.bytes(), &|| self.gemv(&m.head, sc.xa, sc.vocab, 1));
+-        if let Some(d) = &m.draft { t("draft head, one guess", 0, 0, &|| self.draft_step(d, p(self.h_ids), sc.xa, 1, 2048, sc.token + 68, p(self.guess_at(0)), p(self.mails) + (MOE * VT * 4096) as Ptr)); }
++        if let Some(d) = &m.draft { t("draft head, one guess", 0, 0, &|| self.draft_step(d, p(self.h_ids), sc.xa, 1, 2048, sc.token + 68, p(self.guess_at(0)), p(self.mails) + (MOE * VT * 4096) as Ptr, 1.0, 0.5)); }
+         println!("sum {:.2} ms per token", total / 1000.0);
+         self.bandwidth();
+     }
+diff --git a/src/nemochonk/model.rs b/src/nemochonk/model.rs
+index 7741dc9..484acad 100644
+--- a/src/nemochonk/model.rs
++++ b/src/nemochonk/model.rs
+@@ -68,10 +68,10 @@ pub struct Draft { pub e_norm: Ptr, pub h_norm: Ptr, pub join: Mat, pub attn_nor
+     /// On cards with room for it: weights and scales of the output head's first `FEW` rows in MXFP4. Only for guesses, which the model checks: half the bits, twice
+     /// the tokens in the same time.
+     pub few: Option<(Ptr, Ptr)> }
+-/// Rows of the output head that the draft head looks at: the most common tokens. With 32,768 in 8 bits 52 guesses in 100 were right, with these 57.
+-pub const FEW: usize = 131072;
+-/// On smaller cards the draft head looks at so many rows of the output head itself. There the copy's 214 MB are worth more as places for
+-/// experts: with 16 GB (simulated) it wrote 142 instead of 146 tok/s.
++/// Rows of the output head that the draft head looks at: the most common tokens.
++pub const FEW: usize = 65536;
++/// On smaller cards the draft head looks at so many rows of the output head itself. Keeping more experts in VRAM
++/// matters more there.
+ pub const SHORT: usize = 32768;
+
+ pub struct Model {

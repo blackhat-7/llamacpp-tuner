@@ -16,12 +16,18 @@ if [[ $(git -C "$src" rev-parse HEAD) != "$revision" ]]; then
     echo "Expected Pyroclast $revision at $src" >&2
     exit 1
 fi
-if git -C "$src" diff --quiet HEAD; then
-    git -C "$src" apply "$here/server.patch"
-elif ! cmp -s <(git -C "$src" diff HEAD | sed 's/^ $//') "$here/server.patch"; then
-    echo "Unexpected local Pyroclast changes at $src" >&2
-    exit 1
-fi
+apply_patch_once() {
+    local patch="$here/$1.patch"
+    shift
+    if git -C "$src" diff --quiet HEAD -- "$@"; then
+        git -C "$src" apply "$patch"
+    elif ! cmp -s <(git -C "$src" diff HEAD -- "$@" | sed 's/^ $//') "$patch"; then
+        echo "Unexpected local Pyroclast changes at $src" >&2
+        exit 1
+    fi
+}
+apply_patch_once server ':!kernels' ':!src/nemochonk'
+apply_patch_once nano kernels src/nemochonk
 sdk_root="$LCT_HOME/rocm-10.2"
 if [[ ! -d "$sdk_root/lib/python3.12/site-packages/_rocm_sdk_devel" ]]; then
     uv venv --python 3.12 "$sdk_root"

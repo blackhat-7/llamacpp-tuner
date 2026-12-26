@@ -378,3 +378,7 @@ Check actual terminal output with `env -u COLORTERM -u NO_COLOR TERM=xterm-256co
 
 - **Use Sumi and the terminal background.** (2026-12-26) The user wants Hopus Sumi colors and transparency. Use `ansi_default` on both pages so Kitty controls opacity. This replaces the Dragon palette and filled panels.
 Serve shows one row per profile. Open members and settings with Tab and output with o. Serve and Live share request counters and graphs.
+
+## 2026-12-26 — Tune Nano without changing target sampling
+Use `nano.patch` and `--reserve 2 --bar 0.42 --memory 64 --swaps 24`. More resident experts, shared random draws for draft and target, and eight waves per dense prompt tile improved matched runs.
+Keep full target scoring, FP16 KV and temperature 1. The 4090 uses different precision and benchmarks conversation at 0.6. See `engines/pyroclast/README.md`.
