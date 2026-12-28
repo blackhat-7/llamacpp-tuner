@@ -13,6 +13,7 @@ from rich.color import ColorSystem
 from rich.console import Console
 from textual.widgets import Input, OptionList, Static, Tab
 
+from llamacpp_tuner.boards import client
 from llamacpp_tuner.live import Live, Pool
 from llamacpp_tuner.profiles import load_profiles, write_profiles
 from llamacpp_tuner.servers import GPU
@@ -115,7 +116,7 @@ def test_renders_every_page_at_common_widths(width, workspace):
     async def run() -> None:
         app = LctApp()
         async with app.run_test(size=(width, 40)) as pilot:
-            assert [tab.id for tab in app.query(Tab)] == ["serve", "live"]
+            assert [tab.id for tab in app.query(Tab)] == ["serve", "live", "boards"]
             assert app.query_one("#catalog").display
             assert not app.query_one("#inspector").display
             assert not app.query_one("#log").display
@@ -129,6 +130,144 @@ def test_renders_every_page_at_common_widths(width, workspace):
             assert app.page == "serve"
             assert app.query_one("#catalog").display
             assert "model missing" in row(app, "#profiles", "gone")
+
+    asyncio.run(run())
+
+
+@pytest.fixture
+def board_machine(monkeypatch, workspace):
+    cards = [
+        GPU("RX 7900 XTX", 87, 69, 19 << 30, 24 << 30),
+        GPU("RTX 4070", 43, 56, 8 << 30, 12 << 30),
+    ]
+    hardware = {
+        "gpus": [{"name": card.name, "vram": card.total / 2**30} for card in cards],
+        "ram": 96,
+    }
+    monkeypatch.setattr("llamacpp_tuner.servers.gpus", lambda: cards)
+    monkeypatch.setattr(client, "machine", lambda: hardware)
+    return hardware
+
+
+def test_board_resize_and_comparison_keep_the_selected_recipe(board_machine):
+    answer = client.results(board_machine)
+    second = answer["rows"][1]
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test(size=(130, 40)) as pilot:
+            await pilot.press("3")
+            rows = app.query_one("#board-rows", OptionList)
+            await until(pilot, lambda: rows.option_count == answer["total"])
+            assert app.focused is rows
+            assert "Publisher" in rendered(app, "#board-columns")
+            await pilot.press("j", "p")
+            assert f"vs {second['id']}" in text(app, "#board-decision")
+            for width in (80, 40):
+                await pilot.resize_terminal(width, 24)
+                await pilot.pause()
+                assert rows.highlighted == 1
+                header = rendered(app, "#board-columns")
+                body = rendered(app, "#board-rows")
+                selected = next(
+                    line
+                    for line in body.splitlines()
+                    if second["recipe"]["quant"] in line
+                )
+                assert header.index("Fit") == selected.index(second["fit"])
+                assert "p compare" in rendered(app, "#hints")
+                if width == 80:
+                    assert second["recipe"]["engine"] in selected
+                    assert second["evidence"] in selected
+                else:
+                    assert len(rendered(app, "#meters").splitlines()) == 6
+            await pilot.press("p")
+            assert "vs " not in text(app, "#board-decision")
+            assert rows.highlighted == 1
+            await pilot.press("1")
+            assert app.focused is app.query_one("#profiles")
+
+    asyncio.run(run())
+
+
+def test_board_search_and_scrollable_evidence(board_machine):
+    answer = client.results(board_machine, search="muse")
+    recipe = next(r["recipe"] for r in answer["rows"] if r["id"] == "muse-glimmer15")
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test(size=(40, 24)) as pilot:
+            await pilot.press("3")
+            rows = app.query_one("#board-rows", OptionList)
+            await until(pilot, lambda: rows.option_count > 0)
+            await pilot.press("slash", *"muse", "enter")
+            assert [option.id for option in rows.options] == [
+                r["id"] for r in answer["rows"]
+            ]
+            assert answer["pick"] in text(app, "#board-decision")
+            rows.highlighted = rows.get_option_index(recipe["id"])
+            await pilot.press("enter")
+            info = app.query_one("#board-info")
+            assert app.focused is info
+            report = text(app, "#board-report")
+            assert recipe["source"] in report and recipe["draft"]["file"] in report
+            assert "submitted" in report and "Capped" in report
+            assert answer["next_test"] in report
+            await pilot.press("end")
+            await until(pilot, lambda: info.scroll_y > 0)
+            await pilot.press("escape")
+            assert app.focused is rows and rows.option_count == answer["total"]
+            await pilot.press("escape", "slash", "q", "3", "m", "p", "enter")
+            assert app.page == "boards"
+            assert "No matches" in rendered(app, "#board-rows")
+            assert not text(app, "#board-detail").strip()
+            await pilot.press("escape")
+            assert rows.option_count == client.results(board_machine)["total"]
+
+    asyncio.run(run())
+
+
+def test_board_filters_match_the_shared_ranking(board_machine):
+    query = {
+        "task": "chat",
+        "context": 32768,
+        "agents": 2,
+        "min_tps": 15,
+        "tags": ["chat"],
+    }
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press("3")
+            rows = app.query_one("#board-rows", OptionList)
+            await until(pilot, lambda: rows.option_count > 0)
+            await pilot.press("t", "x", "g", "v", "f")
+            filters = rendered(app, "#board-filters")
+            assert "32,768" in filters and "≥15" in filters and "f chat" in filters
+            for hardware in (board_machine, {}):
+                answer = client.results({**query, **hardware})
+                assert rows.highlighted == 0
+                assert [o.id for o in rows.options] == [r["id"] for r in answer["rows"]]
+                assert answer["reason"] in text(app, "#board-decision")
+                await pilot.press("m")
+
+    asyncio.run(run())
+
+
+def test_board_hardware_error_still_allows_browsing(board_machine):
+    board_machine["gpus"][0]["vram"] = 0
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press("3")
+            await until(pilot, lambda: "Press m" in text(app, "#board-decision"))
+            rows = app.query_one("#board-rows", OptionList)
+            assert not rows.option_count
+            await pilot.press("m")
+            assert "BROWSE" in text(app, "#board-decision")
+            assert rows.option_count
 
     asyncio.run(run())
 

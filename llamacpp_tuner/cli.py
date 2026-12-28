@@ -13,6 +13,7 @@ import click
 from llamacpp_tuner import __version__, servers
 from llamacpp_tuner.backends import BACKENDS
 from llamacpp_tuner.backends.base import UnsupportedOptionError
+from llamacpp_tuner.boards.commands import board
 from llamacpp_tuner.cache import get_models_dir, get_profiles_path
 from llamacpp_tuner.downloader import (
     download_mmproj,
@@ -61,6 +62,9 @@ class _ProfileGroup(click.Group):
 @click.version_option(version=__version__)
 def main() -> None:
     """Download models and run local servers."""
+
+
+main.add_command(board)
 
 
 @main.command()

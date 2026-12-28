@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Local model leaderboards.** Verified the board API, offline client, terminal, web, pinned install, private Reddit feed and static export. See `docs/boards.md` and `docs/board-validation.md`. No independent winner yet.
+
 - [x] **Reduce agent context.** Root guide and launch skill fell from 2,479 to 627 tokens with o200k_base. Verified an isolated launch and stop.
 
 - [x] **Make the first run easy to follow.** Verified the short README, two terminal GIFs, usage and design guides, agent instructions, command examples and local links.

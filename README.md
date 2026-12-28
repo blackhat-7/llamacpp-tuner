@@ -2,11 +2,22 @@
 
 Run local models from your terminal or a coding agent. Save a launch command once, start it by name and watch requests as they run.
 
-[First chat](#first-chat) · [Other engines](#run-another-engine) · [For AI agents](#for-ai-agents) · [User guide](docs/usage.md) · [Architecture](docs/architecture.md)
+[Leaderboards](docs/boards.md) · [First chat](#first-chat) · [Other engines](#run-another-engine) · [For AI agents](#for-ai-agents) · [User guide](docs/usage.md) · [Architecture](docs/architecture.md)
 
 ![lct tui switches between the model library and live charts of generation speed, tool calls and memory use](docs/assets/dashboard.gif)
 
-*Run `lct tui`. Press `1` to manage servers and `2` to watch requests. This demo uses sample activity.*
+*Run `lct tui`. Press `1` to manage servers, `2` to watch requests and `3` to compare models. This demo uses sample activity.*
+
+## Find a model for your machine
+
+Compare exact model files, engines and memory needs with the [leaderboards](docs/boards.md). Choose a workload, adjust the context per agent and inspect the evidence behind each suggestion.
+
+```bash
+uv run lct board --mine --task coding --context 32768 --limit 5
+uv run --extra boards lct board web
+```
+
+Open [the dashboard](http://127.0.0.1:7878). The terminal works offline. A candidate marked **Try** still needs a local test.
 
 ## First chat
 

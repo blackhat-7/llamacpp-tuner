@@ -1,0 +1,100 @@
+# Choose a local model
+
+Start with the job and the occupied context per agent. The board compares a specific model revision, quantized files, engine and device plan. A **trial** means the configuration is worth testing. Only a measured, paired win can support a **switch**. No setup in the initial catalog has that level of independent evidence.
+
+## Start here
+
+From a checkout, run these commands separately.
+
+```sh
+uv run lct board --mine --task coding --context 32768 --limit 8
+uv run lct tui
+uv run --extra boards lct board web
+```
+
+Open [the board](http://127.0.0.1:7878). Choose **My setup** and edit the hardware preset, available memory, occupied context, agent count and minimum generation rate. Leave the device list empty for a CPU. For Apple Silicon use one Apple device and the same shared capacity in the RAM field. The web server receives these selections. The CLI detects local hardware without sending it.
+
+- **Explore** one row per model or all builds. Expand alternatives to compare files with the same nominal quantization. Search by model, publisher, quant, method, engine, filename or SHA-256.
+- **Pin** up to three builds with the plus button. Inspect an individual row for memory at other depths, evidence, repository revision and installation preview. Set the installed build as the baseline to see whether switching is justified.
+- **Measurements** separates capped timing samples, fidelity diagnostics and graded tests. Use the prompt controls to see how depth and cache reuse affect the relative order of engines. [What we measured locally](board-validation.md).
+- **Reddit** displays live leads on a server with the [collector](board-sources.md). Missing settings stay missing. Nearby mentions are search hints. A report can suggest a configuration without qualifying for a ranking.
+
+In the terminal press **3** for Boards. Use **m** for all hardware or your machine, **t** for task, **x** for context, **g** for agents, **v** for minimum rate, **f** for capability and **/** to search. Move with the arrow keys. Press **p** to set the highlighted recipe as your baseline, **Enter** to inspect it and **Esc** to return.
+
+## Compare a specific configuration
+
+```sh
+uv run lct board --gpu 'RX 7900 XTX:24' --gpu 'RTX 4070:12' --ram 96 \
+  --task coding --context 200000 --agents 2 --min-tps 60 \
+  --max-queue-s 15 --current muse-glimmer15 --json
+uv run lct board --mine --task chat --link http://127.0.0.1:7878
+uv run lct board --search 'Qwen3.8 27B IQ3_S'
+```
+
+The link includes the selected hardware and constraints. Open it on a board you trust. A search filters the rows after ranking. It cannot promote an inferior result. Add required capabilities with repeated `--tag` options.
+
+### Download the exact files
+
+```sh
+uv run lct board install qwen3-0-6b-unsloth-q4-k-m --save trial --context 8192
+```
+
+Check the preview before accepting. The installer uses the bundled catalog, pins the Hub revision, checks every shard and side file against its SHA-256 and refuses to overwrite a profile. A web preview includes `--snapshot` to catch a different local catalog. For a portable llama.cpp text recipe, `--save` creates a loopback profile on port 8080. Install the engine with `lct setup` if needed, then use `lct up trial` when the port is free. Context is per slot. A custom engine needs a separate setup. Check its license and build notes. The installer cannot run commands from a website, post or downloaded catalog.
+
+## How the decision works
+
+1. Estimate memory from actual file sizes, known runtime requirements, draft model, occupied key/value cache and active slots. Check devices separately. For unknown buffers the trial heuristic reserves 10% headroom. Recurrent state, cache compression, kernel support and offload can change actual fit. Validate at depth before relying on it.
+2. Keep grades, latency and speed distinct. Each machine contributes one set of rates. Trials without matched measurements use task tags, placement, model specialization, parameter count and bits per weight. The shortlist considers Q4 and higher first when feasible. It cannot prove that more parameters or more bits solve more tasks.
+3. Compare at matched task, protocol, placement, hardware, context and load. Verification requires independently repeated, complete sampled sessions with timing, peak memory, task outcomes and failures. The target must sample at temperature 1 with full computation, exact verification and uncapped reasoning. A greedy proposer alone does not disqualify an exact sampled target.
+4. Score coding by correct work per wall hour including failures and waiting. A slow active stream or excess queue delay can veto a setup. A switch requires paired evidence with no lost successes and a consistent improvement across independent machines. Historical and partial measurements remain visible. Chat uses time to first visible output. Documents and writing need graded task outcomes. There is no universal quality score.
+
+Speed ranges require comparable crossover tests. Without them, the site may only suggest a test. For eligible dense builds on a single device, `--bandwidth-gbs` takes **measured sustained decimal GB/s**. The one-pass estimate divides that bandwidth by the bytes of weights and occupied cache read per token. It omits compute, transfer overhead and many kernel effects. This diagnostic does not establish a speed floor. There is no calibrated accuracy guarantee for unseen hardware.
+
+## Library and API
+
+```python
+from llamacpp_tuner.boards.client import machine, recommend, results
+
+job = {**machine(), "task": "coding", "context": 32768, "agents": 2}
+decision = recommend(job)
+print(decision["verdict"], decision["pick"], decision["reason"])
+for row in results(job, search="Q4", limit=5)["rows"]:
+    print(row["id"], row["fit"], row["reasons"])
+```
+
+| HTTP endpoint | Returns |
+|---|---|
+| `GET /v1/boards` | Tasks, version and counts |
+| `GET /v1/boards/{task}/results` | Filtered rows with recipes and the unfiltered verdict |
+| `POST /v1/recommend` | JSON decision, ordered IDs, memory breakdown, evidence and next test |
+| `GET /v1/recipes/{id}` | Files, revision, hashes, notes and run history |
+| `GET /v1/catalog` | Versioned snapshot with an ETag |
+| `GET /v1/community` | Live reports and worker status. Filter with `search`, `status` and `offset` (100 per page) |
+| `POST /v1/runs` | Authenticated, opt-in [report inbox](board-reports.md). Disabled by default |
+
+```sh
+curl -fsS http://127.0.0.1:7878/v1/recommend --json \
+  '{"task":"coding","gpus":[{"name":"RTX 4090","vram":24}],"ram":64,"context":32768,"agents":2}'
+curl -fsS 'http://127.0.0.1:7878/v1/boards/chat/results?tags=tools&limit=10&offset=0'
+curl -fsS http://127.0.0.1:7878/v1/catalog -o catalog.json
+uv run lct board --catalog catalog.json --mine --limit 5
+```
+
+The four tasks are `coding`, `chat`, `documents` and `writing`. The results endpoint uses JSON for `gpus`, comma-separated `tags`, and supports `ram`, `context`, `agents`, `min_tps`, `max_queue_s`, `bandwidth_gbs`, `current`, `engine`, `evidence`, `search`, `limit` (1–200) and `offset`. Omit `gpus` for all hardware. Use an empty array and specify RAM for CPU.
+
+Only use trusted snapshots. The digest detects changes and identifies the exact data used. It cannot authenticate a publisher. The catalog flags snapshots older than 30 days. The same query, ranking version and snapshot give the same ordering across clients.
+
+## Run and maintain
+
+Install the service extra with `uv sync --extra boards`. Run one worker per database. SQLite is the default for a personal deployment. Use a PostgreSQL connection URI in `LCT_BOARD_DATABASE` for shared storage. Read [collector setup and deletion handling](board-sources.md) before enabling collection. Keep credentials on the worker. Protect the service with network access controls. For an external deployment use TLS, request limits and operational monitoring. The local development server alone has no public traffic guarantee.
+
+The browser-only edition runs the same ranking source in a Web Worker via a pinned Pyodide runtime from jsDelivr. Its default task views are precomputed. It includes no Reddit data, submission inbox, credentials or local profiles. Generate it in an empty directory and serve it locally.
+
+```sh
+uv run python -m bench.export_board tmp/static-boards
+python -m http.server 8000 --bind 127.0.0.1 --directory tmp/static-boards
+```
+
+- Review artifact drift with `uv run python bench/check_catalog.py`. Add exact files to `llamacpp_tuner/boards/weights.json`. Keep a build ID tied to one version. Never carry evidence to a different revision.
+- Add reviewed observations with sources to `measurements.json`. Keep calibration data and independent evaluations distinct. The collector and upload inbox cannot edit this file. Run the ranking tests before releasing a new catalog. Change the ranking version when rules change.
+- Run `uv run pytest` for the Python checks. With a local test server and Node 24, run `npm install --prefix tmp/ui-test --ignore-scripts jsdom@31.3.0` then `NODE_PATH="$PWD/tmp/ui-test/node_modules" node tests/board_ui.cjs 7878` for the interactive flow. Use only a trusted local test server.

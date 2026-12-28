@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      name="description"
+      content="Compare local model builds for your hardware, context and tasks. Inspect every weight file, memory estimate and benchmark."
+    />
+    <link rel="icon" href="data:," />
+    <title>Local model leaderboards · lct</title>
+    <link rel="stylesheet" href="style.css" />
+    <script defer src="app.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to results</a>
+    <header>
+      <div class="frame">
+        <a class="logo" href="./" aria-label="lct home"
+          ><svg viewBox="0 0 35 33" width="33" height="31" aria-hidden="true">
+            <path d="M1 28 9 12h7L8 28Zm10 0L23 4h7L18 28Z" fill="currentColor" />
+            <path d="M21 28 29 12h6l-8 16Z" fill="#ed6335" /></svg
+          >lct</a
+        >
+        <nav aria-label="Pages">
+          <button data-nav="boards" aria-current="page">Leaderboards</button
+          ><button data-nav="runs">Measurements</button><button data-nav="community">Reddit</button
+          ><button data-nav="guide">Method</button>
+        </nav>
+        <div class="head-tools">
+          <button id="share" title="Copy a link with filters and hardware">
+            Share view <span>↗</span></button
+          ><button id="theme" aria-label="Toggle light and dark theme" title="Toggle theme">
+            ◐
+          </button>
+        </div>
+      </div>
+    </header>
+    <main class="frame" id="main">
+      <noscript
+        >This interactive view needs JavaScript. Download the
+        <a href="/v1/catalog">JSON catalog</a> or use <code>lct board</code>.</noscript
+      >
+      <div id="notice" role="alert" hidden></div>
+      <section id="boards">
+        <div class="line title">
+          <h1>Leaderboards<i>.</i></h1>
+          <div class="toggle">
+            <button id="all" aria-pressed="true">All hardware</button
+            ><button id="mine" aria-pressed="false">My setup</button>
+          </div>
+        </div>
+        <div id="jobs" class="tabs" role="group" aria-label="Workload"></div>
+        <div id="settings" class="line">
+          <button id="hardware" class="box" title="Change hardware">Choose hardware</button>
+          <label
+            >Context
+            <select id="context" aria-label="Occupied context per agent">
+              <option value="2048">2K</option>
+              <option value="8192" selected>8K</option>
+              <option value="32768">32K</option>
+              <option value="65536">64K</option>
+              <option value="131072">128K</option>
+              <option value="200000">200K</option>
+              <option value="262144">256K</option>
+              <option value="524288">512K</option>
+              <option value="1048576">1M</option>
+            </select></label
+          >
+          <label>Agents <input id="agents" type="number" min="1" max="128" value="1" /></label>
+          <label
+            >Min tok/s each <input id="rate" type="number" min="0" max="100000" value="0"
+          /></label>
+          <button id="advanced" class="box">More filters</button>
+        </div>
+        <p id="loading" role="status" hidden>Preparing your comparison…</p>
+        <div id="decision" aria-live="polite">
+          <div class="hero"><h2>Reading the catalog…</h2></div>
+        </div>
+        <div class="line section">
+          <div class="title-count">
+            <h3 id="total">Builds</h3>
+            <button class="subtle" id="reset">Reset</button>
+          </div>
+          <div class="controls">
+            <label class="searchbox"
+              ><svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true">
+                <circle cx="8" cy="8" r="5.5" />
+                <path d="m12 12 5 5" /></svg
+              ><input
+                id="search"
+                type="search"
+                aria-label="Search builds"
+                placeholder="Model, quant, engine…"
+                maxlength="128"
+            /></label>
+            <select aria-label="Sort rows" id="sort">
+              <option value="default">Board order</option>
+              <option value="small">Least memory</option>
+              <option value="large">Most memory</option>
+              <option value="model">Model name</option>
+              <option value="bpw">Bits per weight</option>
+            </select>
+            <button class="box" id="density" aria-pressed="false">All builds</button>
+          </div>
+        </div>
+        <div id="filters" class="line"></div>
+        <div id="legend" class="line"></div>
+        <div id="table"></div>
+        <div class="line pager">
+          <span id="position"></span>
+          <div>
+            <button id="prev" class="box">← Previous</button>
+            <button id="next" class="box">Next →</button>
+          </div>
+        </div>
+      </section>
+      <section id="runs" hidden>
+        <h1>Measurements<i>.</i></h1>
+        <p class="lead">
+          See what was actually tested. A timing sample can explain a bottleneck even when it cannot
+          establish a winner.
+        </p>
+        <div id="experiment"></div>
+        <div class="line section">
+          <h3>Run archive</h3>
+          <input
+            type="search"
+            id="run-search"
+            placeholder="Search runs…"
+            maxlength="128"
+            aria-label="Search measurements"
+          />
+        </div>
+        <div id="archive"></div>
+      </section>
+      <section id="community" hidden>
+        <h1>Reddit reports<i>.</i></h1>
+        <p class="lead">
+          Track promising setups, corrections and missing details. These reports guide testing. They
+          never award a win.
+        </p>
+        <div class="line section">
+          <span id="poll"></span>
+          <div class="controls">
+            <select id="report-status" aria-label="Report status">
+              <option value="">All reports</option>
+              <option value="reported">Reported</option>
+              <option value="incomplete">Incomplete</option>
+              <option value="excluded">Excluded</option>
+            </select>
+            <input
+              type="search"
+              id="post-search"
+              placeholder="Search reports…"
+              maxlength="128"
+              aria-label="Search reports"
+            /><button class="box" id="refresh">Refresh</button>
+          </div>
+        </div>
+        <div id="reports"></div>
+        <div id="report-pages" class="line" hidden>
+          <button id="report-prev" class="box">← Previous</button
+          ><button id="report-next" class="box">Next →</button>
+        </div>
+      </section>
+      <section id="guide" hidden>
+        <h1>How we compare<i>.</i></h1>
+        <p class="lead">
+          Each build pairs exact weights with an engine. Use the board to find what fits, then check
+          the evidence before changing your setup.
+        </p>
+        <div class="method">
+          <article>
+            <h3>What does the order mean?</h3>
+            <p id="method-order"></p>
+            <p>
+              One row per model shows the first build in the current order. Expand it for
+              alternatives. Display filters and sorting leave the setup verdict unchanged.
+            </p>
+          </article>
+          <article>
+            <h3>Where does memory go?</h3>
+            <p>
+              Weights are actual file sizes in GiB. KV is the estimated attention cache for the
+              selected depth and agent count. The bars share a scale within the displayed results.
+              Missing buffers, recurrent state and draft memory can increase usage. Check device
+              placement in the build details.
+            </p>
+            <p>
+              Two GPUs have separate limits. Unified memory shares capacity with the system. A fit
+              estimate cannot prove speed.
+            </p>
+          </article>
+          <article>
+            <h3>What counts as evidence?</h3>
+            <p>
+              Reports are claims. Submitted runs need review. Only independently repeated,
+              compatible tests can support verified wins. Compare the same tasks, seeds, harness,
+              budget and load, including timeouts. Check effective target sampling at temperature 1
+              with uncapped reasoning, full computation and exact draft verification.
+            </p>
+            <p>
+              Estimated speeds need comparable measurements. A dash means the data cannot support a
+              number.
+            </p>
+          </article>
+          <article>
+            <h3>Why test the exact file?</h3>
+            <p>
+              Q3 and Q4 group different builds. Check actual bits per weight, precision choices,
+              model revision and kernels. Keep cache precision separate. Higher compression may
+              change quality. Test the same tasks before adopting different weights.
+            </p>
+          </article>
+          <article>
+            <h3>What leaves my machine?</h3>
+            <p>
+              <span id="privacy"
+                >The website sends your selected constraints and recipe ID to this service to
+                calculate results.</span
+              >
+              Shared links include those choices. The CLI and terminal can compare offline. Your
+              private profiles, chats and files stay local.
+            </p>
+          </article>
+          <article>
+            <h3>Use your own tools</h3>
+            <p>
+              Run <code>lct board --mine --json</code> or open <code>lct tui</code> and press 3. Use
+              <a href="/v1/boards">the API</a> or save the
+              <a href="/v1/catalog" download="lct-catalog.json">versioned catalog</a>. For offline
+              use, supply it with <code>--catalog</code>.
+            </p>
+          </article>
+        </div>
+      </section>
+      <footer class="line">
+        <span id="version"></span><button data-nav="guide">Method &amp; API ↗</button>
+      </footer>
+    </main>
+    <aside id="tray" hidden>
+      <div class="frame line">
+        <span id="pins"></span>
+        <div>
+          <button id="clear">Clear</button><button class="primary" id="compare">Compare</button>
+        </div>
+      </div>
+    </aside>
+    <dialog id="modal" aria-labelledby="dialog-title">
+      <div class="line">
+        <h2 id="dialog-title"></h2>
+        <button class="close" aria-label="Close dialog" id="close">×</button>
+      </div>
+      <div id="detail"></div>
+    </dialog>
+    <div id="toast" role="status"></div>
+  </body>
+</html>

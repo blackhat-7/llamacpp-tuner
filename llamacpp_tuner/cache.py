@@ -46,3 +46,15 @@ def get_servers_dir() -> Path:
     path = get_cache_dir() / "servers"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def board_database() -> Path | str:
+    """One database shared by the collector and read API."""
+    if dsn := os.environ.get("LCT_BOARD_DATABASE"):
+        return dsn
+    return get_cache_dir() / "board.sqlite3"
+
+
+def board_revision(repo: str, revision: str) -> Path:
+    """Keep pinned board artifacts away from ordinary, unversioned Hub downloads."""
+    return get_cache_dir() / "models" / ".board" / repo / revision

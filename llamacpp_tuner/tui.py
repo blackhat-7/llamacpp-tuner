@@ -35,6 +35,7 @@ from textual.widgets.option_list import Option
 from llamacpp_tuner import servers
 from llamacpp_tuner.backends import pyroclast, strata
 from llamacpp_tuner.backends.llama import pick_projector
+from llamacpp_tuner.boards.terminal import BoardPane
 from llamacpp_tuner.cache import get_models_dir, get_profiles_path
 from llamacpp_tuner.downloader import (
     list_downloaded_models,
@@ -103,7 +104,9 @@ Screen { padding: 0 1; }
 #top { height: 3; align-vertical: middle; padding: 0 1; }
 #title { width: 11; height: 1; }
 #state { width: 1fr; text-align: right; height: 1; text-overflow: ellipsis; text-wrap: nowrap; }
-Tabs { height: 1; width: 25; }
+Tabs { height: 1; width: 35; }
+.-narrow Tabs { width: 29; }
+.-narrow Tabs Tab { padding: 0 1; }
 Tabs Underline { display: none; }
 Tabs Tab { padding: 0 2; color: $muted; }
 Tabs Tab.-active { background: $accent; color: #181616; text-style: bold; }
@@ -398,6 +401,7 @@ class LctApp(App[None]):
     BINDINGS = [
         Binding("1", "page('serve')"),
         Binding("2", "page('live')"),
+        Binding("3", "page('boards')"),
         Binding("tab,shift+tab", "pane", priority=True),
         Binding("left,right", "pane"),
         Binding("j", "move(1)"),
@@ -457,7 +461,11 @@ class LctApp(App[None]):
             yield Static(
                 Text.assemble(("◢◤ ", ACCENT), ("lct", f"bold {SOFT}")), id="title"
             )
-            yield Tabs(Tab("1 Serve", id="serve"), Tab("2 Live", id="live"))
+            yield Tabs(
+                Tab("1 Serve", id="serve"),
+                Tab("2 Live", id="live"),
+                Tab("3 Boards", id="boards"),
+            )
             yield Static(id="state")
         with ContentSwitcher(initial="serve-page"):
             with Vertical(id="serve-page"):
@@ -490,6 +498,7 @@ class LctApp(App[None]):
                     yield PickList(id="settings")
                     yield Static(id="resources")
             yield live_page()
+            yield BoardPane()
         with Horizontal(id="editor"):
             yield Label("", id="editor-label")
             yield Input(id="editor-input")
@@ -585,6 +594,15 @@ class LctApp(App[None]):
     def update_hints(self) -> None:
         if self.edit_target:
             keys = "enter save  esc cancel"
+        elif self.page == "boards":
+            if self.focused is self.query_one("#board-search"):
+                keys = "enter results  esc clear"
+            elif self.focused is self.query_one("#board-info"):
+                keys = "↑↓ scroll  p compare  esc back"
+            elif self.screen.has_class("-narrow"):
+                keys = "/ find  enter evidence  p compare"
+            else:
+                keys = "/ search  enter evidence  p compare  esc clear  1 serve  q quit"
         elif self.page == "live":
             keys = "↑↓ scroll  1 serve  q quit"
         elif self.focused is self.query_one("#filter"):
@@ -663,10 +681,13 @@ class LctApp(App[None]):
         self.close_editor()
         self.query_one(ContentSwitcher).current = f"{page}-page"
         # The live page fills the screen, for watching it from across the room.
-        self.screen.set_class(page == "live", "-live")
+        self.screen.set_class(page in ("live", "boards"), "-live")
 
         self.screen.remove_class("-details")
-        self.query_one("#live-page" if page == "live" else "#profiles").focus()
+        if page == "boards":
+            self.query_one(BoardPane).load()
+        else:
+            self.query_one("#live-page" if page == "live" else "#profiles").focus()
         self.update_state()
         self.draw_live()
 
@@ -1183,12 +1204,18 @@ class LctApp(App[None]):
 
     def show_meters(self) -> None:
         widget = self.query_one("#meters", Static)
+        # During a resize the widget can still report its previous width.
+        width = (
+            self.size.width
+            - self.screen.styles.gutter.width
+            - widget.styles.gutter.width
+        )
         widget.update(
             hardware_meters(
                 self.system_sample,
                 self.cpu_percent,
                 self.gpus,
-                widget.size.width or self.size.width - 4,
+                width,
             )
         )
 

@@ -1,0 +1,1347 @@
+{
+  "meta-models/Muse-Glimmer-1.5-30B-GGUF": {
+    "model": "Muse Glimmer 1.5 30B",
+    "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+    "license": "apache-2.0",
+    "params": 27854794240,
+    "context": 1048576,
+    "kv_bytes_per_token": 13312,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Official INT4 target and matching DFlash2 draft. Full attention cache estimate excludes sliding windows and draft state.",
+    "weights": {
+      "INT4-Q4_K": [
+        {
+          "file": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+          "bytes": 15686273440,
+          "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"
+        }
+      ]
+    },
+    "draft": {
+      "repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+      "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+      "file": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "bytes": 1883980192,
+      "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2"
+    }
+  },
+  "loom-fun/NemoChonk-Nano-95B-A7B-Preview-GGUF": {
+    "model": "NemoChonk Nano 95B A7B",
+    "revision": "64d2042e3ac9b91ec9b0db412442d1ec0706d785",
+    "license": "other",
+    "params": 95192439439,
+    "context": 1048576,
+    "kv_bytes_per_token": null,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Native MXFP4 experts and Q8 dense weights. Requires host RAM for offloaded experts.",
+    "weights": {
+      "MXFP4_MOE": [
+        {
+          "file": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf",
+          "bytes": 53382550176,
+          "sha256": "c2e3f4f09b1634889b9a13babe8a820d06a8652245a43c78caf6d6341b319823"
+        }
+      ]
+    },
+    "draft": {
+      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+      "file": "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+      "bytes": 3530492736,
+      "sha256": "634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce"
+    }
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF": {
+    "model": "Qwen4 35B A3B",
+    "revision": "b068eeccbecff93347583944ec4d42bca763b8ce",
+    "license": "apache-2.0",
+    "params": 56376690560,
+    "context": 1048576,
+    "kv_bytes_per_token": 20480,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "vision",
+      "long"
+    ],
+    "notes": "Requires Strata pack conversion, a separate draft and CPU vision projector. Expert placement depends on available memory.",
+    "weights": {
+      "UD-Q6_K_XL": [
+        {
+          "file": "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+          "bytes": 30450999392,
+          "sha256": "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33"
+        },
+        {
+          "file": "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+          "bytes": 21760487616,
+          "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+        }
+      ]
+    },
+    "draft": {
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "b068eeccbecff93347583944ec4d42bca763b8ce",
+      "file": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+      "bytes": 2006805984,
+      "sha256": "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"
+    },
+    "projector": {
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "b068eeccbecff93347583944ec4d42bca763b8ce",
+      "file": "mmproj-F16.gguf",
+      "bytes": 899283200,
+      "sha256": "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+    }
+  },
+  "unsloth/Qwen3.8-27B-GGUF": {
+    "model": "Qwen3.8 27B",
+    "revision": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
+    "license": "apache-2.0",
+    "params": 27320697856,
+    "context": 262144,
+    "kv_bytes_per_token": 65536,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Hybrid attention. Reserve additional memory for recurrent state.",
+    "weights": {
+      "UD-IQ3_XXS": [
+        {
+          "file": "Qwen3.8-27B-UD-IQ3_XXS.gguf",
+          "bytes": 10934860704,
+          "sha256": "c0b7c3038681ed2e3040456c1dd45f9858b6c2290bed172c70388a94874f3eee"
+        }
+      ],
+      "UD-IQ3_S": [
+        {
+          "file": "Qwen3.8-27B-UD-IQ3_S.gguf",
+          "bytes": 12040883104,
+          "sha256": "d847e2c1e4aa276e4b7b8e9ad7628050e61e165d49ab995407bc36677a6f3864"
+        }
+      ],
+      "UD-Q3_K_XL": [
+        {
+          "file": "Qwen3.8-27B-UD-Q3_K_XL.gguf",
+          "bytes": 13146393504,
+          "sha256": "7b20f0679da6f5c6ec7971e241630f44fe1e123e5c99bfea90c433268b355723"
+        }
+      ],
+      "UD-Q4_K_M": [
+        {
+          "file": "Qwen3.8-27B-UD-Q4_K_M.gguf",
+          "bytes": 16564259744,
+          "sha256": "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Qwen3.8-27B-UD-Q4_K_XL.gguf",
+          "bytes": 17659407264,
+          "sha256": "2a5f3565f39cf885103da591182c1266da64745737b42b452fd3e675369f1211"
+        }
+      ],
+      "UD-Q6_K_XL": [
+        {
+          "file": "Qwen3.8-27B-UD-Q6_K_XL.gguf",
+          "bytes": 25299061664,
+          "sha256": "701d8fa9ed214ab21bfc130cd2a7df19ca89bbef7713e2dfb19f3c63696aa917"
+        }
+      ]
+    }
+  },
+  "Xylolabs/Qwen3.8-27B-GSQ-RCO-GGUF": {
+    "model": "Qwen3.8 27B",
+    "revision": "d37bb734e2f0c14796565eb5460a894fea99018b",
+    "license": "apache-2.0",
+    "params": 26895998464,
+    "context": 262144,
+    "kv_bytes_per_token": 65536,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Mixed tensor types. Standard GGUF target without an MTP head. Recurrent state is extra.",
+    "weights": {
+      "IQ3_S": [
+        {
+          "file": "Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf",
+          "bytes": 11771454336,
+          "sha256": "04e935d25cd87441e40e4871313f7959b163ace684d341e87602fcb1c703efa1"
+        }
+      ],
+      "IQ3_XXS": [
+        {
+          "file": "Qwen3.8-27B-GSQ-RCO-IQ3_XXS.gguf",
+          "bytes": 10094142336,
+          "sha256": "992f61d36c5952195708c5075f8569b480a832e4c8ff09b6a4da1999f0359f45"
+        }
+      ],
+      "IQ2_S": [
+        {
+          "file": "Qwen3.8-27B-GSQ-RCO-IQ2_S.gguf",
+          "bytes": 9259367296,
+          "sha256": "3c0873e5cf1dc98536dbe79677484e5b649b52105ca8eccc25852371bf05cae8"
+        }
+      ]
+    }
+  },
+  "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF": {
+    "model": "Qwen3.8 27B",
+    "revision": "b00a77081c17303af762b6166ebfe0f07d0bfc90",
+    "license": "apache-2.0",
+    "params": 26895998464,
+    "context": 262144,
+    "kv_bytes_per_token": 65536,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Mixed tensor types. Standard GGUF target without an MTP head. Recurrent state is extra.",
+    "weights": {
+      "IQ3_S": [
+        {
+          "file": "Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf",
+          "bytes": 11771546784,
+          "sha256": "64b53b64c7aa39f20a7e54bd80582fe595b1d745624ee8a72e92508c0326d810"
+        }
+      ],
+      "IQ3_XXS": [
+        {
+          "file": "Qwen3.8-27B-GSQ-RCO-IQ3_XXS.gguf",
+          "bytes": 10094357632,
+          "sha256": "fdfcb6a29b11188956dfbfd904223588a6c1b77eb250c3e8a36e1bd269df91f7"
+        }
+      ],
+      "IQ2_S": [
+        {
+          "file": "Qwen3.8-27B-GSQ-RCO-IQ2_S.gguf",
+          "bytes": 9259510912,
+          "sha256": "16c9802111aa9ef3acde465188d6d601f8db128ee3d828ad983a5caca4135ecb"
+        }
+      ]
+    }
+  },
+  "Xylolabs/Qwen3.8-27B-GGUF": {
+    "model": "Qwen3.8 27B",
+    "revision": "29c1731143150f6c761bd992e2d254cf81a31617",
+    "license": "apache-2.0",
+    "params": 26895998464,
+    "context": 262144,
+    "kv_bytes_per_token": 65536,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Full attention cache only. Recurrent state is extra.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "Qwen3.8-27B-Q3_K_M.gguf",
+          "bytes": 13142378272,
+          "sha256": "1810fc08dafd0f473bf8cf510c36884c9d8b7dda0f39016932e5079736c1b176"
+        }
+      ],
+      "IQ3_S": [
+        {
+          "file": "Qwen3.8-27B-IQ3_S.gguf",
+          "bytes": 12040677152,
+          "sha256": "a2a0c895094bb56874cfbde27da1566e5dd0c80fd10a27a0b312f0c157fd2504"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Qwen3.8-27B-Q4_K_M.gguf",
+          "bytes": 16564258560,
+          "sha256": "2d118df2b96224c68df15fab5d3af4e3c63df6ba631cb6ded06cc5ab655c8ac8"
+        }
+      ]
+    }
+  },
+  "unsloth/Qwen3.6-35B-A3B-GGUF": {
+    "model": "Qwen3.6 35B A3B",
+    "revision": "a483e9e6cbd595906af30beda3187c2663a1118c",
+    "license": "apache-2.0",
+    "params": 34660610688,
+    "context": 262144,
+    "kv_bytes_per_token": 20480,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Mixture of experts. Budget all experts at rest and add recurrent state.",
+    "weights": {
+      "UD-IQ2_M": [
+        {
+          "file": "Qwen3.6-35B-A3B-UD-IQ2_M.gguf",
+          "bytes": 11522702304,
+          "sha256": "2be7ef1ed7e1af8b10d3829102cf9a6c2bd5ddb64d675b4ece23a60799403d43"
+        }
+      ],
+      "UD-IQ3_S": [
+        {
+          "file": "Qwen3.6-35B-A3B-UD-IQ3_S.gguf",
+          "bytes": 13676723168,
+          "sha256": "66a3ca888ce13482b40c333db2432c0ebde3a7b13754fc29f0c6f5e89703ec66"
+        }
+      ],
+      "UD-Q3_K_XL": [
+        {
+          "file": "Qwen3.6-35B-A3B-UD-Q3_K_XL.gguf",
+          "bytes": 16845511648,
+          "sha256": "a832b9689925f1bd335bbe985cdfb06c36bf2cf268f4f8f6eceafa3ceb515617"
+        }
+      ],
+      "UD-Q4_K_M": [
+        {
+          "file": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+          "bytes": 22134528992,
+          "sha256": "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
+          "bytes": 22360456160,
+          "sha256": "707a55a8a4397ecde44de0c499d3e68c1ad1d240d1da65826b4949d1043f4450"
+        }
+      ]
+    }
+  },
+  "unsloth/Qwen3.5-0.8B-GGUF": {
+    "model": "Qwen3.5 0.8B",
+    "revision": "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+    "license": "apache-2.0",
+    "params": 752393024,
+    "context": 262144,
+    "kv_bytes_per_token": 12288,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Hybrid attention. Full attention cache only. Recurrent state is extra.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "Qwen3.5-0.8B-Q3_K_M.gguf",
+          "bytes": 470167808,
+          "sha256": "c49ad509cd0a3f8584c4eff50d84202336bf9475b8a724c89f4061687c1fb510"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Qwen3.5-0.8B-Q4_K_M.gguf",
+          "bytes": 532517120,
+          "sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Qwen3.5-0.8B-UD-Q4_K_XL.gguf",
+          "bytes": 558772480,
+          "sha256": "3177ebd67afe4438374da19e690bc1b98756f7e0fea9240e1be404336156a7b5"
+        }
+      ]
+    }
+  },
+  "unsloth/Qwen3.5-2B-GGUF": {
+    "model": "Qwen3.5 2B",
+    "revision": "f6d5376be1edb4d416d56da11e5397a961aca8ae",
+    "license": "apache-2.0",
+    "params": 1881825088,
+    "context": 262144,
+    "kv_bytes_per_token": 12288,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Hybrid attention. Full attention cache only. Recurrent state is extra.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "Qwen3.5-2B-Q3_K_M.gguf",
+          "bytes": 1107149056,
+          "sha256": "8b049f98461020b7e15797e13413fc63b9b500ffa883c74618b618ecbc2bfccf"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Qwen3.5-2B-Q4_K_M.gguf",
+          "bytes": 1280835840,
+          "sha256": "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Qwen3.5-2B-UD-Q4_K_XL.gguf",
+          "bytes": 1339752704,
+          "sha256": "0af96165ea615bea39a04118d63f0b6d35908aea850ee4a51aa6151d851b8b35"
+        }
+      ]
+    }
+  },
+  "unsloth/Qwen3.5-4B-GGUF": {
+    "model": "Qwen3.5 4B",
+    "revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+    "license": "apache-2.0",
+    "params": 4205751296,
+    "context": 262144,
+    "kv_bytes_per_token": 32768,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Hybrid attention. Full attention cache only. Recurrent state is extra.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "Qwen3.5-4B-Q3_K_M.gguf",
+          "bytes": 2293388448,
+          "sha256": "d6981ab4d77ba712b48ef69d69042d75b5e39b9dce5fb5a5b054fd08e06afb95"
+        }
+      ],
+      "UD-Q3_K_XL": [
+        {
+          "file": "Qwen3.5-4B-UD-Q3_K_XL.gguf",
+          "bytes": 2436420768,
+          "sha256": "1874727e4bb6ac23fd0cd134ac6562d2759fe44f37fa68c55197b36526da4e37"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Qwen3.5-4B-Q4_K_M.gguf",
+          "bytes": 2740937888,
+          "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Qwen3.5-4B-UD-Q4_K_XL.gguf",
+          "bytes": 2912109728,
+          "sha256": "b252c5610a42ca82d20fe2a12813e9d069eed89292907e26c783eeb0bc961bc7"
+        }
+      ],
+      "Q6_K": [
+        {
+          "file": "Qwen3.5-4B-Q6_K.gguf",
+          "bytes": 3525956768,
+          "sha256": "fdedd781c9ce676ab66b018ca247ff78e8a33c98098a822c1e2d5075e7718f66"
+        }
+      ]
+    }
+  },
+  "unsloth/Qwen3.5-9B-GGUF": {
+    "model": "Qwen3.5 9B",
+    "revision": "3885219b6810b007914f3a7950a8d1b469d598a5",
+    "license": "apache-2.0",
+    "params": 8953803264,
+    "context": 262144,
+    "kv_bytes_per_token": 32768,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Hybrid attention. Full attention cache only. Recurrent state is extra.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "Qwen3.5-9B-Q3_K_M.gguf",
+          "bytes": 4673643744,
+          "sha256": "8fed90306e4f019e2bf35f3766470b7bc59ea1a9dae00f5ceb20b43cb5514393"
+        }
+      ],
+      "UD-Q3_K_XL": [
+        {
+          "file": "Qwen3.5-9B-UD-Q3_K_XL.gguf",
+          "bytes": 5053834464,
+          "sha256": "aae0879e1be99ce93f0d56217f8185a399e25ad68a8ebbc095f362706283062f"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Qwen3.5-9B-Q4_K_M.gguf",
+          "bytes": 5680522464,
+          "sha256": "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Qwen3.5-9B-UD-Q4_K_XL.gguf",
+          "bytes": 5966095584,
+          "sha256": "6f5d30666c2d8ae16a306e616d95341dcf3cc46810df84d7e6f5a7d1e4c1b293"
+        }
+      ],
+      "Q6_K": [
+        {
+          "file": "Qwen3.5-9B-Q6_K.gguf",
+          "bytes": 7458301152,
+          "sha256": "91898433cf5ce0a8f45516a4cc3e9343b6e01d052d01f684309098c66a326c59"
+        }
+      ]
+    }
+  },
+  "unsloth/Qwen3.5-27B-GGUF": {
+    "model": "Qwen3.5 27B",
+    "revision": "3221f178a6b842d04f1fb42f1c413534adcc0a6a",
+    "license": "apache-2.0",
+    "params": 26895998464,
+    "context": 262144,
+    "kv_bytes_per_token": 65536,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Hybrid attention. Full attention cache only. Recurrent state is extra.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "Qwen3.5-27B-Q3_K_M.gguf",
+          "bytes": 13505116064,
+          "sha256": "f08ce37ebe8a7130db0c198262336773976b1e374f2444f898c41117710f0bb3"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Qwen3.5-27B-Q4_K_M.gguf",
+          "bytes": 16740812704,
+          "sha256": "84b5f7f112156d63836a01a69dc3f11a6ba63b10a23b8ca7a7efaf52d5a2d806"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Qwen3.5-27B-UD-Q4_K_XL.gguf",
+          "bytes": 17621125024,
+          "sha256": "13cb6228344898afa50d963c02ae0d991ae25094eea8837db8d0e452e91c5888"
+        }
+      ]
+    }
+  },
+  "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF": {
+    "model": "Qwen3 Coder 30B A3B",
+    "revision": "b17cb02dd882d5b6ab62fc777ad2995f19668350",
+    "license": "apache-2.0",
+    "params": 30532122624,
+    "context": 262144,
+    "kv_bytes_per_token": 98304,
+    "tags": [
+      "code",
+      "chat",
+      "tools",
+      "long"
+    ],
+    "notes": "Instruction-tuned mixture of experts for code and tool use.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "Qwen3-Coder-30B-A3B-Instruct-Q3_K_M.gguf",
+          "bytes": 14711850144,
+          "sha256": "30c83da425db2324444b6a6cecaf4c410038a2ec73a78de2436879dc0316a371"
+        }
+      ],
+      "UD-Q3_K_XL": [
+        {
+          "file": "Qwen3-Coder-30B-A3B-Instruct-UD-Q3_K_XL.gguf",
+          "bytes": 13806312608,
+          "sha256": "69cd7578d77dffc0b17e34bad9ef998d08ae0e20ccceef21bad4e7eb3d8c553b"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+          "bytes": 18556689568,
+          "sha256": "fadc3e5f8d42bf7e894a785b05082e47daee4df26680389817e2093056f088ad"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf",
+          "bytes": 17665334432,
+          "sha256": "2841aa314d916434860cfb8990347528dcdfe5c350dbcb9d1461dbee88ff2533"
+        }
+      ],
+      "Q6_K": [
+        {
+          "file": "Qwen3-Coder-30B-A3B-Instruct-Q6_K.gguf",
+          "bytes": 25092535456,
+          "sha256": "100b5121d09553fb1af3b873b21fb3ec3da5c306fc5cb09bd338c48e21b10875"
+        }
+      ]
+    },
+    "focus": "coding"
+  },
+  "unsloth/Qwen3-Coder-Next-GGUF": {
+    "model": "Qwen3 Coder Next",
+    "revision": "ce09c67b53bc8739eef83fe67b2f5d293c270632",
+    "license": "apache-2.0",
+    "params": 79674391296,
+    "context": 262144,
+    "kv_bytes_per_token": 24576,
+    "tags": [
+      "code",
+      "chat",
+      "tools",
+      "long"
+    ],
+    "notes": "Hybrid mixture of experts. Full attention cache only. Recurrent state is extra.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "Qwen3-Coder-Next-Q3_K_M.gguf",
+          "bytes": 38322487328,
+          "sha256": "b12ec74934e548b3e9cb80d05660a9a6a5af1a2aec6fbf5f9e9b4a36626aee75"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Qwen3-Coder-Next-Q4_K_M.gguf",
+          "bytes": 48528320544,
+          "sha256": "9e6032d2f3b50a60f17ce8bf5a1d85c71af9b53b89c7978020ae7c660f29b090"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Qwen3-Coder-Next-UD-Q4_K_XL.gguf",
+          "bytes": 49608478720,
+          "sha256": "4bb93f0a0221ef4ff963ca9094df629c8dfdfabc3b4fdd85c1a2e4c0624fce36"
+        }
+      ]
+    },
+    "focus": "coding"
+  },
+  "unsloth/Qwen3-0.6B-GGUF": {
+    "model": "Qwen3 0.6B",
+    "revision": "50968a4468ef4233ed78cd7c3de230dd1d61a56b",
+    "license": "apache-2.0",
+    "params": 596049920,
+    "context": 40960,
+    "kv_bytes_per_token": 114688,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning"
+    ],
+    "notes": "Text-only profile. Context limit follows the GGUF metadata without further scaling.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "Qwen3-0.6B-Q3_K_M.gguf",
+          "bytes": 347127488,
+          "sha256": "30bb9f9222cf58c076277879881a24e7127a10be32076d76d8c70f8defc01f5d"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Qwen3-0.6B-Q4_K_M.gguf",
+          "bytes": 396705472,
+          "sha256": "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Qwen3-0.6B-UD-Q4_K_XL.gguf",
+          "bytes": 405372608,
+          "sha256": "ed2dd561f8aa5651cfb198be583269779e26ca6e28c40dba94fc2da4432bde2a"
+        }
+      ]
+    },
+    "bandwidth_model": true,
+    "family": "Qwen3"
+  },
+  "unsloth/Qwen3-4B-Instruct-2507-GGUF": {
+    "model": "Qwen3 4B Instruct 2507",
+    "revision": "a06e946bb6b655725eafa393f4a9745d460374c9",
+    "license": "apache-2.0",
+    "params": 4022468096,
+    "context": 262144,
+    "kv_bytes_per_token": 147456,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "long"
+    ],
+    "notes": "Text-only profile. Context limit follows the GGUF metadata without further scaling.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "Qwen3-4B-Instruct-2507-Q3_K_M.gguf",
+          "bytes": 2075618400,
+          "sha256": "9c6e0763577125a994a9bea0bbd7a737ac4498b8a6a4e0f788727553af1806c9"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+          "bytes": 2497281120,
+          "sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Qwen3-4B-Instruct-2507-UD-Q4_K_XL.gguf",
+          "bytes": 2546340960,
+          "sha256": "4bbe1f2f8ebe69fad3be8e15d69f220b06448a9dd26f82d7d81cce88ebfc39fd"
+        }
+      ]
+    },
+    "bandwidth_model": true,
+    "family": "Qwen3"
+  },
+  "unsloth/Qwen3-8B-GGUF": {
+    "model": "Qwen3 8B",
+    "revision": "a6adef130ffb23ddaf1a62fec9dced968c9bc482",
+    "license": "apache-2.0",
+    "params": 8190735360,
+    "context": 40960,
+    "kv_bytes_per_token": 147456,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning"
+    ],
+    "notes": "Text-only profile. Context limit follows the GGUF metadata without further scaling.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "Qwen3-8B-Q3_K_M.gguf",
+          "bytes": 4124161856,
+          "sha256": "4924cf38a3b3c4b27ead5ccb93e27027f9418738506ac50a24a70dfe8581a007"
+        }
+      ],
+      "UD-Q3_K_XL": [
+        {
+          "file": "Qwen3-8B-UD-Q3_K_XL.gguf",
+          "bytes": 4307052352,
+          "sha256": "2d8549afad63087f6a78af667aff4834e71fba597830c8806b4edbf5af463e79"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Qwen3-8B-Q4_K_M.gguf",
+          "bytes": 5027784512,
+          "sha256": "120307ba529eb2439d6c430d94104dabd578497bc7bfe7e322b5d9933b449bd4"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Qwen3-8B-UD-Q4_K_XL.gguf",
+          "bytes": 5135722304,
+          "sha256": "34a514d08f7449cb4a694a707aaa2eedccb7bb68290121bf5e5a569b2abe71c3"
+        }
+      ],
+      "Q6_K": [
+        {
+          "file": "Qwen3-8B-Q6_K.gguf",
+          "bytes": 6725900096,
+          "sha256": "0eaec718fdeab0f429dfa0ec481c090388811f5e63785ddb582292f4ef3c3827"
+        }
+      ]
+    },
+    "bandwidth_model": true,
+    "family": "Qwen3"
+  },
+  "unsloth/Qwen3-14B-GGUF": {
+    "model": "Qwen3 14B",
+    "revision": "a04a82c4739b3ef5fa6da7d10261db2c67dd1985",
+    "license": "apache-2.0",
+    "params": 14768307200,
+    "context": 40960,
+    "kv_bytes_per_token": 163840,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning"
+    ],
+    "notes": "Text-only profile. Context limit follows the GGUF metadata without further scaling.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "Qwen3-14B-Q3_K_M.gguf",
+          "bytes": 7321313664,
+          "sha256": "9694f1db203d5a18bea6f19a36be01b2d2c79bf9b7f8df553a4cc5cff870b47e"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Qwen3-14B-Q4_K_M.gguf",
+          "bytes": 9001753984,
+          "sha256": "5eaa0870bd81ed3b58a630a271234cfa604e43ffb3a19cd68e54a80dd9d52a66"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Qwen3-14B-UD-Q4_K_XL.gguf",
+          "bytes": 9159818624,
+          "sha256": "7f371adeaaf51dc97da927c61e6573e75e3ea33d76ec09dddb8cad00d0d5b6cb"
+        }
+      ]
+    },
+    "bandwidth_model": true,
+    "family": "Qwen3"
+  },
+  "unsloth/Qwen3-32B-GGUF": {
+    "model": "Qwen3 32B",
+    "revision": "931c84066f88693a02ab8de820cfcd066d913241",
+    "license": "apache-2.0",
+    "params": 32762123264,
+    "context": 40960,
+    "kv_bytes_per_token": 262144,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning"
+    ],
+    "notes": "Text-only profile. Context limit follows the GGUF metadata without further scaling.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "Qwen3-32B-Q3_K_M.gguf",
+          "bytes": 15971778208,
+          "sha256": "e0292684341bdb66d800f77985769d46af96089645ca3a05f1c71a7cd77d030b"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Qwen3-32B-Q4_K_M.gguf",
+          "bytes": 19762150048,
+          "sha256": "8df67573b2c23484e02ec7af295e39bed7ee774f3771d5fda2978265b59370e7"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Qwen3-32B-UD-Q4_K_XL.gguf",
+          "bytes": 20021713568,
+          "sha256": "744e6b933517e18af3c2a9885bbfee2c7b6f6a4e2d7be348551e0180aaeceac4"
+        }
+      ]
+    },
+    "bandwidth_model": true,
+    "family": "Qwen3"
+  },
+  "unsloth/gemma-3-4b-it-GGUF": {
+    "model": "Gemma 3 4B",
+    "revision": "5a3566e716d80f709ed7b79817eaf7733d2a1fce",
+    "license": "gemma",
+    "params": 3880263168,
+    "context": 131072,
+    "kv_bytes_per_token": 20480,
+    "tags": [
+      "chat",
+      "writing",
+      "long"
+    ],
+    "notes": "Text-only instruct profile. Local attention windows add memory beyond the full attention cache.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "gemma-3-4b-it-Q3_K_M.gguf",
+          "bytes": 2098459776,
+          "sha256": "cd0dc2ce517f0c2764a7a7d1274c935335fa56092bb62b39e06546fb599c382d"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "gemma-3-4b-it-Q4_K_M.gguf",
+          "bytes": 2489894016,
+          "sha256": "04a43a22e8d2003deda5acc262f68ec1005fa76c735a9962a8c77042a74a7d19"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "gemma-3-4b-it-UD-Q4_K_XL.gguf",
+          "bytes": 2544288896,
+          "sha256": "c05bd745da387bf9200ffa7070665305d886d5093638c4f8b6c3862ea26ca8aa"
+        }
+      ]
+    }
+  },
+  "unsloth/gemma-3-12b-it-GGUF": {
+    "model": "Gemma 3 12B",
+    "revision": "d15e4c7dc21dc55d56bf8549db57a71ad8a2a35d",
+    "license": "gemma",
+    "params": 11766034176,
+    "context": 131072,
+    "kv_bytes_per_token": 65536,
+    "tags": [
+      "chat",
+      "writing",
+      "long"
+    ],
+    "notes": "Text-only instruct profile. Local attention windows add memory beyond the full attention cache.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "gemma-3-12b-it-Q3_K_M.gguf",
+          "bytes": 6008818016,
+          "sha256": "d8ab409bfc66b1d48ed7d651cc1a8c56fcc9b347d03aa0ee833f5654b576a885"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "gemma-3-12b-it-Q4_K_M.gguf",
+          "bytes": 7300778336,
+          "sha256": "15b8fd9d8672cd4240c178c217ca781409291f34e353d2e913b29c7602ceb3ff"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "gemma-3-12b-it-UD-Q4_K_XL.gguf",
+          "bytes": 7432229216,
+          "sha256": "68d0b2d09575a5ad04c71c61598d1a74b63d26db89cc6e379314ade5f3beb0b3"
+        }
+      ]
+    }
+  },
+  "unsloth/gemma-4-E4B-it-GGUF": {
+    "model": "Gemma 4 E4B",
+    "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
+    "license": "apache-2.0",
+    "params": 7518069290,
+    "context": 131072,
+    "kv_bytes_per_token": null,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Text-only profile. Check local attention buffers and cache sharing before launch.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "gemma-4-E4B-it-Q3_K_M.gguf",
+          "bytes": 4058137728,
+          "sha256": "0980898d0e7d9c75cea05141bf4010393312101ef6cf5b31f8197e0de18655f4"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "gemma-4-E4B-it-Q4_K_M.gguf",
+          "bytes": 4977171584,
+          "sha256": "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "gemma-4-E4B-it-UD-Q4_K_XL.gguf",
+          "bytes": 5126306944,
+          "sha256": "3cf61de12daa015ee0f7b68e7b7c541405bf220e1e942bad8b47cab827d7df80"
+        }
+      ]
+    }
+  },
+  "unsloth/gemma-4-26B-A4B-it-GGUF": {
+    "model": "Gemma 4 26B-A4B",
+    "revision": "c099eb48e663fd284577b04978a94ffccb261841",
+    "license": "apache-2.0",
+    "params": 25233142046,
+    "context": 262144,
+    "kv_bytes_per_token": 20480,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Text-only profile. Check local attention buffers and cache sharing before launch.",
+    "weights": {
+      "UD-Q3_K_XL": [
+        {
+          "file": "gemma-4-26B-A4B-it-UD-Q3_K_XL.gguf",
+          "bytes": 12907280096,
+          "sha256": "90a918830420e6a36e01c0d219e563f1d0ca7f223dffd90ad4e02ef4f3253fde"
+        }
+      ],
+      "UD-Q4_K_M": [
+        {
+          "file": "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+          "bytes": 16947541728,
+          "sha256": "f2c28b3dc4776931ac6f879e11f203dec637ea0f14267a86ec8f6165f63f293f"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+          "bytes": 17010980576,
+          "sha256": "ef728c8e0c337fd1067b947af006e38a9ef2419e56feced4fd29b4bf0636e30c"
+        }
+      ]
+    }
+  },
+  "unsloth/gemma-4-31B-it-GGUF": {
+    "model": "Gemma 4 31B",
+    "revision": "c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
+    "license": "apache-2.0",
+    "params": 30697345596,
+    "context": 262144,
+    "kv_bytes_per_token": 81920,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Text-only profile. Check local attention buffers and cache sharing before launch.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "gemma-4-31B-it-Q3_K_M.gguf",
+          "bytes": 14736608192,
+          "sha256": "d2d7a0f9117eb1a9a4b8b68bbb53c1ce5d1f602c45b9028dc12add0d0056f4fd"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "gemma-4-31B-it-Q4_K_M.gguf",
+          "bytes": 18323733440,
+          "sha256": "38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "gemma-4-31B-it-UD-Q4_K_XL.gguf",
+          "bytes": 18822970304,
+          "sha256": "9e92cb6236044c6a9870af406029c74a76e0571c157a6f95df724dcc8c7a1575"
+        }
+      ]
+    }
+  },
+  "unsloth/gpt-oss-20b-GGUF": {
+    "model": "gpt-oss 20B",
+    "revision": "d449b42d93e1c2c7bda5312f5c25c8fb91dfa9b4",
+    "license": "apache-2.0",
+    "params": 20914757184,
+    "context": 131072,
+    "kv_bytes_per_token": 24576,
+    "tags": [
+      "code",
+      "tools",
+      "reasoning",
+      "chat",
+      "long"
+    ],
+    "notes": "Reasoning model. Use a build with Harmony chat support. Full attention cache excludes sliding windows.",
+    "weights": {
+      "Q4_K_M": [
+        {
+          "file": "gpt-oss-20b-Q4_K_M.gguf",
+          "bytes": 11624759488,
+          "sha256": "c27536640e410032865dc68781d80a08b98f8db5e93575919af8ccc0568aeb4f"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "gpt-oss-20b-UD-Q4_K_XL.gguf",
+          "bytes": 11872347328,
+          "sha256": "10fe673de12c20b74b8d670a9fdf0fd36b43b0a86ffc04daeb175c0a2b98c4f9"
+        }
+      ]
+    }
+  },
+  "unsloth/gpt-oss-120b-GGUF": {
+    "model": "gpt-oss 120B",
+    "revision": "ff1a82da6ad466e32284fa3d2b86694db3204789",
+    "license": "apache-2.0",
+    "params": 116829156672,
+    "context": 131072,
+    "kv_bytes_per_token": 36864,
+    "tags": [
+      "code",
+      "tools",
+      "reasoning",
+      "chat",
+      "long"
+    ],
+    "notes": "Reasoning model. Use a build with Harmony chat support. Full attention cache excludes sliding windows.",
+    "weights": {
+      "Q4_K_M": [
+        {
+          "file": "Q4_K_M/gpt-oss-120b-Q4_K_M-00001-of-00002.gguf",
+          "bytes": 49630904192,
+          "sha256": "b1d7474caa92717b8a7f75e3c1d1006eb40f3bd3591522e5a2b095f36b12757d"
+        },
+        {
+          "file": "Q4_K_M/gpt-oss-120b-Q4_K_M-00002-of-00002.gguf",
+          "bytes": 13137819360,
+          "sha256": "b7cc4f7dd8dfd252900d79ab462abc0ad4bf06e4bcf0e59e491b6625bfee36e6"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "UD-Q4_K_XL/gpt-oss-120b-UD-Q4_K_XL-00001-of-00002.gguf",
+          "bytes": 49866326912,
+          "sha256": "c7b59d68c889ada280736d9b82685baeb6152f4d7423a169a369bb3492b3056e"
+        },
+        {
+          "file": "UD-Q4_K_XL/gpt-oss-120b-UD-Q4_K_XL-00002-of-00002.gguf",
+          "bytes": 13149984480,
+          "sha256": "7c77ca781792a28565c311ace40620ef7fb1cf67d123db347aa34f30ff48ad16"
+        }
+      ]
+    }
+  },
+  "bartowski/Llama-3.2-3B-Instruct-GGUF": {
+    "model": "Llama 3.2 3B Instruct",
+    "revision": "5ab33fa94d1d04e903623ae72c95d1696f09f9e8",
+    "license": "llama3.2",
+    "params": 3212749888,
+    "context": 131072,
+    "kv_bytes_per_token": 114688,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "long"
+    ],
+    "notes": "Review the Llama community license. Text-only instruction model.",
+    "weights": {
+      "Q3_K_L": [
+        {
+          "file": "Llama-3.2-3B-Instruct-Q3_K_L.gguf",
+          "bytes": 1815347744,
+          "sha256": "38b11486260d779d1a81876f4c66ea2fd52e52f16d5a2044d992acf6532bfb07"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+          "bytes": 2019377696,
+          "sha256": "6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff"
+        }
+      ],
+      "Q6_K": [
+        {
+          "file": "Llama-3.2-3B-Instruct-Q6_K.gguf",
+          "bytes": 2643853856,
+          "sha256": "1771887c15fc3d327cfee6fd593553b2126e88834bf48eae50e709d3f70dd998"
+        }
+      ]
+    },
+    "bandwidth_model": true
+  },
+  "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF": {
+    "model": "Llama 3.1 8B Instruct",
+    "revision": "bf5b95e96dac0462e2a09145ec66cae9a3f12067",
+    "license": "llama3.1",
+    "params": 8030261312,
+    "context": 131072,
+    "kv_bytes_per_token": 131072,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "long"
+    ],
+    "notes": "Review the Llama community license. Text-only instruction model.",
+    "weights": {
+      "Q3_K_L": [
+        {
+          "file": "Meta-Llama-3.1-8B-Instruct-Q3_K_L.gguf",
+          "bytes": 4321961376,
+          "sha256": "81ec07b5cee309925d9720dddc8376be14df5b82bbec2ff359f2adc017fa0efc"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+          "bytes": 4920739232,
+          "sha256": "7b064f5842bf9532c91456deda288a1b672397a54fa729aa665952863033557c"
+        }
+      ],
+      "Q6_K": [
+        {
+          "file": "Meta-Llama-3.1-8B-Instruct-Q6_K.gguf",
+          "bytes": 6596011424,
+          "sha256": "33981adf6bae52c503fb5c24f72539010632f7ed290a56c1315a8cd50adca587"
+        }
+      ]
+    },
+    "bandwidth_model": true
+  },
+  "unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF": {
+    "model": "Mistral Small 3.2 24B",
+    "revision": "b750ec2299225e492f1bd27cab88a0a595fa848f",
+    "license": "apache-2.0",
+    "params": 23572403200,
+    "context": 131072,
+    "kv_bytes_per_token": 163840,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "long"
+    ],
+    "notes": "Text-only instruct profile. Use the bundled chat template for tools.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "Mistral-Small-3.2-24B-Instruct-2506-Q3_K_M.gguf",
+          "bytes": 11474095648,
+          "sha256": "830d8937494e80e64b0ab03ed69a7f29b80dbe5c4d0656517be6620f231a3fdd"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf",
+          "bytes": 14333922848,
+          "sha256": "a3cc56310807ed0d145eaf9f018ccda9ae7ad8edb41ec870aa2454b0d4700b3c"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Mistral-Small-3.2-24B-Instruct-2506-UD-Q4_K_XL.gguf",
+          "bytes": 14548880928,
+          "sha256": "bcf82c1d4963f91d744d202efeee0724c0987625cd97a737ea2af68b49f141cf"
+        }
+      ]
+    },
+    "bandwidth_model": true
+  },
+  "unsloth/DeepSeek-R1-Distill-Qwen-7B-GGUF": {
+    "model": "DeepSeek R1 Distill Qwen 7B",
+    "revision": "097680e4eed7a83b3df6b0bb5e5134099cadf1b0",
+    "license": "apache-2.0",
+    "params": 7615616512,
+    "context": 131072,
+    "kv_bytes_per_token": 57344,
+    "tags": [
+      "reasoning",
+      "chat",
+      "code",
+      "long"
+    ],
+    "notes": "Reasoning distillation. Budget output space for intermediate reasoning.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "DeepSeek-R1-Distill-Qwen-7B-Q3_K_M.gguf",
+          "bytes": 3808390880,
+          "sha256": "0931f946c6f439a3b5cc0226f39dce14c092c2ee4386be98f12ca6305cef7ec7"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
+          "bytes": 4683073248,
+          "sha256": "78272d8d32084548bd450394a560eb2d70de8232ab96a725769b1f9171235c1c"
+        }
+      ]
+    },
+    "bandwidth_model": true
+  },
+  "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF": {
+    "model": "DeepSeek R1 0528 Qwen3 8B",
+    "revision": "eb48357c179d34dbf515983f798dfb8752a0f261",
+    "license": "mit",
+    "params": 8190735360,
+    "context": 131072,
+    "kv_bytes_per_token": 147456,
+    "tags": [
+      "reasoning",
+      "chat",
+      "code",
+      "long"
+    ],
+    "notes": "Reasoning distillation. Budget output space for intermediate reasoning.",
+    "weights": {
+      "Q3_K_M": [
+        {
+          "file": "DeepSeek-R1-0528-Qwen3-8B-Q3_K_M.gguf",
+          "bytes": 4124162560,
+          "sha256": "750c8e88c22ab8ef5f1acb6bb0eb10dc186a64b83c4e67dfe4d06a30a6fc8121"
+        }
+      ],
+      "Q4_K_M": [
+        {
+          "file": "DeepSeek-R1-0528-Qwen3-8B-Q4_K_M.gguf",
+          "bytes": 5027785216,
+          "sha256": "a86349a4180c4e6bb43f874c29c404fa2be3f90b15509bd6d86f697dba724ec1"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "DeepSeek-R1-0528-Qwen3-8B-UD-Q4_K_XL.gguf",
+          "bytes": 5122746880,
+          "sha256": "d52981546abfe5777437f9cd6e5562c850bc0b288e651297f711cec442737f5c"
+        }
+      ]
+    },
+    "bandwidth_model": true
+  }
+}
