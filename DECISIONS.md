@@ -416,3 +416,6 @@ CLI and TUI share the parser in `serve.py`. The detached wrapper reads its argum
 
 ## 2026-12-28 — Verify the command owns its listener
 Another process can claim a free port during model loading. Check the launched process and its workers after connecting. Fail if ownership cannot be verified. Leave model health checks to the API client.
+
+## 2026-12-28 — Load guidance by task
+Keep `AGENTS.md` as a short index. Each skill works when copied with its references. Contributors search only relevant plan and decision entries so ordinary launches avoid loading project history.

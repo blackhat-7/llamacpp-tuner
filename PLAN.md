@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Reduce agent context.** Root guide and launch skill fell from 2,479 to 627 tokens with o200k_base. Verified an isolated launch and stop.
+
 - [x] **Make the first run easy to follow.** Verified the short README, two terminal GIFs, usage and design guides, agent instructions, command examples and local links.
 
 - [x] **Review lct independently for users and agents.** Reproduced launch, setup, editing and streaming failures in isolated copies. Verified a clean wheel, two live CPU servers and all four checks.

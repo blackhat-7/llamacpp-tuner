@@ -161,4 +161,4 @@ for edits and [server tests](../tests/test_servers.py) for process identity.
 [Command tests](../tests/test_command.py) run a CPU-only child and cover port races and shutdown.
 Test rejected flags, missing files, unrelated log lines and interrupted requests when relevant.
 
-Run `uv run pytest`, `uv run ruff check .`, `uv run ruff format --check .` and `uv run pyright`.
+Run the [repository checks](../CONTRIBUTING.md).

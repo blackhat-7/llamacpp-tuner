@@ -60,11 +60,11 @@ lct checks that the process owns the listening port. Send a request to verify th
 
 ## For AI agents
 
-In a clone, point your agent to the [run guide](skills/run-local-model/SKILL.md). For use in other projects, copy the [whole folder](skills/run-local-model/) into your agent's skills directory.
+In a clone, try this prompt with the [run guide](skills/run-local-model/SKILL.md).
 
-> Read `skills/run-local-model/SKILL.md`. Check my profiles, downloaded models and running servers. Use a free loopback port for a small local chat model. Leave existing servers alone. Verify one reply and give me the URL, model ID and stop command.
+> Use `skills/run-local-model/SKILL.md` to start a small chat model on a free local port. Verify one reply and give me the URL, model ID and stop command.
 
-Agents can inspect state with `lct profiles --json`, `lct models --json` and `lct ps --json`. [See the output fields](docs/usage.md#inspect-state-from-a-script).
+For other projects, copy the [skill folder](skills/run-local-model/) into your agent's skills directory. Scripts can use [JSON output](docs/usage.md#inspect-state-from-a-script).
 
 ## Guides
 
