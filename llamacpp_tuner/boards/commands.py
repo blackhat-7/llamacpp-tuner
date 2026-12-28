@@ -10,6 +10,7 @@ import click
 
 from ..cache import board_database
 from .install import install
+from .ranking import DEFAULT_REPLY_TOKENS
 
 
 def _gpu(
@@ -34,17 +35,43 @@ def _display(answer: dict) -> None:
     from rich.text import Text
 
     console = Console(highlight=False, markup=False)
+    q = answer["query"]
     console.print(
-        f"{answer['verdict'].upper()}   {answer['reason']}", style="bold green"
+        f"{answer['verdict'].upper()}   {answer['reason']}",
+        style="bold green" if answer["pick"] else "bold",
     )
+    if answer["suggested_context"]:
+        console.print(
+            f"Retry with --context {answer['suggested_context']} to keep the reply budget."
+        )
+    else:
+        console.print(
+            f"Per agent · {q['context']:,} input + {q['reply_tokens']:,} reply"
+            f" = {answer['window']:,} tokens"
+        )
     if answer["pick"]:
-        console.print("Candidate · " + answer["pick"], style="bold")
+        console.print("Build · " + answer["pick"], style="bold")
+    elif answer["shortlist"]:
+        trials = {
+            row["id"]: row["trial_reason"]
+            for row in answer["rows"]
+            if row["trial_reason"]
+        }
+        console.print("Trials · " + str(len(answer["shortlist"])))
+        for build in answer["shortlist"]:
+            console.print(
+                "  " + build + (" · " + trials[build] if build in trials else "")
+            )
     if answer["next_test"]:
         console.print(answer["next_test"])
     table = Table(
         box=None, header_style="bold cyan", expand=True, padding=(0, 1), pad_edge=False
     )
-    for label in ("Model", "Quant", "Engine", "GiB¹", "Fit", "Evidence"):
+    show_target = bool(q["min_tps"]) or "max_queue_s" in q
+    labels = ["Model", "Quant", "Engine", "GiB¹", "Fit", "Evidence"]
+    if show_target:
+        labels.append("Target")
+    for label in labels:
         table.add_column(label, overflow="fold")
     for row in answer["rows"]:
         recipe = row["recipe"]
@@ -56,6 +83,7 @@ def _display(answer: dict) -> None:
             f"{size:.1f}" if size else "—",
             row["fit"],
             row["evidence"],
+            *([row["target"]] if show_target else []),
         )
     if answer["rows"]:
         console.print(table)
@@ -68,6 +96,26 @@ def _display(answer: dict) -> None:
         recipe = row["recipe"]
         console.print("Build · " + row["id"])
         console.print(*row["reasons"], sep="\n")
+        if traffic := row["traffic"]:
+            scope = (
+                "weights and KV"
+                if traffic["scope"] == "weights_and_cache"
+                else "KV only"
+            )
+            console.print(
+                f"One read at this target · {traffic['gbs']:.1f} GB/s ({scope})"
+            )
+            if traffic["source"]:
+                console.print(
+                    f"Reference peak · {traffic['limit']:g} GB/s", traffic["source"]
+                )
+        for study in answer["model_tests"]:
+            if recipe["model"] in study["scores"]:
+                console.print(
+                    f"Base model · {study['benchmark']} {study['scores'][recipe['model']]:g}",
+                    study["scope"],
+                    study["source"],
+                )
         console.print(recipe["repo"], recipe.get("revision") or "revision unknown")
         console.print(*recipe["files"], sep="\n")
         console.print(recipe["source"])
@@ -91,7 +139,20 @@ def _display(answer: dict) -> None:
     type=click.Choice(["coding", "chat", "documents", "writing"]),
     default="coding",
 )
-@click.option("--context", type=int, default=8192, show_default=True)
+@click.option(
+    "--context",
+    type=int,
+    default=8192,
+    show_default=True,
+    help="Occupied input tokens per agent.",
+)
+@click.option(
+    "--reply-tokens",
+    type=click.IntRange(1),
+    default=DEFAULT_REPLY_TOKENS,
+    show_default=True,
+    help="Reserve this many tokens per reply when checking fit.",
+)
 @click.option("--agents", type=int, default=1, show_default=True)
 @click.option(
     "--min-tps", type=float, default=0, help="Minimum tokens/s for each active agent."
@@ -100,7 +161,7 @@ def _display(answer: dict) -> None:
 @click.option(
     "--bandwidth-gbs",
     type=float,
-    help="Sustained GB/s for the dense weight-read scenario.",
+    help="Measured sustained GB/s for single-device traffic checks.",
 )
 @click.option("--tag", multiple=True, help="Require a capability. Repeat for more.")
 @click.option("--current", help="Exact catalog recipe ID used for comparison.")
@@ -129,6 +190,7 @@ def board(
     ram: float | None,
     task: str,
     context: int,
+    reply_tokens: int,
     agents: int,
     min_tps: float,
     max_queue_s: float | None,
@@ -169,7 +231,12 @@ def board(
         if val is not None:
             query[key] = val
     query.update(
-        task=task, context=context, agents=agents, min_tps=min_tps, tags=list(tag)
+        task=task,
+        context=context,
+        reply_tokens=reply_tokens,
+        agents=agents,
+        min_tps=min_tps,
+        tags=list(tag),
     )
     try:
         answer = results(

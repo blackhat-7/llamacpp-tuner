@@ -110,7 +110,8 @@ def test_context_load_and_typed_capabilities():
     other = recipe("b", tags=["long", "tools"])
     row, excluded = rank(other, valid, tags=["code"])["rows"]
     assert row["id"] == "a"
-    assert row["kv_gib"] == 6.25 and row["headroom_gib"] == 4.75
+    assert row["kv_gib"] == (204800 + 4096) * 2 * 16384 / 2**30 == 6.375
+    assert row["headroom_gib"] == 4.625
     assert row["fit"] == "likely" and not row["eligible"]
     assert excluded["fit"] == "excluded"
     assert rank(valid, agents=4)["rows"][0]["placement"] == "offload"
@@ -125,7 +126,7 @@ def test_device_assignment_respects_order_and_separate_bank_limits():
     )
     row = rank(split, gpus=[HELPER, GPU])["rows"][0]
     assert row["fit"] == "excluded" and row["headroom_gib"] == -1
-    assert row["per_device"][0]["headroom_gib"] == 7.75
+    assert row["per_device"][0]["headroom_gib"] == 7.625
     assert rank(split)["rows"][0]["fit"] == "excluded"
     assert rank(recipe(placement="gpu", backend="CUDA"))["rows"][0]["fit"] == "excluded"
 
@@ -298,7 +299,7 @@ def test_same_file_experiment_can_be_tested_without_claiming_fit_or_quality():
     a = recipe()
     b = recipe("b", model="a", sha256=["a"], engine="alternative", experimental=True)
     result = rank(a, b, current="a")
-    assert result["tuning_candidate"] == "b" and result["pick"] == "a"
+    assert result["tuning_candidate"] == "b" and result["pick"] is None
     assert result["verdict"] == "try" and result["shortlist"] == ["a"]
     assert result["rows"][1]["fit"] == "unknown"
     assert rank(a, dict(b, kv="Q4"), current="a")["tuning_candidate"] is None
@@ -351,11 +352,19 @@ def test_trial_order_preserves_capabilities_and_thins_duplicates():
     chat = recipe("d", tags=["chat"], focus="chat")
     options = [q3, q4, coder, chat]
     answer = rank(*options)
-    assert answer["shortlist"] == ["c", "b", "d"]
+    assert answer["shortlist"] == ["c", "b"] and answer["pick"] is None
+    assert answer["rows"][-1]["id"] == "d" and answer["rows"][-1]["fit"] == "excluded"
+    assert "tools" in answer["rows"][-1]["reasons"][0]
     assert answer["verdict"] == "try" and "No verified winner" in answer["reason"]
-    assert all("Trial order" in " ".join(row["reasons"]) for row in answer["rows"])
-    assert rank(*options, task="chat")["pick"] == "d"
-    assert rank(q3, dict(q4, size_gib=22))["pick"] == "a"
+    assert all(
+        "Trial order" in " ".join(row["reasons"])
+        for row in answer["rows"]
+        if row["fit"] == "likely"
+    )
+    chat_answer = rank(*options, task="chat")
+    assert chat_answer["shortlist"][0] == "d" and chat_answer["pick"] is None
+    only_q3 = rank(q3, dict(q4, size_gib=22))
+    assert only_q3["shortlist"] == ["a"] and only_q3["pick"] is None
 
 
 def test_tight_budget_without_runtime_buffers_is_not_confirmed():
@@ -415,4 +424,93 @@ def test_unknown_target_chain_and_wrong_mode_do_not_rank():
 def test_experimental_or_single_slot_stays_distinct_from_portable_trials():
     assert rank(recipe(experimental=True))["pick"] is None
     assert rank(recipe(max_active=1))["pick"] is None
-    assert rank(recipe(max_active=1), agents=1)["pick"] == "a"
+    single = rank(recipe(max_active=1), agents=1)
+    assert single["shortlist"] == ["a"] and single["pick"] is None
+
+
+def test_memory_constraints_are_exact_at_the_context_boundary():
+    fits = rank(recipe(), context=258048)
+    assert fits["window"] == 262144
+    row = fits["rows"][0]
+    assert row["kv_gib"] == 8 and row["headroom_gib"] == 3
+    over = rank(recipe(), context=258049)
+    assert over["rows"][0]["fit"] == "excluded" and not over["shortlist"]
+    assert over["suggested_context"] == 258048
+    assert rank(recipe(), context=258049, reply_tokens=4095)["shortlist"] == ["a"]
+
+
+def test_limit_changes_measured_match_and_keeps_unknown_as_trial():
+    a, b = recipe(), recipe("b")
+    measured = runs("a", n=2, tps=61)
+    optimistic = rank(a, b, records=measured, min_tps=60)
+    assert optimistic["verdict"] == "match" and optimistic["pick"] == "a"
+    assert optimistic["rows"][0]["target"] == "met"
+    strict = rank(a, b, records=measured, min_tps=62)
+    assert strict["pick"] is None and strict["shortlist"] == ["b"]
+    assert {r["id"]: r["target"] for r in strict["rows"]} == {
+        "a": "missed",
+        "b": "unknown",
+    }
+    missed = rank(a, records=measured, max_queue_s=1)
+    assert missed["verdict"] == "insufficient" and "queue" in missed["reason"]
+
+
+def test_even_replicated_incomparable_builds_cannot_win_by_size_or_grade():
+    a, b = recipe(), recipe("b", params_b=1000)
+    records = runs("a", n=6) + runs("b", n=6, protocol="other-grader", wall_s=10)
+    ambiguous = rank(a, b, records=records)
+    assert ambiguous["verdict"] == "try" and ambiguous["pick"] is None
+    paired = rank(a, b, records=runs("a", n=6) + runs("b", n=6, wall_s=200))
+    assert paired["pick"] == "b" and paired["verdict"] == "match"
+
+
+def test_estimate_changes_experiments_only():
+    options = [recipe(c) for c in "abcd"]
+    records = runs("a", hardware="RX 7900 XT", tps=40)
+    for c, t in zip("bcd", (80, 100, 120), strict=True):
+        records += runs(c, hardware="RX 7900 XT", tps=50)
+        records += runs(c, tps=t)
+    for minimum, hint in [(60, "above"), (70, "overlap"), (100, "below")]:
+        result = rank(*options, records=records, min_tps=minimum)
+        item = next(r for r in result["rows"] if r["id"] == "a")
+        assert item["target"] == "unknown" and item["speed_hint"] == hint
+        assert item["tps"] == [64, 96] and not item["eligible"]
+        assert result["pick"] != "a"
+        if hint == "below":
+            assert "a" not in result["shortlist"]
+
+
+@pytest.mark.parametrize("gpus", [[GPU], [{"name": "Apple M4", "vram": 24}], []])
+def test_traffic_scenario_is_never_a_speed_guarantee(gpus):
+    default = {"agents": 1, "bandwidth_gbs": 512, "ram": 24, "gpus": gpus}
+    big = recipe(bandwidth_model=True)
+    small = recipe("b", bandwidth_model=True, size_gib=3)
+    result = rank(big, small, **default)
+    assert result["shortlist"] == ["b"] and not result["pick"]
+    by_id = {r["id"]: r for r in result["rows"]}
+    assert by_id["a"]["speed_hint"] == "below" and by_id["b"]["speed_hint"] == "above"
+    assert all(r["target"] == "unknown" and r["tps"] is None for r in result["rows"])
+    assert rank(big, small, **default, min_tps=1000)["shortlist"] == []
+    # Mixture weights cannot be assumed fully read each step. KV-only pressure is useful.
+    moe = rank(recipe(), **default, min_tps=1000)
+    assert moe["rows"][0]["traffic"]["gbs"] == pytest.approx(
+        204800 * 16384 * 1000 / 1e9
+    )
+    assert moe["rows"][0]["speed_hint"] == "below" and not moe["shortlist"]
+    assert not rank(recipe(), **default)["pick"]
+
+
+def test_repetition_requires_the_same_cases_on_independent_machines():
+    records = runs("a")
+    records[1]["cases"] = {"other/1": True, "other/2": False}
+    result = rank(recipe(), records=records)
+    assert result["pick"] is None
+    assert result["rows"][0]["quality"] is None
+    assert result["rows"][0]["target"] == "unknown"
+
+
+def test_failed_tasks_do_not_become_a_memory_shortage():
+    records = runs("a", passed=0, cases={"a": False, "b": False})
+    result = rank(recipe(), records=records)
+    assert not result["pick"] and "memory" not in result["reason"]
+    assert "successful" in result["rows"][0]["reasons"][0]

@@ -1307,3 +1307,58 @@ dialog > .line:first-child {
   color: var(--rust);
   margin: 8px 0;
 }
+.trials {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(255px, 100%), 1fr));
+  gap: 0 20px;
+  margin-top: 14px;
+}
+.trials button {
+  border-top: 1px solid var(--line);
+  text-align: left;
+  padding: 9px 0;
+}
+.trials span {
+  display: block;
+  color: var(--sub);
+  font-size: 13px;
+  font-weight: 450;
+}
+.trials strong {
+  font-size: 15px;
+  color: var(--ink);
+}
+.trials .demand {
+  color: var(--mint);
+  font-size: 12px;
+}
+.trials span:first-of-type {
+  font: 12px/1.7 var(--mono);
+}
+.references {
+  border-block: 1px solid var(--line);
+  margin-block: 12px;
+  font-size: 14px;
+}
+.references h4 {
+  margin-top: 14px;
+}
+@media (max-width: 760px) {
+  #settings {
+    gap: 9px 12px;
+  }
+  .trials {
+    margin-top: 8px;
+  }
+  .trials button {
+    padding: 7px 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 8px;
+    align-items: baseline;
+  }
+  .trials span:nth-last-child(-n + 2) {
+    flex-basis: 100%;
+    font-size: 12px;
+  }
+}

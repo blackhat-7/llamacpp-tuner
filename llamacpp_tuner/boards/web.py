@@ -81,7 +81,7 @@ def board_query(request: Request) -> dict:
         page[k] = params.pop(k, "")
     query: dict = {"task": request.path_params["task"]}
     for k, v in params.items():
-        if k in ("context", "agents"):
+        if k in ("context", "reply_tokens", "agents"):
             query[k] = int(v)
         elif k in ("ram", "min_tps", "max_queue_s", "bandwidth_gbs"):
             query[k] = float(v)

@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Separate fit, trial priority and recommendation.** Reserved reply space and required matched performance evidence. Verified 1,620 configurations across nine hardware setups, four tasks, three agent counts, five depths and three rates. Checked API, terminal, CLI, web and static export.
+
 - [x] **Local model leaderboards.** Verified the board API, offline client, terminal, web, pinned install, private Reddit feed and static export. See `docs/boards.md` and `llamacpp_tuner/boards/site/board-validation.txt`. No independent winner yet.
 
 - [x] **Reduce agent context.** Root guide and launch skill fell from 2,479 to 627 tokens with o200k_base. Verified an isolated launch and stop.

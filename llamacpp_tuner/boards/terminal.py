@@ -14,9 +14,12 @@ from textual.widgets.option_list import Option
 
 from ..tui_live import ACCENT, GOOD, MUTED, NUMBER, SOFT, WARN
 from . import client
+from .ranking import DEFAULT_REPLY_TOKENS
 
 
-def _table_line(width: int, row: dict | None = None, marker: str = " ") -> Text:
+def _table_line(
+    width: int, show_target: bool, row: dict | None = None, marker: str = " "
+) -> Text:
     """Reserve room for the fit result even in a narrow SSH pane."""
     recipe = row["recipe"] if row else {}
     fields = [("Quant", 10, recipe.get("quant"), ACCENT)]
@@ -32,6 +35,16 @@ def _table_line(width: int, row: dict | None = None, marker: str = " ") -> Text:
         fields.append(("  GiB", 5, size, NUMBER))
     fit = row["fit"] if row else ""
     fields.append(("Fit", 8, fit, WARN if fit == "excluded" else SOFT))
+    if show_target and width >= 71:
+        target = row["target"] if row else ""
+        fields.append(
+            (
+                "Target",
+                7,
+                target,
+                GOOD if target == "met" else WARN if target == "missed" else SOFT,
+            )
+        )
     if width >= 65:
         fields.append(("Evidence", 10, row["evidence"] if row else "", MUTED))
     model_width = width - 2 - sum(length + 1 for _, length, _, _ in fields)
@@ -56,6 +69,15 @@ def _report(row: dict, answer: dict, runs: list[dict]) -> Text:
         style=MUTED,
     )
     text.append("Tags   " + ", ".join(recipe["tags"]) + "\n", style=MUTED)
+    if row["trial_reason"]:
+        text.append("Why test   " + row["trial_reason"] + "\n", style=SOFT)
+    if row["target"] != "not_requested":
+        text.append("Performance target   " + row["target"] + "\n", style=SOFT)
+    q = answer["query"]
+    text.append(
+        f"Per agent   {q['context']:,} input + {q['reply_tokens']:,} reply = {answer['window']:,} tokens\n",
+        style=SOFT,
+    )
     text.append(
         f"Weights   {recipe['size_gib']:.2f} GiB  ·  KV {recipe.get('kv', 'unknown')}",
         style=NUMBER,
@@ -79,6 +101,25 @@ def _report(row: dict, answer: dict, runs: list[dict]) -> Text:
             f"  ·  {row['quality']:.0%} passed  ·  {row['tasks_per_hour']:.1f} tasks/hour",
             style=NUMBER,
         )
+    if traffic := row["traffic"]:
+        scope = (
+            "weights and KV" if traffic["scope"] == "weights_and_cache" else "KV only"
+        )
+        text.append(
+            f"\nOne read at this target   {traffic['gbs']:.1f} GB/s ({scope})",
+            style=MUTED,
+        )
+        if traffic["source"]:
+            text.append(
+                f"\nReference peak   {traffic['limit']:g} GB/s · {traffic['source']}",
+                style=MUTED,
+            )
+    for study in answer["model_tests"]:
+        if recipe["model"] in study["scores"]:
+            text.append(
+                f"\nBase model   {study['benchmark']} {study['scores'][recipe['model']]:g} · {study['scope']}\n{study['source']}",
+                style=MUTED,
+            )
     for reason in row["reasons"]:
         text.append("\n" + reason, style=SOFT)
     text.append("\n\nNext test   ", style=ACCENT).append(
@@ -118,6 +159,8 @@ class BoardPane(Vertical):
         ("m", "cycle('mine')", "Machine"),
         ("t", "cycle('task')", "Workload"),
         ("x", "cycle('context')", "Context"),
+        ("b", "cycle('reply_tokens')", "Reply budget"),
+        ("u", "shorter_input", "Use shorter input"),
         ("g", "cycle('agents')", "Agents"),
         ("v", "cycle('min_tps')", "Min rate"),
         ("f", "cycle('tag')", "Required tag"),
@@ -149,11 +192,13 @@ class BoardPane(Vertical):
                 65536,
                 131072,
                 200000,
+                262144 - DEFAULT_REPLY_TOKENS,
                 262144,
                 524288,
                 1048576,
                 2048,
             ),
+            "reply_tokens": (DEFAULT_REPLY_TOKENS, 8192, 16384, 32768, 1024),
             "agents": (1, 2, 4, 8),
             "min_tps": (0, 15, 30, 60, 90),
             "tag": ("",),
@@ -197,12 +242,22 @@ class BoardPane(Vertical):
 
     def action_cycle(self, key: str) -> None:
         values = self.choices[key]
+        if key == "context" and self.filters[key] not in values:
+            # A suggested input need not coincide with one of the preset depths.
+            values = tuple(sorted((*values, self.filters[key])))
         self.filters[key] = values[(values.index(self.filters[key]) + 1) % len(values)]
         if not self.filters["mine"]:
             self.current = ""
         if not self.has_class("-expanded"):
             self.query_one(OptionList).highlighted = None
         self.redraw()
+
+    def action_shorter_input(self) -> None:
+        if context := self.answer.get("suggested_context"):
+            self.filters["context"] = context
+            if not self.has_class("-expanded"):
+                self.query_one(OptionList).highlighted = None
+            self.redraw()
 
     def action_baseline(self) -> None:
         option = self.query_one(OptionList).highlighted_option
@@ -266,19 +321,20 @@ class BoardPane(Vertical):
         scope = "all"
         if "gpus" in q:
             cards = " + ".join(g["name"] for g in q["gpus"]) or "CPU"
-            scope = cards if len(cards) + 67 <= width else "mine"
+            scope = cards if len(cards) + 85 <= width else "mine"
         title = Text()
         parts = (
             ("m", scope),
             ("t", q["task"]),
-            ("x", f"{q['context']:,} ctx"),
+            ("f", self.filters["tag"] or "any tag"),
+            ("x", f"{q['context']:,} in"),
+            ("b", f"{q['reply_tokens']:,} reply"),
             ("g", f"{q['agents']} active"),
             ("v", f"≥{q['min_tps']} t/s"),
-            ("f", self.filters["tag"] or "any tag"),
         )
         for key, value in parts:
             if title:
-                title.append("\n" if key == "g" and width < 71 else "  ")
+                title.append("\n" if key in ("x", "g") and width < 71 else "  ")
             title.append(key, style=f"bold {ACCENT}").append(" " + value, style=SOFT)
         self.query_one("#board-filters", Static).update(title)
         summary = Text().append(
@@ -287,6 +343,12 @@ class BoardPane(Vertical):
         summary.append(answer["reason"], style=MUTED)
         if answer["pick"]:
             summary.append("\n◆ " + answer["pick"], style=SOFT)
+        elif answer["shortlist"]:
+            summary.append(f"\n◇ Trials · {len(answer['shortlist'])}", style=SOFT)
+        if shorter := answer["suggested_context"]:
+            summary.append("\nu ", style=f"bold {ACCENT}").append(
+                f"Use {shorter:,} input tokens", style=SOFT
+            )
         if q.get("current"):
             summary.append("  vs " + q["current"], style=NUMBER)
             if answer["tuning_candidate"]:
@@ -305,7 +367,9 @@ class BoardPane(Vertical):
         width = self.size.width - 3  # Left and right padding and one scrollbar.
         self.show_decision(width)
         answer = self.answer
-        self.query_one("#board-columns", Static).update(_table_line(width))
+        q = answer["query"]
+        show_target = bool(q["min_tps"]) or "max_queue_s" in q
+        self.query_one("#board-columns", Static).update(_table_line(width, show_target))
         listing = self.query_one(OptionList)
         previous = listing.highlighted_option
         options = []
@@ -313,8 +377,16 @@ class BoardPane(Vertical):
         for index, row in enumerate(answer["rows"]):
             if previous and row["id"] == previous.id:
                 selected = index
-            marker = "◆" if row["id"] == answer["pick"] else " "
-            options.append(Option(_table_line(width, row, marker), id=row["id"]))
+            marker = (
+                "◆"
+                if row["id"] == answer["pick"]
+                else "◇"
+                if row["id"] in answer["shortlist"]
+                else " "
+            )
+            options.append(
+                Option(_table_line(width, show_target, row, marker), id=row["id"])
+            )
         listing.clear_options().add_options(options)
         if options:
             listing.highlighted = selected
@@ -337,15 +409,18 @@ class BoardPane(Vertical):
         )
         if self.size.width >= 57:
             text.append("  ·  " + recipe["repo"].split("/")[0], style=MUTED)
+        target = "" if row["target"] == "not_requested" else f"  target {row['target']}"
         text.append(
-            f"\n{recipe['engine']}  {recipe['size_gib']:.1f} GiB  {row['evidence']}",
+            f"\n{recipe['engine']}  {recipe['size_gib']:.1f} GiB{target}  {row['evidence']}",
             style=SOFT,
         )
         if self.size.width >= 57:
             text.append(
                 f"  ·  {recipe['method']}  ·  {', '.join(recipe['tags'])}", style=MUTED
             )
-        if row["reasons"]:
+        if row["trial_reason"]:
+            text.append("\n" + row["trial_reason"], style=MUTED)
+        elif row["reasons"]:
             text.append("\n" + row["reasons"][0], style=MUTED)
         panel.update(text)
         if self.has_class("-expanded"):

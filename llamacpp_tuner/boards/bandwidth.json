@@ -1,0 +1,38 @@
+{
+  "rtx 5090": {
+    "gbs": 1792, "vram": 32,
+    "source": "https://www.nvidia.com/en-us/geforce/news/rtx-50-series-graphics-cards-gpu-laptop-announcements/"
+  },
+  "rtx 5080": {
+    "gbs": 960, "vram": 16,
+    "source": "https://www.nvidia.com/en-us/geforce/news/rtx-50-series-graphics-cards-gpu-laptop-announcements/"
+  },
+  "rtx 5070 ti": {
+    "gbs": 896, "vram": 16,
+    "source": "https://www.nvidia.com/en-us/geforce/news/rtx-50-series-graphics-cards-gpu-laptop-announcements/"
+  },
+  "rtx 5070": {
+    "gbs": 672, "vram": 12,
+    "source": "https://www.nvidia.com/en-us/geforce/news/rtx-50-series-graphics-cards-gpu-laptop-announcements/"
+  },
+  "rtx 4090": {
+    "gbs": 1008, "vram": 24,
+    "source": "https://images.nvidia.com/aem-dam/Solutions/geforce/ada/nvidia-ada-gpu-architecture.pdf#page=30"
+  },
+  "rtx 4070": {
+    "gbs": 504, "vram": 12,
+    "source": "https://www.nvidia.com/en-us/geforce/news/rtx-50-series-graphics-cards-gpu-laptop-announcements/"
+  },
+  "rtx 3060": {
+    "gbs": 360, "vram": 12,
+    "source": "https://www.msi.com/Graphics-Card/GeForce-RTX-3060-GAMING-12G/Specification"
+  },
+  "rx 7900 xtx": {
+    "gbs": 960, "vram": 24,
+    "source": "https://www.amd.com/en/products/graphics/desktops/radeon/7000-series/amd-radeon-rx-7900xtx.html"
+  },
+  "apple m4 pro": {
+    "gbs": 273,
+    "source": "https://www.apple.com/newsroom/2024/10/apple-introduces-m4-pro-and-m4-max/"
+  }
+}

@@ -425,3 +425,9 @@ Keep `AGENTS.md` as a short index. Each skill works when copied with its referen
 - The API, terminal and browser export share one Python ranking implementation. Preserve per-task outcomes so comparison survives a snapshot. Keep unverified community claims and private submissions out of public ranks.
 - The board pins each weight set and engine separately. A quant label alone cannot establish quality. Only the bundled catalog can supply downloads. Verify every file before offering a new loopback profile.
 - Boards is the third terminal tab. The collector and web API are separate optional services. Local clients need neither for an offline recommendation. See [the methodology](docs/boards.md).
+
+## 2026-12-29: Require task evidence before recommending a local build
+
+- Reserve reply space per agent. An input filling the model window cannot generate a response. Offer a shorter input explicitly and keep the requested performance targets.
+- Keep the pick empty without measured evidence. One trusted failure can veto a claim. Positive grades require the same task and seed set on independent machines using the active devices.
+- Keep published model comparisons, traffic scenarios and speed transfers in the trial list. Each can guide a test. None can verify a quant or meet a speed requirement.

@@ -63,6 +63,8 @@ def test_offline_api_and_cli_identical(tmp_path, api, monkeypatch):
     assert live.status_code == 200
     assert live.json() == expected
     assert expected["verdict"] in {"try", "insufficient"}
+    assert expected["pick"] is None
+    assert expected["window"] == TARGET["context"] + 4096
     assert not any(row["eligible"] for row in expected["rows"])
     monkeypatch.setattr(client, "machine", lambda: HARDWARE.copy())
     cli = CliRunner().invoke(
@@ -177,6 +179,8 @@ def test_filter_and_paginate_without_promoting(api):
         "?offset=-1",
         "?limit=201",
         "?context=n",
+        "?reply_tokens=0",
+        "?reply_tokens=1.5",
         "?min_tps=NaN",
     ],
 )
@@ -192,6 +196,8 @@ def test_bad_parameters(api, args):
         b"[" * 1024,
         b" " * 66000,
         b'{"ram":Infinity}',
+        b'{"reply_tokens":true}',
+        b'{"reply_tokens":-1}',
         b'{"gpus":[{}]}',
         b'{"task":"bad"}',
         b'{"unknown":1}',
@@ -277,14 +283,126 @@ def test_cli_no_partial_match():
 def test_dashboard_link_and_filter_scope():
     from urllib.parse import unquote, urlsplit
 
-    flags = ["board", "--context", "200000", "--gpu", "RTX 4090:24", "--agents", "2"]
+    flags = [
+        "board",
+        "--context",
+        "200000",
+        "--reply-tokens",
+        "8192",
+        "--gpu",
+        "RTX 4090:24",
+        "--agents",
+        "2",
+    ]
     link = CliRunner().invoke(main, [*flags, "--link", "http://localhost:7878"])
     assert link.exit_code == 0, link.output
     state = json.loads(unquote(urlsplit(link.output.strip()).fragment))
     assert state["q"]["gpus"] == [{"name": "RTX 4090", "vram": 24}]
     assert state["q"]["context"] == 200000 and state["q"]["agents"] == 2
+    assert state["q"]["reply_tokens"] == 8192
     wrong = CliRunner().invoke(main, [*flags, "install", "muse-glimmer15"])
     assert wrong.exit_code == 2 and "after" in wrong.output
+
+
+@pytest.mark.parametrize(
+    "device", ["RTX 5090", "RX 7900 XTX", "Apple M4 Pro", "Unseen GPU", None]
+)
+def test_unmeasured_workload_keeps_performance_unknown_across_clients(api, device):
+    gpus = [{"name": device, "vram": 32}] if device else []
+    params = {
+        "gpus": json.dumps(gpus),
+        "ram": 64,
+        "context": 32768,
+        "reply_tokens": 8192,
+        "agents": 1,
+        "min_tps": 60,
+    }
+    url = "/v1/boards/coding/results"
+    expected = client.results(dict(params, gpus=gpus, task="coding"), limit=5)
+    observed = fetch(api, url, params=dict(params, limit=5))
+    assert observed.status_code == 200
+    assert observed.json() == expected
+    assert expected["window"] == 40960
+    assert expected["pick"] is None and expected["shortlist"]
+    assert all(row["target"] == "unknown" for row in expected["rows"])
+    args = [
+        "board",
+        "--ram",
+        "64",
+        "--context",
+        "32768",
+        "--reply-tokens",
+        "8192",
+        "--min-tps",
+        "60",
+        "--limit",
+        "5",
+    ]
+    if device:
+        args.extend(["--gpu", device + ":32"])
+    cli = CliRunner().invoke(main, [*args, "--json"])
+    assert cli.exit_code == 0, cli.output
+    assert json.loads(cli.output) == expected
+    output = CliRunner().invoke(main, args, terminal_width=150)
+    assert output.exit_code == 0
+    assert "32,768 input + 8,192 reply = 40,960 tokens" in output.output
+    assert "Target" in output.output and "unknown" in output.output
+    assert "Candidate ·" not in output.output
+    assert "Trials ·" in output.output
+
+
+def test_full_occupied_window_rejects_even_one_more_token(api):
+    params = {
+        "gpus": json.dumps([{"name": "RTX 5090", "vram": 32}]),
+        "ram": 64,
+        "context": 262144,
+        "min_tps": 60,
+    }
+    response = fetch(api, "/v1/boards/coding/results", params=params)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["pick"] is None and not result["shortlist"]
+    assert result["window"] == 266240
+    assert result["suggested_context"] == 258048
+    assert all(r["fit"] == "excluded" for r in result["rows"])
+    trial = CliRunner().invoke(
+        main,
+        [
+            "board",
+            "--context",
+            "262144",
+            "--gpu",
+            "RTX 5090:32",
+            "--min-tps",
+            "60",
+            "--limit",
+            "2",
+        ],
+    )
+    assert trial.exit_code == 0
+    assert "--context 258048" in trial.output
+    assert "Candidate" not in trial.output and "Trials" not in trial.output
+    cli = CliRunner().invoke(
+        main,
+        [
+            "board",
+            "--ram",
+            "64",
+            "--context",
+            "262144",
+            "--min-tps",
+            "60",
+            "--gpu",
+            "RTX 5090:32",
+            "--reply-tokens",
+            "1",
+            "--json",
+        ],
+    )
+    assert cli.exit_code == 0, cli.output
+    result = json.loads(cli.output)
+    assert result["window"] == 262145
+    assert not result["pick"] and all(r["fit"] == "excluded" for r in result["rows"])
 
 
 def test_public_export_is_self_contained_except_runtime(tmp_path, monkeypatch):

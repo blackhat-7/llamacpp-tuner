@@ -25,7 +25,14 @@ const preset = {
   "Apple M4 Pro": [48, ["Apple M4 Pro", 48]],
   "CPU only": [32],
 }
-const defaults = () => ({ task: "coding", context: 8192, agents: 1, min_tps: 0, tags: [] })
+const defaults = () => ({
+  task: "coding",
+  context: 8192,
+  reply_tokens: 4096,
+  agents: 1,
+  min_tps: 0,
+  tags: [],
+})
 let q = defaults(),
   filter = {},
   expanded = new Set(),
@@ -337,7 +344,15 @@ function controls() {
   $("jobs").innerHTML = Object.entries(jobs)
     .map(([k, t]) => `<button data-task="${k}" aria-pressed="${k === q.task}">${t}</button>`)
     .join("")
-  $("context").value = q.context
+  for (const [id, value] of [
+    ["context", q.context],
+    ["reply", q.reply_tokens],
+  ]) {
+    const select = $(id)
+    if (!Array.from(select.options).some((o) => Number(o.value) === value))
+      select.add(new Option(fmt(value), String(value)))
+    select.value = value
+  }
   $("agents").value = q.agents
   $("rate").value = q.min_tps
   $("rate").disabled = !q.gpus
@@ -410,41 +425,74 @@ async function update() {
       }
   }
 }
+function targetStatus(row) {
+  if (row.target === "not_requested") return "No target set"
+  if (row.target === "met") return "Met"
+  if (row.target === "missed") return "Missed"
+  if (row.speed_hint === "below") return "At risk"
+  return "Unverified"
+}
 function renderDecision() {
   const a = answer,
     build = recipes.get(a.pick),
     browse = !q.gpus
-  const count = a.rows.filter((r) => ["likely", "fits"].includes(r.fit)).length
-  const label = {
-    switch: "Measured upgrade",
-    keep: "Keep your setup",
-    try: "Candidate to test",
-    insufficient: "More evidence needed",
-    browse: "Explore the catalog",
-  }[a.verdict]
-  const heading = browse ? "Find your next model" : build?.model || "No confirmed fit"
+  const verified = a.rows.filter((r) => r.eligible).length
+  const count = a.rows.filter((r) => ["fits", "likely"].includes(r.fit)).length
+  const models = new Set(data.recipes.map((r) => r.model)).size
+  const over = a.window > Math.max(...data.recipes.map((r) => r.context))
+  const label = browse
+    ? "Explore the catalog"
+    : build
+      ? { switch: "Measured upgrade", keep: "Keep your setup", match: "Measured match" }[a.verdict]
+      : over
+        ? "Window limit"
+        : a.shortlist.length
+          ? "Trials only"
+          : "Requirements"
+  const atRisk =
+    !a.shortlist.length && a.rows.some((row) => row.fit === "likely" && row.speed_hint === "below")
+  const heading = browse
+    ? "Find your next model"
+    : build?.model ||
+      (over
+        ? "No room for a reply"
+        : a.shortlist.length
+          ? "No verified winner"
+          : atRisk
+            ? "Speed target at risk"
+            : "No confirmed match")
   const detail = browse
     ? "Choose a machine to check memory, compare quantizations and see what to test for " +
       jobs[q.task].toLowerCase() +
       "."
-    : (build ? variant(build) + ". " : "") + a.reason
+    : (build ? variant(build) + ". " : "") + a.reason.replace(/^No verified winner\. /, "")
   const button = build
     ? `<button data-id="${esc(build.id)}">Inspect build ↗</button>`
-    : "<button data-setup>Choose hardware →</button>"
-  const models = new Set(data.recipes.map((r) => r.model)).size
+    : a.suggested_context
+      ? `<button data-depth="${a.suggested_context}">Use ${a.suggested_context % 1024 === 0 ? a.suggested_context / 1024 + "K" : fmt(a.suggested_context)} input tokens →</button>`
+      : browse
+        ? "<button data-setup>Choose hardware →</button>"
+        : atRisk
+          ? "<button data-speed>Review speed target →</button>"
+          : a.shortlist.length > 1
+            ? "<button data-trials>Compare trials →</button>"
+            : "<button data-setup>Check hardware →</button>"
+  const statistic = browse ? models : verified || count
+  const caption = browse
+    ? "Models / builds"
+    : verified
+      ? "Verified matches / builds"
+      : "Memory candidates / builds"
+  const summary = browse
+    ? "Board order shows options to test. It cannot establish quality."
+    : a.next_test
+  const trials = !browse ? a.shortlist.filter((id) => id !== a.pick) : []
   $("decision").innerHTML =
-    `<article class="hero">${art}<div><div class="label">${label} · ${esc(jobs[q.task])}</div><h2>${esc(heading)}</h2><p>${esc(detail)}</p>${button}</div>
- <div class="stat"><div class="number">${browse ? models : count}<small> / ${a.rows.length}</small></div><div class="label">${browse ? "Models / builds" : "Potential fits / builds"}</div></div></article>
- <div class="note">${browse ? "No hardware selected. Board order suggests what to test and does not imply a quality ranking." : esc(a.next_test)} <button data-nav="guide">How it works</button></div>
- ${q.current ? `<div class="note"><strong>Baseline</strong> · <button data-id="${esc(q.current)}">${esc(title(recipes.get(q.current)))}</button>${a.tuning_candidate ? ` · Same weights <button data-id="${esc(a.tuning_candidate)}">${esc(recipes.get(a.tuning_candidate).engine)}</button>` : ""}</div>` : ""}
- ${
-   !browse && a.shortlist.some((id) => id !== a.pick)
-     ? `<div class="note"><strong>Test next</strong> · ${a.shortlist
-         .filter((id) => id !== a.pick)
-         .map((id) => `<button data-id="${esc(id)}">${esc(recipes.get(id).model)}</button>`)
-         .join(" &nbsp; / &nbsp; ")}</div>`
-     : ""
- }`
+    `<article class="hero">${art}<div><div class="label">${esc(label)} · ${esc(jobs[q.task])}</div><h2>${esc(heading)}</h2><p>${esc(detail)}</p>${button}</div>
+    <div class="stat"><div class="number">${statistic}<small> / ${a.rows.length}</small></div><div class="label">${caption}</div></div></article>
+    <div class="note"><strong>${fmt(a.window)} tokens per agent</strong> · ${esc(summary)} <button data-nav="guide">How it works</button></div>
+    ${q.current ? `<div class="note"><strong>Baseline</strong> · <button data-id="${esc(q.current)}">${esc(title(recipes.get(q.current)))}</button>${a.tuning_candidate ? ` · Same weights <button data-id="${esc(a.tuning_candidate)}">${esc(recipes.get(a.tuning_candidate).engine)}</button>` : ""}</div>` : ""}
+    ${trials.length ? `<div class="trials" role="group" aria-label="Builds to test">${trials.map((id) => `<button data-id="${esc(id)}"><strong>${esc(recipes.get(id).model)} ↗</strong><span>${esc(recipes.get(id).quant)} · ${fmt(size(rows.get(id)), 2)} GiB min</span><span>${esc(rows.get(id).trial_reason)}</span>${rows.get(id).traffic ? `<span class="demand">Traffic at target · ${traffic(rows.get(id))}</span>` : ""}</button>`).join("")}</div>` : ""}`
 }
 function visibleRows() {
   const words = $("search").value.toLowerCase().trim().split(/\s+/)
@@ -527,14 +575,14 @@ function table() {
  <td class="barcol" title="${esc(breakdown)}"><div class="track" role="img" aria-label="${esc(breakdown)}"><span class="weights" style="width:${width(r.size_gib)}"></span><span class="kvbar" style="width:${width(row.kv_gib || 0)}"></span><span class="waitbar" style="width:${width(extras(r))}"></span></div></td>
  <td class="metric" title="${esc(breakdown)}">${fmt(mem, 2)}<small> GiB</small></td>
  <td class="hide value">${fmt(r.bpw, 2)}</td>
- <td><button class="mark ${row.fit}" data-id="${r.id}">${status}</button>${!q.gpus && row.fit === "excluded" ? '<span class="minor">Excluded</span>' : ""}</td>
+ <td><button class="mark ${row.fit}" data-id="${r.id}">${status}</button>${q.gpus && row.target !== "not_requested" && (row.fit !== "excluded" || row.target === "missed") ? `<span class="minor">${targetStatus(row)}</span>` : ""}${!q.gpus && row.fit === "excluded" ? '<span class="minor">Excluded</span>' : ""}</td>
  <td class="hide"><span class="mark">${esc(row.evidence)}</span><span class="minor">${row.quality != null ? fmt(row.quality * 100) + "% solved" : row.run_ids.length ? row.run_ids.length + " runs" : "No grade"}</span></td>
  <td><div class="actions">${pin(r.id)}<button class="circle" data-id="${r.id}" aria-label="View ${esc(r.id)}">↗</button></div></td></tr>`
   }
   $("legend").innerHTML =
     `<div>${tag("Weights", "") + tag("KV cache", "cache") + tag("Known extras", "wait")}</div><span>Estimated minimum · excludes unknown buffers · scale to ${fmt(max, 2)} GiB</span>`
   $("table").innerHTML =
-    `<table aria-label="Builds for ${esc(jobs[q.task])}"><thead><tr><th>Model / file</th><th class="mobile-hide">Engine / method</th><th class="barcol">Memory</th><th class="align-right">Min GiB</th><th class="hide align-right" title="Effective bits per weight">Bits/wt</th><th>${q.gpus ? "Fit" : "Max ctx"}</th><th class="hide">Evidence</th><th class="align-right">Pin</th></tr></thead>
+    `<table aria-label="Builds for ${esc(jobs[q.task])}"><thead><tr><th>Model / file</th><th class="mobile-hide">Engine / method</th><th class="barcol">Memory</th><th class="align-right">Min GiB</th><th class="hide align-right" title="Effective bits per weight">Bits/wt</th><th>${q.gpus ? (q.min_tps || q.max_queue_s != null ? "Fit / target" : "Fit") : "Max ctx"}</th><th class="hide">Evidence</th><th class="align-right">Pin</th></tr></thead>
  <tbody>${[...groups.entries()]
    .slice(start, start + limit)
    .map(([name, items]) =>
@@ -575,9 +623,48 @@ function speed(row) {
   if (row.tps) return row.tps.map((x) => fmt(x)).join("–") + " tok/s estimated"
   return "No matched speed"
 }
-function compare() {
-  if (!answer || $("table").hasAttribute("aria-busy") || pins.length < 2) return
-  const columns = pins.map((k) => [recipes.get(k), rows.get(k)])
+function published(models) {
+  const tests = answer.model_tests.filter((s) => models.some((m) => Object.hasOwn(s.scores, m)))
+  if (!tests.length) return ""
+  return `<section class="references"><h4>Published model tests</h4>
+ <p class="note">These scores describe the original models. They cannot establish accuracy or speed for the selected files. Compare scores only within the same test.</p>
+ ${tests
+   .map(
+     (
+       study,
+     ) => `<p><strong>${esc(study.benchmark)} · ${study.lower_is_better ? "lower" : "higher"} is better</strong> · ${source(study.source)}<br>
+ ${models
+   .filter((m) => Object.hasOwn(study.scores, m))
+   .map((m) => esc(m) + " · " + fmt(study.scores[m], 3))
+   .join("<br>")}<br>
+ <span class="note">${esc(study.scope)}</span></p>`,
+   )
+   .join("")}</section>`
+}
+function traffic(row) {
+  const t = row.traffic
+  if (!t) return "—"
+  return fmt(t.gbs, 1) + " GB/s · " + (t.scope === "cache" ? "KV only" : "weights + KV")
+}
+function trafficDetails(row) {
+  const t = row.traffic
+  if (!t) return ""
+  const limit = t.limit
+    ? (t.source ? source(t.source, "Reference peak") + " · " : "User bandwidth · ") +
+      fmt(t.limit, 1) +
+      " GB/s. "
+    : ""
+  const basis =
+    t.scope === "cache"
+      ? "Only full attention cache reads are included. Weights and other costs are extra."
+      : "Includes the weight file and occupied cache."
+  return `<h4>Traffic at ${fmt(q.min_tps, 3)} tok/s per agent</h4>
+ <p>One read per token would use ${fmt(t.gbs, 1)} GB/s across ${countLabel(q.agents, "agent")}. ${basis}</p>
+ <p class="note">${limit}Actual cache reuse and kernel behavior vary. This check can flag a risk. It cannot prove a speed.</p>`
+}
+function compare(ids = pins) {
+  if (!answer || $("table").hasAttribute("aria-busy") || ids.length < 2) return
+  const columns = ids.map((k) => [recipes.get(k), rows.get(k)])
   const fields = [
     ["Model", (r) => r.model],
     ["Quant", (r) => r.quant],
@@ -596,6 +683,11 @@ function compare() {
     ["Placement", (r, x) => x.placement],
     ["Allocation", (r, x) => allocation(x)],
     ["Task speed", (r, x) => speed(x)],
+    ["Target", (r, x) => targetStatus(x)],
+    ...(columns.some(([, x]) => traffic(x) !== "—")
+      ? [["Traffic at target", (r, x) => traffic(x)]]
+      : []),
+    ["Trial rationale", (r, x) => x.trial_reason || "—"],
     ["Accuracy", (r, x) => (x.quality != null ? fmt(x.quality * 100) + "%" : "Ungraded")],
     ["Evidence", (r, x) => x.evidence],
     ...Object.entries({
@@ -609,23 +701,26 @@ function compare() {
   ]
   show(
     "Compare builds",
-    `<p class="note">${jobs[q.task]} · ${fmt(q.context)} tokens each · ${q.agents} active · ${q.min_tps} tok/s floor</p>
+    `<p class="note">${jobs[q.task]} · ${fmt(q.context)} input + ${fmt(q.reply_tokens)} reply per agent · ${q.agents} active · ${q.min_tps} tok/s floor</p>
  <div class="scroll"><table class="compare"><tbody>${fields.map(([k, fn]) => `<tr><th scope="row">${k}</th>${columns.map(([r, x]) => `<td>${esc(fn(r, x))}</td>`).join("")}</tr>`).join("")}
- <tr><th>Inspect</th>${pins.map((id) => `<td><button class="subtle" data-id="${id}">Build details ↗</button></td>`).join("")}</tr></tbody></table></div>${columns.some(([r]) => kl(r.id) != null) ? '<p class="note">Reported mean KL compares Qwen3.8 27B token probabilities with BF16 at 512 tokens. Lower is closer. No task grade or hash verification.</p>' : ""}`,
+ <tr><th>Inspect</th>${ids.map((id) => `<td><button class="subtle" data-id="${id}">Build details ↗</button></td>`).join("")}</tr></tbody></table></div>
+ ${columns.some(([, x]) => traffic(x) !== "—") ? '<p class="note">Traffic assumes one read per token. KV-only figures omit weights and other costs. This is a scenario, not measured performance.</p>' : ""}
+ ${published([...new Set(columns.map(([r]) => r.model))])}
+ ${columns.some(([r]) => kl(r.id) != null) ? '<p class="note">Reported mean KL compares Qwen3.8 27B token probabilities with BF16 at 512 tokens. Lower is closer. No task grade or hash verification.</p>' : ""}`,
   )
 }
 function depthStudy(r) {
   if (!r.kv_bytes_per_token) return ""
   const points = [...new Set([8192, 32768, 131072, 200000, q.context])]
-    .filter((n) => n <= r.context)
+    .filter((n) => n + q.reply_tokens <= r.context)
     .sort((a, b) => a - b)
   if (points.length < 2) return ""
   const fixed = r.size_gib + extras(r)
-  const kv = (n) => (r.kv_bytes_per_token * n * q.agents) / 2 ** 30
+  const kv = (n) => (r.kv_bytes_per_token * (n + q.reply_tokens) * q.agents) / 2 ** 30
   const ceiling = fixed + kv(points.at(-1))
   return `<details><summary>Memory at different depths</summary>
- <p class="note">Minimum total across devices · ${countLabel(q.agents, "agent")}. Fixed files and known buffers in green. Cache in gold. Actual allocation may be higher.</p>
- <table><thead><tr><th>Tokens each</th><th>Minimum total</th><th>GiB</th></tr></thead><tbody>${points.map((n) => `<tr><td><button class="subtle" data-depth="${n}">${fmt(n)}${q.context === n ? " ✓" : ""}</button></td><td class="timing barcol"><div class="track"><span class="weights" style="width:${(fixed * 100) / ceiling}%"></span><span class="kvbar" style="width:${(kv(n) * 100) / ceiling}%"></span></div></td><td>${fmt(fixed + kv(n), 2)}</td></tr>`).join("")}</tbody></table>
+ <p class="note">Minimum total across devices · ${countLabel(q.agents, "agent")}. ${fmt(q.reply_tokens)} tokens reserved per reply. Fixed files and known buffers in green. Cache in gold. Actual allocation may be higher.</p>
+ <table><thead><tr><th>Input each</th><th>Minimum total</th><th>GiB</th></tr></thead><tbody>${points.map((n) => `<tr><td><button class="subtle" data-depth="${n}">${fmt(n)}${q.context === n ? " ✓" : ""}</button></td><td class="timing barcol"><div class="track"><span class="weights" style="width:${(fixed * 100) / ceiling}%"></span><span class="kvbar" style="width:${(kv(n) * 100) / ceiling}%"></span></div></td><td>${fmt(fixed + kv(n), 2)}</td></tr>`).join("")}</tbody></table>
  <p class="note">Choose a depth to recalculate the board.</p></details>`
 }
 function showRecipe(id) {
@@ -651,13 +746,14 @@ function showRecipe(id) {
    ["Weights", fmt(r.size_gib, 2) + " GiB"],
    ["Effective bits / weight", fmt(r.bpw, 3)],
    [
-     "KV at " + fmt(q.context) + " × " + q.agents,
+     "KV at " + fmt(answer.window) + " × " + q.agents,
      row.kv_gib != null ? fmt(row.kv_gib, 2) + " GiB" : "Unknown",
    ],
    ["Max context", fmt(r.context)],
    ["Cache precision", r.kv],
    ["Minimum total", fmt(size(row), 2) + " GiB"],
    ["Generation", speed(row)],
+   ["Performance target", targetStatus(row)],
    ["Verified machines", row.machines],
    ["License", r.license],
    ["Build", r.build || "Unpinned runtime"],
@@ -674,7 +770,9 @@ function showRecipe(id) {
  ${row.estimate ? `<p>Estimated using ${row.estimate.controls} controls on ${esc(row.estimate.source)}. Median held-out error · ${fmt(row.estimate.median_error * 100)}%. <span class="file">${esc(row.estimate.run_ids.join(", "))}</span></p>` : ""}
  ${row.eligible ? `<p class="file">Matched runs · ${esc(row.run_ids.join(", "))}</p>` : ""}
  ${cpuProjector}${depthStudy(r)}
- ${b ? `<h4>Memory traffic scenario</h4><p class="compact">${fmt(b.read_gib, 2)} GiB per token${b.tok_s != null ? " · " + fmt(b.tok_s) + " tok/s at " + fmt(b.gbs) + " GB/s" : ""}${b.min_gbs ? " · " + fmt(b.min_gbs) + " GB/s for your speed floor" : ""}. ${esc(b.note)}</p>` : ""}
+ ${b?.tok_s != null ? `<h4>Memory traffic scenario</h4><p class="compact">${fmt(b.read_gib, 2)} GiB per token${b.tok_s != null ? " · " + fmt(b.tok_s) + " tok/s at " + fmt(b.gbs) + " GB/s" : ""}${b.min_gbs ? " · " + fmt(b.min_gbs) + " GB/s for your speed floor" : ""}. ${esc(b.note)}</p>` : ""}
+ ${trafficDetails(row)}
+ ${published([r.model])}
  <h4>Exact files</h4>
  <p class="file">${esc(r.repo)} @ ${esc(r.revision)}</p>
  ${r.files.map((file, i) => `<details><summary class="file">${esc(file)}</summary><span class="file">SHA-256 · ${esc(r.sha256?.[i] || "Not available")}</span></details>`).join("")}
@@ -686,7 +784,7 @@ function showRecipe(id) {
    )
    .join("")}
  <h4>Preview in lct</h4>
- <code>lct board install ${esc(r.id)} --snapshot ${esc(data.snapshot)}${r.engine === "llama.cpp" && q.context <= r.context ? " --save trial --context " + q.context + " --agents " + q.agents : ""}</code>
+ <code>lct board install ${esc(r.id)} --snapshot ${esc(data.snapshot)}${r.engine === "llama.cpp" && row.fit !== "excluded" && answer.window <= r.context ? " --save trial --context " + answer.window + " --agents " + q.agents : ""}</code>
  <p class="note">Use the same bundled catalog. Review the file list when prompted. ${r.engine === "llama.cpp" ? "A saved profile uses the local llama.cpp runtime." : "This downloads files only. Set up " + esc(r.engine) + " separately."}</p>
  <p class="note">Confirm the model license and engine requirements before downloading.</p>
  <h4>Evidence · ${runs.length} records</h4>
@@ -901,8 +999,8 @@ function restore() {
   const s = JSON.parse(decodeURIComponent(location.hash.slice(1)))
   if (typeof s.q !== "object" || !s.q || Array.isArray(s.q)) throw Error()
   if (!Number.isSafeInteger(s.q.context) || s.q.context <= 0) throw Error()
-  if (!Array.from($("context").options).some((o) => Number(o.value) === s.q.context))
-    $("context").add(new Option(fmt(s.q.context), String(s.q.context)))
+  if (s.q.reply_tokens === undefined) s.q.reply_tokens = defaults().reply_tokens
+  if (!Number.isSafeInteger(s.q.reply_tokens) || s.q.reply_tokens <= 0) throw Error()
   if (
     !Object.hasOwn(jobs, s.q.task) ||
     !Array.isArray(s.q.tags) ||
@@ -983,6 +1081,11 @@ function bind() {
       if ($("modal").open) $("modal").close()
       togglePin(d.pin)
     }
+    if (Object.hasOwn(d, "speed")) {
+      $("rate").focus()
+      $("rate").select()
+    }
+    if (Object.hasOwn(d, "trials")) compare(answer.shortlist)
     if (d.depth) {
       q.context = Number(d.depth)
       $("modal").close()
@@ -1036,6 +1139,7 @@ function bind() {
   $("advanced").onclick = advanced
   for (const [id, key] of [
     ["context", "context"],
+    ["reply", "reply_tokens"],
     ["agents", "agents"],
     ["rate", "min_tps"],
   ])
@@ -1070,7 +1174,7 @@ function bind() {
     tray()
     table()
   }
-  $("compare").onclick = compare
+  $("compare").onclick = () => compare()
   $("reset").onclick = reset
   $("share").onclick = share
   $("theme").onclick = () => {
@@ -1121,7 +1225,7 @@ async function start() {
       $("privacy").textContent =
         "This edition downloads a Python runtime from jsDelivr for custom comparisons. It calculates your setup in this browser."
       ;[data, initial] = await Promise.all([request("catalog"), request("defaults")])
-    } else data = await request("catalog")
+    } else data = await request("catalog", { cache: "no-cache" })
     recipes = new Map(
       data.recipes.map((r) => [
         r.id,

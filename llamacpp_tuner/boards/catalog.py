@@ -150,7 +150,11 @@ def load_catalog() -> dict:
     ]
     data = {
         "version": _SCHEMA,
-        "date": "2026-12-28",
+        "date": "2026-12-29",
+        "bandwidth": json.loads((_ROOT / "bandwidth.json").read_text(encoding="utf-8")),
+        "model_tests": json.loads(
+            (_ROOT / "model_tests.json").read_text(encoding="utf-8")
+        ),
         "recipes": recipes,
         "runs": json.loads((_ROOT / "measurements.json").read_text(encoding="utf-8")),
     }
@@ -214,6 +218,37 @@ def validate_catalog(data: dict) -> None:
             else:
                 _validate_run(row, recipes)
     _require(bool(recipes), "no recipes")
+    bandwidth = data.get("bandwidth", {})
+    _require(isinstance(bandwidth, dict), "bad bandwidth table")
+    for key, device in bandwidth.items():
+        _require(
+            _text(key) and isinstance(device, dict) and _positive(device.get("gbs")),
+            "bad device bandwidth",
+        )
+        if "vram" in device:
+            _require(_positive(device["vram"]), "bad device capacity")
+        _source(device)
+    models = {r["model"] for r in data["recipes"]}
+    tests = data.get("model_tests", [])
+    _require(isinstance(tests, list), "bad model tests")
+    for test in tests:
+        _require(
+            isinstance(test, dict)
+            and all(_text(test.get(k)) for k in ("benchmark", "task", "scope")),
+            "bad model test",
+        )
+        _source(test)
+        _require(
+            type(test.get("lower_is_better", False)) is bool, "invalid test direction"
+        )
+        scores = test.get("scores")
+        _require(
+            isinstance(scores, dict)
+            and bool(scores)
+            and scores.keys() <= models
+            and all(type(n) in (float, int) and 0 <= n <= 100 for n in scores.values()),
+            "bad model test scores",
+        )
 
 
 def _artifact(meta: dict, files: list, hashes: list) -> None:

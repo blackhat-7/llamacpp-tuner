@@ -1,0 +1,45 @@
+[
+  {
+    "task": "coding",
+    "benchmark": "Terminal-Bench 2.0",
+    "source": "https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/345d467b117d1fd5eda9b879a5988de9ae5f47a7/README.md",
+    "scope": "Qwen report. Harbor with Terminus-2, five trials, 256K window. Actual occupied input varies.",
+    "scores": {"Qwen3.5 27B": 41.6, "Gemma 4 31B": 42.9, "Gemma 4 26B-A4B": 34.2, "Qwen3.6 35B A3B": 51.5}
+  },
+  {
+    "task": "coding",
+    "benchmark": "SWE-bench Verified",
+    "source": "https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/345d467b117d1fd5eda9b879a5988de9ae5f47a7/README.md",
+    "scope": "Qwen report. Internal agent and corrected tasks with a 200K window.",
+    "scores": {"Qwen3.5 27B": 75.0, "Gemma 4 31B": 52.0, "Gemma 4 26B-A4B": 17.4, "Qwen3.6 35B A3B": 73.4}
+  },
+  {
+    "task": "chat",
+    "benchmark": "MultiChallenge",
+    "source": "https://huggingface.co/Qwen/Qwen3.5-9B/blob/c202236235762e1c871ad0ccb60c8ee5ba337b9a/README.md",
+    "scope": "Qwen report. Following instructions across multiple turns. Latency is untested.",
+    "scores": {"gpt-oss 120B": 45.3, "gpt-oss 20B": 40.1, "Qwen3.5 9B": 54.5, "Qwen3.5 4B": 49.0}
+  },
+  {
+    "task": "documents",
+    "benchmark": "LongBench v2",
+    "source": "https://huggingface.co/Qwen/Qwen3.5-9B/blob/c202236235762e1c871ad0ccb60c8ee5ba337b9a/README.md",
+    "scope": "Qwen report. Long-context reasoning across varying input lengths.",
+    "scores": {"gpt-oss 120B": 48.2, "gpt-oss 20B": 45.6, "Qwen3.5 9B": 55.2, "Qwen3.5 4B": 50.0}
+  },
+  {
+    "task": "documents",
+    "benchmark": "MRCR v2 at 128K",
+    "source": "https://huggingface.co/google/gemma-4-31B-it/blob/842da3794eaa0b77d5f08bae87a17459d91ff475/README.md",
+    "scope": "Google report. Eight-needle retrieval at 128K. Performance at other depths is unknown.",
+    "scores": {"Gemma 4 31B": 66.4, "Gemma 4 26B-A4B": 44.1, "Gemma 4 E4B": 25.4}
+  },
+  {
+    "task": "writing",
+    "benchmark": "ConStory-Bench CED",
+    "lower_is_better": true,
+    "source": "https://github.com/Picrew/ConStory-Bench/blob/3f4195adda94d977ad9bd56f58ec51eaf1a1cd93/README.md",
+    "scope": "Story consistency errors per 10,000 words. Lower is better. This measures one aspect of fiction writing.",
+    "scores": {"Qwen3 32B": 0.537, "Qwen3 4B Instruct 2507": 1.685}
+  }
+]

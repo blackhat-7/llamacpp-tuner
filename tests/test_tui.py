@@ -204,7 +204,10 @@ def test_board_search_and_scrollable_evidence(board_machine):
             assert [option.id for option in rows.options] == [
                 r["id"] for r in answer["rows"]
             ]
-            assert answer["pick"] in text(app, "#board-decision")
+            assert answer["pick"] is None and answer["shortlist"]
+            decision = text(app, "#board-decision")
+            assert answer["reason"] in decision
+            assert "◆" not in decision and "Trials" in decision
             rows.highlighted = rows.get_option_index(recipe["id"])
             await pilot.press("enter")
             info = app.query_one("#board-info")
@@ -231,6 +234,7 @@ def test_board_filters_match_the_shared_ranking(board_machine):
     query = {
         "task": "chat",
         "context": 32768,
+        "reply_tokens": 8192,
         "agents": 2,
         "min_tps": 15,
         "tags": ["chat"],
@@ -242,9 +246,17 @@ def test_board_filters_match_the_shared_ranking(board_machine):
             await pilot.press("3")
             rows = app.query_one("#board-rows", OptionList)
             await until(pilot, lambda: rows.option_count > 0)
-            await pilot.press("t", "x", "g", "v", "f")
+            await pilot.press("t", "x", "b", "g", "v", "f")
             filters = rendered(app, "#board-filters")
             assert "32,768" in filters and "≥15" in filters and "f chat" in filters
+            assert "8,192 reply" in filters
+            assert "Target" in rendered(app, "#board-columns")
+            assert "unknown" in rendered(app, "#board-rows")
+            await pilot.press("enter")
+            report = text(app, "#board-report")
+            assert "32,768 input + 8,192 reply = 40,960 tokens" in report
+            assert "Performance target   unknown" in report
+            await pilot.press("escape")
             for hardware in (board_machine, {}):
                 answer = client.results({**query, **hardware})
                 assert rows.highlighted == 0
@@ -268,6 +280,35 @@ def test_board_hardware_error_still_allows_browsing(board_machine):
             await pilot.press("m")
             assert "BROWSE" in text(app, "#board-decision")
             assert rows.option_count
+
+    asyncio.run(run())
+
+
+def test_board_shorter_input_keeps_reply_reserve_and_speed(board_machine):
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press("3")
+            rows = app.query_one("#board-rows", OptionList)
+            await until(pilot, lambda: rows.option_count > 0)
+            await pilot.press("b", "v", *("x",) * 6)
+            filters = rendered(app, "#board-filters")
+            assert "262,144 in" in filters and "8,192 reply" in filters
+            decision = rendered(app, "#board-decision")
+            assert (
+                "INSUFFICIENT" in decision and "u Use 253,952 input tokens" in decision
+            )
+            await pilot.press("u")
+            filters = rendered(app, "#board-filters")
+            assert (
+                "253,952 in" in filters
+                and "8,192 reply" in filters
+                and "≥15" in filters
+            )
+            assert "◆" not in rendered(app, "#board-rows")
+            assert "No verified winner" in rendered(app, "#board-decision")
+            await pilot.press("x")
+            assert "258,048 in" in rendered(app, "#board-filters")
 
     asyncio.run(run())
 

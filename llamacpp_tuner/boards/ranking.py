@@ -18,12 +18,19 @@ _TASKS = {
     "documents": ("long",),
     "writing": ("writing",),
 }
-_DEFAULTS = {"task": "coding", "context": 8192, "agents": 1, "min_tps": 0}
+DEFAULT_REPLY_TOKENS = 4096
+_DEFAULTS = {
+    "task": "coding",
+    "context": 8192,
+    "reply_tokens": DEFAULT_REPLY_TOKENS,
+    "agents": 1,
+    "min_tps": 0,
+}
 _METHOD = (
-    "Verified task quality and completed work come first. Untested builds are a trial list "
-    "ordered by memory fit, task tags, placement, estimates, Q4 or higher when possible, specialization, "
-    "parameter count and bits per weight. Leave 10% space when buffers are unknown. "
-    "Size cannot prove accuracy."
+    "Only repeated measurements can earn a recommendation. Trial builds match the job "
+    "and leave room for a reply. We select distinct models for matched speed estimates, "
+    "specialization, comparable publisher tests or contrasting memory needs. Q4 is a starting point. "
+    "Publisher scores describe base models only. They never verify a local build."
 )
 
 
@@ -52,9 +59,13 @@ def _query(query: dict) -> dict:
     q = {**_DEFAULTS, "tags": [], **query}
     if not isinstance(q["task"], str) or q["task"] not in _TASKS:
         raise ValueError("Choose coding, chat, documents or writing.")
-    for key in ("context", "agents"):
+    for key in ("context", "reply_tokens", "agents"):
         if type(q[key]) is not int or not 0 < q[key] < 2**31:
             raise ValueError(f"{key} must be a positive integer below 2^31.")
+    if (q["context"] + q["reply_tokens"]) * q["agents"] >= 2**31:
+        raise ValueError(
+            "Combined input and reply windows exceed the server token limit."
+        )
     for key in ("min_tps", "max_queue_s"):
         if key in q and not _number(q[key]):
             raise ValueError(f"{key} must be a nonnegative number.")
@@ -85,35 +96,52 @@ def _query(query: dict) -> dict:
 
 def _device(name: str) -> str:
     """Normalize vendor branding without conflating XT with XTX or a laptop with a desktop."""
-    return re.sub(
-        r"^(amd |nvidia )?(radeon |geforce )?", "", " ".join(name.lower().split())
-    )
+    name = " ".join(name.lower().split())
+    if re.fullmatch(r"m\d+(?: pro| max| ultra)?", name):
+        return "apple " + name
+    return re.sub(r"^(amd |nvidia )?(radeon |geforce )?", "", name)
 
 
 def _hardware(name: str) -> tuple[str, ...]:
     return tuple(_device(item) for item in name.split("+"))
 
 
+def _matched_hardware(row: dict, q: dict) -> tuple[str, ...]:
+    """Match evidence to devices the recipe would use, excluding idle cards."""
+    cards = q.get("gpus")
+    if not cards or row["fit"] == "excluded" or row["placement"] == "cpu":
+        return ()
+    if row["placement"] == "unified":
+        return (_device(cards[0]["name"]),) if len(cards) == 1 else ()
+    return tuple(
+        sorted(_device(d["name"]) for d in row["per_device"] if d["name"] != "RAM")
+    )
+
+
 def _layout(recipe: dict, q: dict) -> dict:
     """Budget one device at a time. Missing overhead makes the sum a lower bound."""
     reasons = []
     excluded = []
-    missing = set(q["tags"]) - set(recipe["tags"])
+    missing = (set(q["tags"]) | set(_TASKS[q["task"]])) - set(recipe["tags"])
     if missing:
         excluded.append(
             "Missing required capabilities: " + ", ".join(sorted(missing)) + "."
         )
     if recipe.get("pruned"):
         excluded.append("Pruned weights are outside the full-model board.")
-    if recipe.get("context") and recipe["context"] < q["context"]:
-        excluded.append(f"Model limit is {recipe['context']:,} tokens.")
+    window = q["context"] + q["reply_tokens"]
+    if recipe.get("context") and recipe["context"] < window:
+        excluded.append(
+            f"Needs {window:,} tokens per agent including the reply. "
+            f"Model limit is {recipe['context']:,} tokens."
+        )
 
     mode = recipe.get("placement", "gpu")
     cards = q.get("gpus")
     ram = q.get("ram")
     kv = recipe.get("kv_bytes_per_token")
     if kv is not None:
-        kv = kv * q["context"] * q["agents"] / _GIB
+        kv = kv * window * q["agents"] / _GIB
     else:
         reasons.append("KV memory per token is unknown.")
     overhead = recipe.get("overhead_gib")
@@ -126,25 +154,23 @@ def _layout(recipe: dict, q: dict) -> dict:
     host = recipe.get("ram_gib")
     targets = recipe.get("devices") or []
     if cards is not None:
-        if automatic:
-            if not cards:
-                mode = "cpu"
-            elif any("apple" in gpu["name"].lower() for gpu in cards):
-                mode = "unified"
-            else:
-                mode = "gpu"
-        if mode == "gpu" and not targets:
-            # A portable single-device run may use any compatible card.
-            backend = recipe["backend"].lower()
-            if backend in ("cuda", "hip", "rocm", "metal"):
-                match = {
-                    "cuda": "nvidia|geforce|rtx|gtx|tesla",
-                    "hip": "radeon|amd|rx |mi[0-9]",
-                    "rocm": "radeon|amd|rx |mi[0-9]",
-                    "metal": "apple",
-                }[backend]
-                cards = [g for g in cards if re.search(match, g["name"], re.I)]
-            cards = sorted(cards, key=lambda g: -g["vram"])[:1]
+        # Backend compatibility comes before placement, including auto and split.
+        backend = recipe["backend"].lower()
+        family = {
+            "cuda": r"^(?:nvidia|geforce|rtx|gtx|tesla|[ahbl]\d{2,3})",
+            "hip": r"^(?:radeon|amd|rx\s?\d|mi\d)",
+            "rocm": r"^(?:radeon|amd|rx\s?\d|mi\d)",
+            "metal": r"^apple ",
+        }.get(backend)
+        if family:
+            cards = [
+                g
+                for g in cards
+                if re.search(family, g["name"].lower().strip())
+                or re.search(family, _device(g["name"]))
+            ]
+        if mode in ("gpu", "auto"):
+            cards = sorted(cards, key=lambda g: -g["vram"])
         if targets:
             remaining = list(cards)
             cards = []
@@ -157,7 +183,14 @@ def _layout(recipe: dict, q: dict) -> dict:
                     break
                 cards.append(match)
                 remaining.remove(match)
-        elif mode not in ("cpu", "unified") and not cards:
+        if automatic:
+            if (backend == "cpu" or (not cards and backend == "auto")) and not targets:
+                mode = "cpu"
+            elif len(cards) == 1 and _device(cards[0]["name"]).startswith("apple "):
+                mode = "unified"
+            else:
+                mode = "gpu"
+        if (not targets and mode != "cpu" and not cards) or (mode == "cpu" and family):
             excluded.append(f"Needs a compatible {recipe['backend']} GPU.")
 
     per_device: list[dict] = []
@@ -188,6 +221,8 @@ def _layout(recipe: dict, q: dict) -> dict:
     if weight is None:
         reasons.append("File size is unconfirmed.")
     if mode in ("cpu", "unified"):
+        if mode == "cpu":
+            reasons.append("CPU sizing only. RAM capacity cannot identify a processor.")
         capacity = ram
         if mode == "unified" and cards:
             capacity = min(ram or math.inf, cards[0]["vram"])
@@ -220,7 +255,7 @@ def _layout(recipe: dict, q: dict) -> dict:
             reasons.append(
                 "Requires CPU offload or a measured layer split. Check transfer speed."
             )
-            if len(q["gpus"]) > 1:
+            if cards and len(cards) > 1:
                 reasons.append("No measured split for these cards.")
             else:
                 budget("RAM", total - gpu["vram"], ram)
@@ -350,7 +385,13 @@ def _cohorts(runs: list[dict], q: dict) -> dict:
 
 
 def _machine_count(records: list[dict]) -> int:
-    return len({r["machine"] for r in records})
+    """Repetition requires the same graded tasks and seeds, not just two host IDs."""
+    batches: dict[str, set[str]] = defaultdict(set)
+    for record in records:
+        batches[record["machine"]].update(record["cases"])
+    if len({frozenset(cases) for cases in batches.values()}) > 1:
+        return 0
+    return len(batches)
 
 
 def _rates(records: list[dict]) -> dict:
@@ -458,30 +499,32 @@ def _transfer(
 
 
 def _apply_peaks(row: dict, q: dict, runs: list[dict], failures: list[str]) -> None:
-    """Peak measurements are ordered by the run's GPUs, independent of query order."""
-    peaks = [
-        sorted(
-            zip(_hardware(r["hardware"]), r["peaks_gib"], strict=True),
-            key=lambda p: p[0],
-        )
-        for r in runs
-    ]
-    devices = list(row["per_device"])
-    for i, gpu in enumerate(sorted(q["gpus"], key=lambda g: _device(g["name"]))):
-        name = gpu["name"]
-        capacity = gpu["vram"]
+    """Apply observed peaks only on the devices selected by the layout."""
+    peaks: dict[str, float] = {}
+    for run in runs:
+        for name, peak in zip(
+            _hardware(run["hardware"]), run["peaks_gib"], strict=True
+        ):
+            # Identically named cards cannot be distinguished by physical ID.
+            peaks[name] = max(peak, peaks.get(name, 0))
+    available = list(q["gpus"])
+    if row["placement"] == "gpu":
+        available.sort(key=lambda g: -g["vram"])
+    for device in row["per_device"]:
+        name = device["name"]
+        if name == "RAM":
+            continue
         if row["placement"] == "unified":
-            name = "Shared memory"
-            capacity = min(capacity, q.get("ram", math.inf))
-        peak = max(p[i][1] for p in peaks)
+            gpu = q["gpus"][0]
+            capacity = min(gpu["vram"], q.get("ram", math.inf))
+            peak = peaks[_device(gpu["name"])]
+        else:
+            gpu = next(g for g in available if g["name"] == name)
+            available.remove(gpu)
+            capacity = gpu["vram"]
+            peak = peaks[_device(name)]
         if peak > capacity:
             failures.append(f"Observed peak exceeds {name} memory.")
-        device = next((d for d in devices if d["name"] == name), None)
-        if device is None:
-            device = {"name": name, "required_gib": 0}
-            row["per_device"].append(device)
-        else:
-            devices.remove(device)
         need = max(peak, device["required_gib"])
         device.update(
             required_gib=round(need, 3), headroom_gib=round(capacity - need, 3)
@@ -521,31 +564,38 @@ def _evidence(
             row["reasons"].append(
                 "No independently repeated run matches this workload and hardware."
             )
-        return
+        if not records:
+            return
+    else:
+        # Use the largest replicated protocol for scores, never pool task suites.
+        rates = _rates(records)
+        speeds = [r["tps"] for r in records]
+        first = [r["first_s"] for r in records if _positive(r.get("first_s"))]
+        row.update(
+            evidence="verified",
+            machines=len(rates),
+            quality=median(v[0] for v in rates.values()),
+            tasks_per_hour=median(v[1] for v in rates.values()),
+            tps=[min(speeds), max(speeds)],
+            first_s=median(first) if first else None,
+        )
 
-    rates = _rates(records)
-    # The largest repeated protocol supplies comparable task scores. No matching
-    # protocol may hide a missed speed, queue or memory limit in another one.
+    # One matching strict failure can veto a claim before independent replication.
     observations = [run for runs in protocols.values() for run in runs]
-    speeds = [r["tps"] for r in observations]
-    first = [r["first_s"] for r in records if _positive(r.get("first_s"))]
+    slowest = min(r["tps"] for r in observations)
     row.update(
-        evidence="verified",
-        machines=len(rates),
-        quality=median(v[0] for v in rates.values()),
-        tasks_per_hour=median(v[1] for v in rates.values()),
-        observed_min_tps=min(speeds),
-        tps=[min(speeds), max(speeds)],
+        observed_min_tps=slowest,
         queue_s=max(r["queue_s"] for r in observations),
-        first_s=median(first) if first else None,
         run_ids=[r["id"] for r in observations],
     )
     failures = []
-    if not row["quality"]:
-        failures.append("No successful tasks in the typical run.")
-    if min(speeds) < q["min_tps"]:
+    if row["quality"] == 0 or any(
+        not any(r["passed"] for r in runs) for runs in protocols.values()
+    ):
+        failures.append("No successful tasks in a matching workload.")
+    if slowest < q["min_tps"]:
         failures.append(
-            f"Slowest stream was {min(speeds):g} tok/s, below the requested minimum."
+            f"Slowest stream was {slowest:g} tok/s, below the requested minimum."
         )
     if row["queue_s"] > q.get("max_queue_s", math.inf):
         failures.append("Queue wait exceeded the requested limit.")
@@ -553,7 +603,7 @@ def _evidence(
     if failures:
         row["fit"] = "excluded"
         row["reasons"][:0] = failures
-    elif row["fit"] == "likely":
+    elif row["evidence"] == "verified" and row["fit"] == "likely":
         row["fit"] = "fits"
         row["eligible"] = True
 
@@ -608,30 +658,189 @@ def _wins_all_protocols(
     )
 
 
+def _target(row: dict, q: dict) -> str:
+    """Meeting a requested limit needs replicated evidence. One observed miss is useful."""
+    rate, wait = q["min_tps"], q.get("max_queue_s")
+    if not rate and wait is None:
+        return "not_requested"
+    if row["observed_min_tps"] is not None and row["observed_min_tps"] < rate:
+        return "missed"
+    if wait is not None and row["queue_s"] is not None and row["queue_s"] > wait:
+        return "missed"
+    return "met" if row["eligible"] else "unknown"
+
+
+def _traffic(row: dict, recipe: dict, q: dict, bandwidth: dict) -> dict | None:
+    """A one-read comparison at the requested rate. Never convert peak bandwidth into a speed."""
+    if (
+        not q["min_tps"]
+        or row["fit"] not in ("likely", "fits")
+        or row["placement"] not in ("gpu", "cpu", "unified")
+        or recipe.get("draft")
+        or recipe.get("draft_gib")
+        or not recipe.get("kv_bytes_per_token")
+    ):
+        return None
+    # Exact dense-file read model where supported. Otherwise show only the
+    # full attention component and avoid guessing active MoE weight traffic.
+    dense = row["bandwidth_scenario"]
+    demand = (
+        dense["min_gbs"]
+        if dense
+        else recipe["kv_bytes_per_token"]
+        * q["context"]
+        * q["agents"]
+        * q["min_tps"]
+        / 1e9
+    )
+    result = {
+        "gbs": demand,
+        "scope": "weights_and_cache" if dense else "cache",
+        "limit": None,
+        "source": None,
+    }
+    if q.get("bandwidth_gbs") and len(q.get("gpus", [])) <= 1:
+        result["limit"] = q["bandwidth_gbs"]
+    elif row["placement"] != "cpu":
+        name = (
+            row["per_device"][0]["name"]
+            if row["placement"] == "gpu"
+            else q["gpus"][0]["name"]
+        )
+        spec = bandwidth.get(_device(name))
+        capacity = max(g["vram"] for g in q["gpus"] if g["name"] == name)
+        if spec and abs(spec.get("vram", capacity) - capacity) < 0.5:
+            result.update(limit=spec["gbs"], source=spec["source"])
+    return result
+
+
+def _speed_hint(row: dict, minimum: float) -> str | None:
+    """Use forecasts to prioritize tests, never as a measured pass or failure."""
+    if not minimum or row["target"] != "unknown" or row["fit"] != "likely":
+        return None
+    if row["estimate"]:
+        low, high = row["estimate"]["tps"]
+        if high < minimum:
+            return "below"
+        return "overlap" if low < minimum else "above"
+    traffic = row["traffic"]
+    if traffic and traffic["limit"]:
+        if traffic["gbs"] > traffic["limit"]:
+            return "below"
+        if not traffic["source"] and traffic["scope"] == "weights_and_cache":
+            return "above"
+    return None
+
+
 def _order(row: dict, recipe: dict, q: dict) -> tuple:
-    """A test shortlist is ordered by feasibility and task coverage, never a proxy IQ."""
+    """Hardware feasibility and measurements first. Remaining rows are experiments."""
     task = q["task"]
-    tags = set(recipe["tags"])
-    relevance = len(set(_TASKS[task]) & tags)
-    # For unknown quality this is explicitly a test order. Start from Q4+
-    # when available, then vary capacity and precision at the chosen context.
-    bits = recipe.get("bits") or 0
-    capacity = recipe.get("params_b") or 0
+    bits = recipe.get("bits")
     return (
         {"fits": 0, "likely": 1, "unknown": 2, "excluded": 3}[row["fit"]],
         -(row["quality"] or 0),
         (row["first_s"] or math.inf)
         if task == "chat"
         else -(row["tasks_per_hour"] or 0),
-        -relevance,
-        row["placement"] == "offload",
+        {"above": 0, "overlap": 1, None: 2, "below": 3}[row["speed_hint"]],
         not row["estimate"],
-        bits < 4,
         recipe.get("focus") != task,
-        -capacity,
-        -(recipe.get("bpw") or bits),
+        row["placement"] == "offload",
+        bits != 4,
+        (bits or 0) < 4,
+        recipe["model"],
+        abs(bits - 4) if bits else math.inf,
+        recipe.get("size_gib") or math.inf,
         recipe["id"],
     )
+
+
+def _trials(
+    rows: list[dict], recipes: dict, q: dict, model_tests: list[dict]
+) -> list[str]:
+    """Choose tests, never mix publisher scores into graded or speed results."""
+    choices: dict[str, dict] = {}
+    for row in rows:
+        if row["fit"] in ("likely", "fits") and row["speed_hint"] != "below":
+            choices.setdefault(recipes[row["id"]]["model"], row)
+    selected = []
+
+    def add(model: str, reason: str) -> None:
+        if len(selected) < 3 and model in choices:
+            row = choices.pop(model)
+            row["trial_reason"] = reason
+            selected.append(row["id"])
+
+    for model, row in list(choices.items()):
+        if row["eligible"]:
+            add(model, "Repeated measurements on matching hardware.")
+        elif row["estimate"]:
+            add(model, "Speed estimated from comparable runs.")
+        elif row["speed_hint"] == "above":
+            add(model, "Within the bandwidth scenario. Test actual speed.")
+        elif recipes[row["id"]].get("focus") == q["task"]:
+            add(model, f"Specialized for {q['task']}.")
+
+    # A common test is a reason to compare two models. Its units and harness
+    # belong only to this one source, never to other reports or exact files.
+    comparable = []
+    for study in model_tests:
+        scores = study["scores"]
+        peers = [name for name in choices if name in scores]
+        if len(peers) >= 2:
+            peers.sort(
+                key=lambda model: scores[model],
+                reverse=not study.get("lower_is_better"),
+            )
+            comparable.append(peers)
+    for position in (0, 1):
+        for peers in comparable:
+            model = peers[position]
+            add(model, "Compare published model tests.")
+    # With no comparable test data, sample a spread of feasible footprints
+    # rather than equating model size or nominal precision with task quality.
+    if len(choices) == 1:
+        add(next(iter(choices)), "Fits the estimated memory budget.")
+    elif choices and len(selected) < 3:
+        by_size = sorted(
+            choices,
+            key=lambda m: recipes[choices[m]["id"]]["size_gib"] + choices[m]["kv_gib"],
+        )
+        add(by_size[len(by_size) // 2], "Middle memory budget.")
+        add(by_size[0], "Lower memory budget.")
+        add(by_size[-1], "Upper memory budget.")
+    return selected
+
+
+def _smaller_input(recipes: dict, q: dict) -> int | None:
+    """Offer a shorter input only when the same workload has a plausible memory fit."""
+    best = 0
+    for r in recipes.values():
+        room = (r.get("context") or 0) - q["reply_tokens"]
+        if (
+            best < room < q["context"]
+            and _layout(r, dict(q, context=room))["fit"] == "likely"
+        ):
+            best = room
+    return best or None
+
+
+def _next_test(q: dict, alternative: str | None) -> str:
+    load = (
+        " Add a cold request during generation and include queue delays."
+        if q["agents"] > 1
+        else " Compare cold and cached turns."
+    )
+    test = {
+        "coding": "Grade completed code changes, including tool calls and failures.",
+        "chat": "Measure first visible text and full answer time on the same conversations.",
+        "documents": "Check retrieval and citations at different positions in the document.",
+        "writing": "Compare blind writing samples in the same language and genre.",
+    }[q["task"]]
+    next_test = f"{test} Use {q['context']:,} input tokens and temperature 1.{load}"
+    if alternative:
+        next_test = f"Test {alternative} against {q['current']} with the same weights and KV precision. Check peak memory. {next_test}"
+    return next_test
 
 
 def recommend(catalog: dict, query: dict) -> dict:
@@ -645,12 +854,15 @@ def recommend(catalog: dict, query: dict) -> dict:
     for run in catalog["runs"]:
         history[run["recipe_id"]].append(run)
     layouts = {i: _layout(recipe, q) for i, recipe in recipes.items()}
-    hardware = tuple(sorted(_device(g["name"]) for g in q.get("gpus", [])))
+    hardware = {i: _matched_hardware(row, q) for i, row in layouts.items()}
     options = defaultdict(dict)
     replicated = {}
     for key, records in sorted(_cohorts(catalog["runs"], q).items()):
         identifier, devices, protocol, placement = key
-        if devices == hardware and placement == layouts[identifier]["placement"]:
+        if (
+            devices == hardware[identifier]
+            and placement == layouts[identifier]["placement"]
+        ):
             options[identifier][protocol] = records
         if _machine_count(records) >= 2:
             replicated[key] = records
@@ -658,32 +870,42 @@ def recommend(catalog: dict, query: dict) -> dict:
         recipe = recipes[identifier]
         _evidence(row, q, options[identifier], history[identifier])
         row["bandwidth_scenario"] = _bandwidth(recipe, row, q)
-        if row["evidence"] == "verified":
-            continue
-        if row["fit"] in ("likely", "unknown"):
+        row["target"] = _target(row, q)
+        row["trial_reason"] = None
+        if not row["eligible"] and row["fit"] == "likely":
             row["reasons"].append(
-                "Trial order uses capability tags, Q4+ when available, model size and precision. Quality is untested."
+                "Trial order reflects the task and available memory. Quality is unverified."
             )
-        if row["fit"] == "likely" and row["placement"] == "gpu":
-            transfer = _transfer(recipe, hardware, replicated, recipes)
-            if transfer:
-                row.update(evidence="estimated", tps=transfer["tps"], estimate=transfer)
-                row["reasons"].append(
-                    "Decode range from paired GPUs. The speed floor is unverified."
+            if row["observed_min_tps"] is None:
+                transfer = (
+                    _transfer(recipe, hardware[identifier], replicated, recipes)
+                    if row["placement"] == "gpu"
+                    else None
                 )
+                if transfer:
+                    row.update(
+                        evidence="estimated", tps=transfer["tps"], estimate=transfer
+                    )
+                    row["reasons"].append(
+                        "Decode range from paired GPUs, subject to measurement error."
+                    )
+        row["traffic"] = _traffic(row, recipe, q, catalog.get("bandwidth", {}))
+        row["speed_hint"] = _speed_hint(row, q["min_tps"])
+        if row["speed_hint"] == "below":
+            risk = f"The estimated range falls below {q['min_tps']:g} tok/s."
+            if not row["estimate"] and (traffic := row["traffic"]):
+                risk = f"At {q['min_tps']:g} tok/s the one-read scenario needs {traffic['gbs']:.1f} GB/s, above {traffic['limit']:g} GB/s."
+            row["reasons"].insert(
+                0, risk + " Test actual speed before relying on this setup."
+            )
     rows = sorted(layouts.values(), key=lambda row: _order(row, recipes[row["id"]], q))
-
-    candidates = [r for r in rows if r["fit"] in ("fits", "likely")]
     eligible = [r for r in rows if r["eligible"]]
-    shortlist = []
-    seen = set()
-    for row in candidates:
-        model = recipes[row["id"]]["model"]
-        if model not in seen:
-            shortlist.append(row["id"])
-            seen.add(model)
-        if len(shortlist) == 3:
-            break
+    references = [
+        test for test in catalog.get("model_tests", []) if test["task"] == q["task"]
+    ]
+    shortlist = _trials(rows, recipes, q, references)
+    trial_order = {name: i for i, name in enumerate(shortlist)}
+    rows.sort(key=lambda r: (not r["eligible"], trial_order.get(r["id"], 3)))
     alternative = None
     if current and "gpus" in q:
         reference = recipes[current]
@@ -703,19 +925,15 @@ def recommend(catalog: dict, query: dict) -> dict:
     result = {
         "query": q,
         "method": _METHOD,
+        "model_tests": references,
+        "window": q["context"] + q["reply_tokens"],
+        "suggested_context": None,
         "rows": rows,
         "shortlist": shortlist,
         "tuning_candidate": alternative,
         "pick": None,
     }
-    load = (
-        " Add a cold request during generation and include queue delays."
-        if q["agents"] > 1
-        else " Compare cold and cached turns."
-    )
-    next_test = f"Repeat graded {q['task']} tasks at {q['context']:,} occupied tokens and temperature 1.{load}"
-    if alternative:
-        next_test = f"Test {alternative} against {current} with the same weights and KV precision. Check peak memory. {next_test}"
+    next_test = _next_test(q, alternative)
     if "gpus" not in q:
         return dict(
             result,
@@ -723,14 +941,49 @@ def recommend(catalog: dict, query: dict) -> dict:
             reason="Choose hardware to check fit and compare runs.",
             next_test="Select your GPUs and available RAM.",
         )
+    requirements = []
+    if q["min_tps"]:
+        requirements.append(f"{q['min_tps']:g} tok/s per agent")
+    if "max_queue_s" in q:
+        requirements.append(f"queue ≤ {q['max_queue_s']:g} s")
+    target = " and ".join(requirements)
     if not shortlist:
+        window = result["window"]
+        limit = max((r.get("context") or 0 for r in recipes.values()), default=0)
+        if limit and window > limit:
+            result["suggested_context"] = _smaller_input(recipes, q)
+            return dict(
+                result,
+                verdict="insufficient",
+                reason=f"Each agent needs {window:,} tokens ({q['context']:,} input + {q['reply_tokens']:,} reply). The largest catalog window is {limit:,}.",
+                next_test=(
+                    f"Test {target} after reducing the input."
+                    if target
+                    else "Reduce the input or reserve a smaller reply."
+                ),
+            )
+        if any(r["fit"] == "likely" and r["speed_hint"] == "below" for r in rows):
+            return dict(
+                result,
+                verdict="insufficient",
+                reason=f"No verified winner. All potential fits show a risk at {q['min_tps']:g} tok/s.",
+                next_test="Check a lighter build or test the speed assumption locally.",
+            )
+        if any(r["target"] == "missed" for r in rows):
+            return dict(
+                result,
+                verdict="insufficient",
+                reason=f"No verified winner. Measured runs missed the target ({target}).",
+                next_test=next_test,
+            )
         return dict(
             result,
             verdict="insufficient",
-            reason="No confirmed memory budget matches these requirements.",
-            next_test="Check the excluded rows and measure per-device memory at the requested depth.",
+            reason="No build clears all workload and hardware checks.",
+            next_test="Inspect the reasons for each build before changing your constraints.",
         )
-    result["pick"] = shortlist[0]
+    if len(eligible) == 1:
+        result["pick"] = eligible[0]["id"]
     if len(eligible) >= 2:
         n = len(eligible)
         first = eligible[0]["id"]
@@ -742,18 +995,28 @@ def recommend(catalog: dict, query: dict) -> dict:
                 n * (n - 1) // 2,
             )
             for r in eligible[1:]
-        ) and current in {r["id"] for r in eligible}:
+        ):
+            if current is None:
+                return dict(
+                    result,
+                    pick=first,
+                    verdict="match",
+                    reason="Leads the measured builds on paired tasks.",
+                    next_test=next_test,
+                )
             if first == current:
+                result["pick"] = current
                 return dict(
                     result,
                     verdict="keep",
                     reason="The current setup leads on paired tasks.",
                     next_test=next_test,
                 )
-            if (
+            if current in {r["id"] for r in eligible} and (
                 recipes[first]["model"] != recipes[current]["model"]
                 or first == alternative
             ):
+                result["pick"] = first
                 return dict(
                     result,
                     verdict="switch",
@@ -768,8 +1031,21 @@ def recommend(catalog: dict, query: dict) -> dict:
             reason="No verified improvement over the current setup.",
             next_test=next_test,
         )
+    if len(eligible) == 1:
+        return dict(
+            result,
+            verdict="match",
+            reason="One measured match. No evidence of superiority over other builds.",
+            next_test=next_test,
+        )
     if eligible:
-        reason = "Meets the measured constraints. No decisive paired comparison."
+        reason = (
+            "No verified winner. Multiple measured matches need a paired comparison."
+        )
     else:
-        reason = "No verified winner. Shortlist by memory and task support only."
+        reason = "No verified winner. " + (
+            f"Target unverified at {target}."
+            if target
+            else "Task quality is unverified."
+        )
     return dict(result, verdict="try", reason=reason, next_test=next_test)

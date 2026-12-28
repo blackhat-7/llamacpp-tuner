@@ -12,7 +12,7 @@ from pathlib import Path
 from .catalog import load_catalog, validate_catalog
 from .ranking import recommend as rank
 
-RULES = "1"
+RULES = "2"
 TASKS = {
     "coding": "Coding agents",
     "chat": "Chat",

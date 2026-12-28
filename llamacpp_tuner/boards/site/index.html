@@ -54,22 +54,35 @@
         <div id="settings" class="line">
           <button id="hardware" class="box" title="Change hardware">Choose hardware</button>
           <label
-            >Context
-            <select id="context" aria-label="Occupied context per agent">
+            >Input
+            <select id="context" aria-label="Occupied input tokens per agent">
               <option value="2048">2K</option>
               <option value="8192" selected>8K</option>
               <option value="32768">32K</option>
               <option value="65536">64K</option>
               <option value="131072">128K</option>
               <option value="200000">200K</option>
+              <option value="258048">252K</option>
               <option value="262144">256K</option>
               <option value="524288">512K</option>
               <option value="1048576">1M</option>
             </select></label
           >
+          <label title="Space per agent for reasoning and response"
+            >Reply
+            <select id="reply" aria-label="Reserved reply tokens per agent">
+              <option value="1024">1K</option>
+              <option value="2048">2K</option>
+              <option value="4096" selected>4K</option>
+              <option value="8192">8K</option>
+              <option value="16384">16K</option>
+              <option value="32768">32K</option>
+            </select>
+          </label>
           <label>Agents <input id="agents" type="number" min="1" max="128" value="1" /></label>
           <label
-            >Min tok/s each <input id="rate" type="number" min="0" max="100000" value="0"
+            >Min tok/s each
+            <input id="rate" type="number" step="any" min="0" max="100000" value="0"
           /></label>
           <button id="advanced" class="box">More filters</button>
         </div>
@@ -182,6 +195,11 @@
           <article>
             <h3>Where does memory go?</h3>
             <p>
+              Input is the occupied prefix. Reply reserves space for reasoning and the answer. For
+              example, 252K input and 4K reply fill a 256K window. Changing the reservation changes
+              the memory and installation budget. It never changes an observed speed.
+            </p>
+            <p>
               Weights are actual file sizes in GiB. KV is the estimated attention cache for the
               selected depth and agent count. The bars share a scale within the displayed results.
               Missing buffers, recurrent state and draft memory can increase usage. Check device
@@ -190,6 +208,19 @@
             <p>
               Two GPUs have separate limits. Unified memory shares capacity with the system. A fit
               estimate cannot prove speed.
+            </p>
+          </article>
+          <article>
+            <h3>What does the target mean?</h3>
+            <p>
+              Fit checks capacity and compatibility. Target covers the slowest stream and queue
+              time. One matching failure can rule out a build. Unknown means we lack repeated
+              measurements for your setup.
+            </p>
+            <p>
+              At risk means an estimate falls short or one read per token would exceed your measured
+              bandwidth or a device reference peak. Cache-only figures omit weights. This check
+              cannot establish actual speed.
             </p>
           </article>
           <article>
