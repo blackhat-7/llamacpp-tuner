@@ -59,15 +59,14 @@ class Request:
     server: str
     lane: int
     started: float
-    phase: str = (
-        "busy"  # prompt, thinking, answering, tool, or busy when the log does not say
-    )
+    phase: str = "busy"  # prompt, thinking, answering, tool, waiting, or unknown
     tool: str = ""
     prompt: int = 0  # prompt tokens; 0 when unknown, such as a fully cached prompt
     read: int = 0  # prompt tokens read so far
     tokens: int = 0
     rate: float = 0.0  # generated tokens per second
     seconds: float = 0.0
+    read_seconds: float | None = None
     end: str = ""  # why it stopped: stop, length, disconnect
     hit: float | None = None  # cache hit %, draft acceptance %, or experts in VRAM %
     steps: list[tuple[str, str]] = field(default_factory=list)  # (phase, tool) in order
@@ -147,6 +146,8 @@ class Monitor:
             ""  # "strata", "llama.cpp", or "pyroclast" once a line shows which
         )
         self.lanes = 1
+        self.queued: int | None = None
+        self.stats_unavailable = False
         self.active: dict[int, Request] = {}
         self.done: deque[Request] = deque(maxlen=200)
         self.served = self.prompt_tokens = self.generated = 0
@@ -155,8 +156,6 @@ class Monitor:
         self.trail: dict[int, deque[str]] = {}  # each lane's phase, one per sample
         # Pyroclast's /stats counters are cumulative; deltas give the live rate.
         self.pyroclast_total = 0
-        self.pyroclast_decoding = False
-        self.pyroclast_base = 0
         self.pyroclast_sample: float | None = None
 
     def feed(self, line: str, now: float) -> None:
@@ -237,14 +236,21 @@ class Monitor:
         request.seconds = read_seconds + write_seconds
         phase = "tool" if request.end == "tool_calls" else "answering"
         request.steps = [("prompt", ""), (phase, "")]
+        # Only the single-slot timer excludes time waiting in the queue.
+        if found[1] is None:
+            request.read_seconds = read_seconds or None
+            self.pyroclast_sample = None
         self.close(lane)
-        if found[1] is not None:
-            return
-        self.pyroclast_decoding = False
-        self.pyroclast_sample = None
 
-    def pyroclast_stats(self, stats: dict, now: float) -> None:
+    def pyroclast_stats(self, stats: dict | None, now: float) -> None:
         self.backend = "pyroclast"
+        self.stats_unavailable = stats is None
+        if stats is None:
+            self.active.clear()
+            self.queued = None
+            self.pyroclast_sample = None
+            return
+        self.queued = stats.get("queued")
         if agents := stats.get("agents"):
             self.lanes = len(agents)
             for agent in agents:
@@ -257,9 +263,15 @@ class Monitor:
                 request.prompt = agent["prompt"]
                 request.read = agent["read"]
                 request.enter(
-                    {"reading": "prompt", "writing": "answering"}.get(state, "busy")
+                    {
+                        "reading": "prompt",
+                        "writing": "answering",
+                        "waiting": "waiting",
+                    }.get(state, "busy")
                 )
-                if (
+                if state != "writing":
+                    request.rate = 0.0
+                elif (
                     self.pyroclast_sample is not None
                     and now > self.pyroclast_sample
                     and request.started < now
@@ -271,33 +283,25 @@ class Monitor:
             self.pyroclast_sample = now
             return
         total = int(stats.get("tokens_total") or 0)
-        decoding = bool(stats.get("decoding"))
-        first_sample = self.pyroclast_sample is None
+        # With one slot, /stats omits agents. Active includes requests in the
+        # queue, and the read counters are cumulative, not this prompt's size.
         request = self.active.get(0)
-        if decoding:
-            if request is None:
-                request = self.open(0, now)
-                request.enter("answering")
-                if first_sample or self.pyroclast_decoding:
-                    # Without an idle baseline, the first sample cannot count earlier tokens.
-                    self.pyroclast_base = total
-                else:
-                    self.pyroclast_base = self.pyroclast_total
-                request.rate = 0.0
-            elif (
-                self.pyroclast_decoding
-                and self.pyroclast_sample is not None
-                and now > self.pyroclast_sample
-            ):
-                request.rate = max(total - self.pyroclast_total, 0) / (
-                    now - self.pyroclast_sample
-                )
-            request.tokens = max(total - self.pyroclast_base, 0)
-        elif request is not None:
-            # The summary will add the exact finished request; do not leave a stale lane.
-            self.active.pop(0)
+        if stats.get("decoding"):
+            request = self.open(0, now)
+            if self.pyroclast_sample is not None:
+                written = max(total - self.pyroclast_total, 0)
+                request.tokens += written
+                if request.phase == "answering" and now > self.pyroclast_sample:
+                    request.rate = written / (now - self.pyroclast_sample)
+            request.enter("answering")
+        elif (stats.get("active") or 0) > (self.queued or 0):
+            if request and request.phase == "answering":
+                self.active.pop(0)
+            self.open(0, now).enter("prompt")
+        else:
+            # The summary will add the exact finished request.
+            self.active.pop(0, None)
         self.pyroclast_total = total
-        self.pyroclast_decoding = decoding
         self.pyroclast_sample = now
 
     def llama(self, event: str, lane: int, text: str, now: float) -> None:
@@ -367,7 +371,7 @@ class Live:
             self.monitors[server] = Monitor(server)
         self.monitors[server].feed(line, time.monotonic())
 
-    def pyroclast(self, server: str, stats: dict) -> None:
+    def pyroclast(self, server: str, stats: dict | None) -> None:
         if server not in self.monitors:
             self.monitors[server] = Monitor(server)
         self.monitors[server].pyroclast_stats(stats, time.monotonic())
@@ -389,7 +393,7 @@ class Live:
         for monitor in self.serving:
             monitor.sample()
         # Prompt reading has no generation speed yet, so it adds nothing.
-        generating = [r for r in self.active if r.phase != "prompt"]
+        generating = [r for r in self.active if r.phase not in ("prompt", "waiting")]
         fastest = max(generating, key=lambda r: r.rate, default=None)
         total = sum(r.rate for r in generating)
         self.peak = max(self.peak, total)

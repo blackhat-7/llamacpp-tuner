@@ -3,6 +3,7 @@
 import time
 from collections import Counter
 from dataclasses import dataclass
+from statistics import median
 
 from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.table import Table
@@ -25,7 +26,12 @@ LIVE_CSS = """
     border-top: blank $edge; border-title-color: $accent; border-title-style: bold;
 }
 #recent { width: 3fr; }
+#latency { height: auto; padding: 0 1; margin-top: 1; }
+#live-page.-compact #latency { margin-top: 0; }
 #tools { width: 1fr; margin-left: 1; }
+.-wide #tiles { border: round $edge; padding: 0 1; }
+.-wide #live-page #pulse { border: round $edge; padding: 0 1; }
+.-wide #live-page #latency { border-top: solid $edge; padding-top: 1; }
 #live-page.-narrow #live-bottom { layout: vertical; }
 #live-page.-narrow #recent, #live-page.-narrow #tools { width: 100%; margin-left: 0; }
 #live-page.-compact .tile { height: 2; }
@@ -54,6 +60,7 @@ def live_page() -> VerticalScroll:
         section("lanes", "Server slots"),
         section("pulse", "Generation · 1 second per column"),
         section("pool", "Context & saved chats"),
+        Static(id="latency"),
         Horizontal(
             section("recent", "Recent requests"),
             section("tools", "Tools & finishes"),
@@ -78,7 +85,12 @@ def draw_live(page: VerticalScroll, live: Live) -> None:
     if live.pools:
         pool.update(pool_view(live))
     page.query_one("#lanes", Static).update(lanes_view(live, now, page.size.width))
-    page.query_one("#live-bottom").display = any(m.served for m in live.serving)
+    latency = page.query_one("#latency", Static)
+    latency.display = page.query_one("#live-bottom").display = any(
+        m.served for m in live.serving
+    )
+    if latency.display:
+        latency.update(request_summary(live))
     if waiting:
         return
     for key, tile in tiles(live, now).items():
@@ -97,6 +109,7 @@ def compact(count: int | None) -> str:
 
 
 PHASES = {  # phase: colour, word
+    "waiting": (WARN, "waiting"),
     "prompt": (NUMBER, "reading"),
     "thinking": (MEDIA, "thinking"),
     "answering": (GOOD, "answering"),
@@ -171,10 +184,18 @@ def lanes_view(live: Live, now: float, width: int) -> RenderableType:
         table.add_column(ratio=1)
         table.add_column(no_wrap=True, justify="right")
     for monitor in monitors:
+        if monitor.stats_unavailable:
+            warning = Text("Stats unavailable", style=WARN)
+            if slim:
+                table.add_row(Text.assemble(warning, "  ", monitor.name))
+            else:
+                table.add_row(monitor.name, "", "", warning)
+            continue
         for lane, request in sorted(monitor.active.items()):
             name = Text.assemble((f"#{lane}  ", MUTED), (monitor.name, SOFT))
             state = Text.assemble(
-                ("● ", GOOD), (request.tool or PHASES[request.phase][1], SOFT)
+                ("◌ ", WARN) if request.phase == "waiting" else ("● ", GOOD),
+                (request.tool or PHASES[request.phase][1], SOFT),
             )
             progress = (
                 Bar(request.read / request.prompt, ACCENT, EDGE)
@@ -182,13 +203,13 @@ def lanes_view(live: Live, now: float, width: int) -> RenderableType:
                 else ""
             )
             elapsed = f"{monitor.elapsed(request, now):.0f} s"
-            if request.phase == "prompt":
+            if request.phase == "prompt" and request.prompt:
                 numbers = Text.assemble(
                     (f"{compact(request.read)}/{compact(request.prompt)}", SOFT),
                     (" tok  ", MUTED),
                     elapsed,
                 )
-            elif request.rate:
+            elif request.phase not in ("prompt", "waiting") and request.rate:
                 numbers = Text.assemble(
                     (f"{request.tokens:,}", SOFT),
                     (" tok  ", MUTED),
@@ -213,11 +234,18 @@ def lanes_view(live: Live, now: float, width: int) -> RenderableType:
                 "",
                 Text(monitor.backend, style=MUTED),
             )
+        if monitor.queued:
+            queued = Text(f"{monitor.queued} queued", style=WARN)
+            if slim:
+                table.add_row(Text.assemble(queued, "  ", monitor.name))
+            else:
+                table.add_row(Text(monitor.name, style=SOFT), queued, "", "")
     return table
 
 
 # Distinct strokes keep the slot timeline readable without relying on colour.
 PHASE_MARKS = {
+    "waiting": ("╌", WARN),
     "prompt": ("┄", ACCENT),
     "thinking": ("─", SOFT),
     "tool": ("═", ACCENT),
@@ -264,7 +292,9 @@ class Pulse:
         speed = [rate for rate, _ in list(self.live.speed)[-width:]]
         top = max(speed, default=0)
         if not top:
-            if any(r.phase == "prompt" for r in self.live.active):
+            if self.live.active and all(r.phase == "waiting" for r in self.live.active):
+                yield Text("Waiting for a generation slot.", style=MUTED)
+            elif any(r.phase == "prompt" for r in self.live.active):
                 yield Text(
                     "Reading the prompt. The chart starts with the first generated tokens.",
                     style=MUTED,
@@ -329,6 +359,59 @@ class Pulse:
             yield legend
 
 
+def duration(seconds: float, estimated: bool) -> str:
+    if not seconds:
+        return "—"
+    if seconds < 0.001:
+        return "<1ms"
+    value = f"{seconds * 1000:.0f}ms" if seconds < 1 else f"{seconds:.1f}s"
+    return ("~" if estimated else "") + value
+
+
+def elapsed_seconds(live: Live, request: Request) -> float:
+    # Pyroclast estimates write time from its rounded rate. Without a rate
+    # the summary includes only read time, which would understate the duration.
+    if (
+        live.monitors[request.server].backend == "pyroclast"
+        and request.tokens > 1
+        and not request.rate
+    ):
+        return 0
+    return request.seconds
+
+
+def request_summary(live: Live) -> Text:
+    done = live.recent(100)
+    summary = Text(f"Last {len(done)}", style=ACCENT)
+    timed = [r for r in done if elapsed_seconds(live, r)]
+    times = sorted(r.seconds for r in timed)
+    if len(times) != len(done):
+        summary.append(f"   {len(times)} timed", style=MUTED)
+    if times:
+        estimated = any(live.monitors[r.server].backend == "pyroclast" for r in timed)
+        summary.append("   median ", style=MUTED).append(
+            duration(median(times), estimated), style=SOFT
+        )
+        if len(times) > 1:
+            # Nearest rank. With fewer than 20 samples this would just be the maximum.
+            label = "p95" if len(times) >= 20 else "max"
+            tail = times[-1 - len(times) // 20]
+            summary.append(f"   {label} ", style=MUTED).append(
+                duration(tail, estimated), style=SOFT
+            )
+    outcomes = Counter(r.end for r in done if r.end not in ("", "stop", "tool_calls"))
+    for end, count in outcomes.most_common():
+        summary.append(f"   {end} {count}", style=WARN if end == "length" else BAD)
+    return summary
+
+
+HIT_LABELS = {
+    "llama.cpp": ("draft accepted", "draft"),
+    "strata": ("expert cache hit", "cache"),
+    "pyroclast": ("experts in VRAM", "VRAM"),
+}
+
+
 def recent_view(live: Live, limit: int, slim: bool = False) -> RenderableType:
     done = live.recent(limit)
     if not done:
@@ -349,8 +432,15 @@ def recent_view(live: Live, limit: int, slim: bool = False) -> RenderableType:
         table.add_column("out", justify="right", style=SOFT)
         table.add_column("time", justify="right", style=SOFT)
     table.add_column("tok/s", no_wrap=True, justify="right", style=GOOD)
-    table.add_column("hit", justify="right", style=SOFT)
+    metrics = {live.monitors[r.server].backend for r in done if r.hit is not None}
+    if metrics:
+        header = "metric"
+        if len(metrics) == 1:
+            full, short = HIT_LABELS[next(iter(metrics))]
+            header = short if slim else full
+        table.add_column(header, justify="right", style=SOFT, no_wrap=True)
     for request in done:
+        backend = live.monitors[request.server].backend
         speed = f"{request.rate:.1f}" if request.rate else "—"
         cut = request.end not in ("", "stop", "tool_calls")
         flow = steps(request)
@@ -362,11 +452,20 @@ def recent_view(live: Live, limit: int, slim: bool = False) -> RenderableType:
             else [
                 compact(request.prompt) if request.prompt else "—",
                 compact(request.tokens),
-                f"{request.seconds:.0f}s",
+                duration(elapsed_seconds(live, request), backend == "pyroclast"),
             ]
         )
-        hit = f"{request.hit:.0f}%" if request.hit is not None else "—"
-        table.add_row(*([request.server] if several else []), flow, *totals, speed, hit)
+        hit = "—"
+        if request.hit is not None:
+            label = HIT_LABELS[backend][1] + " " if len(metrics) > 1 else ""
+            hit = f"{label}{request.hit:.0f}%"
+        table.add_row(
+            *([request.server] if several else []),
+            flow,
+            *totals,
+            speed,
+            *([hit] if metrics else []),
+        )
     return table
 
 
@@ -375,7 +474,12 @@ def tools_view(live: Live) -> RenderableType:
     ends: Counter[str] = Counter()
     for monitor in live.serving:
         tools.update(monitor.tools)
-        ends.update(monitor.ends)
+        # llama.cpp logs a slot release without a finish reason.
+        if monitor.backend == "llama.cpp":
+            if monitor.served:
+                ends["released"] += monitor.served
+        else:
+            ends.update(monitor.ends)
     if not tools and not ends:
         return Text("Tool calls are counted here.", style=MUTED)
     table = Table.grid(padding=(0, 1), expand=True)
@@ -388,7 +492,8 @@ def tools_view(live: Live) -> RenderableType:
     ending = Text("\n" if tools else "")
     for end, times in ends.most_common():
         ending.append(f"{end} ", style=MUTED).append(
-            f"{times}   ", style=SOFT if end in ("stop", "tool_calls") else BAD
+            f"{times}   ",
+            style=SOFT if end in ("stop", "tool_calls", "released") else BAD,
         )
     return Group(table, ending)
 
@@ -463,7 +568,7 @@ def pool_view(live: Live) -> RenderableType:
 def tiles(live: Live, now: float) -> dict[str, Tile]:
     active = live.active
     done = live.recent(200)
-    speed = sum(r.rate for r in active if r.phase != "prompt")
+    speed = sum(r.rate for r in active if r.phase not in ("prompt", "waiting"))
     pyroclast_rates = [
         r.rate
         for r in done
@@ -481,9 +586,9 @@ def tiles(live: Live, now: float) -> dict[str, Tile]:
         sum(r.tokens / r.rate for r in timed) or 1
     )
     # Speed would mislead here: most of a long prompt is usually cached.
-    latest = next((r for r in active + done if r.prompt), None)
+    latest = next((r for r in active or done if r.prompt), None)
     largest = max((r.prompt for r in done + active), default=0)
-    lanes = sum(m.lanes for m in live.serving)
+    lanes = sum(m.lanes for m in live.serving if not m.stats_unavailable)
     busy = sum(1 for b in live.busy if b) / len(live.busy) * 100 if live.busy else 0.0
     served = sum(m.served for m in live.serving)
     took = sum(m.prompt_tokens for m in live.serving)
@@ -520,7 +625,7 @@ def tiles(live: Live, now: float) -> dict[str, Tile]:
         ),
         "flight": Tile(
             "in flight",
-            f"{len(active)}/{lanes}",
+            f"{len(active)}/{lanes}" if lanes else "—",
             SOFT if active else MUTED,
             f"busy {busy:.0f}% · {len(live.busy)}s",
         ),
@@ -545,29 +650,32 @@ def serve_activity(
     servers: dict[str, int],
     width: int,
     expanded: bool,
+    uptimes: dict[str, int],
+    *,
+    chart: bool,
 ) -> Text:
-    """Show the busiest server first and the combined generation history below it."""
+    """Lead with the busiest server. Keep last-request data distinct from live counters."""
     if not servers:
         empty = Text("○  No servers running", MUTED)
-        if width >= 67:
-            empty.append("    Enter", style=f"bold {ACCENT}").append(
-                " starts", style=SOFT
+        if expanded:
+            empty.append(
+                "\n\nChoose a profile or stack and press Enter to start.", style=SOFT
             )
-            empty.append(" the selected profile or stack", style=SOFT)
-        empty.truncate(max(width, 1), overflow="ellipsis")
         return empty
 
     active = Counter(r.server for r in live.active)
     names = sorted(servers, key=lambda n: (active[n], n in urls), reverse=True)
-    rows = []
+    rows: list[Text] = []
     shown = names[:2] if len(names) > 3 else names
     for index, name in enumerate(shown):
         url = urls.get(name, "")
         monitor = live.monitors.get(name)
         requests = list(monitor.active.values()) if monitor else []
         last = monitor.done[-1] if monitor and monitor.done else None
-        speed = sum(r.rate for r in requests if r.phase != "prompt")
-        if len(requests) > 1:
+        speed = sum(r.rate for r in requests if r.phase not in ("prompt", "waiting"))
+        if monitor and monitor.stats_unavailable:
+            colour, state = WARN, "Stats unavailable"
+        elif len(requests) > 1:
             colour, state = GOOD, f"{len(requests)} active"
         elif requests:
             colour, state = PHASES[requests[0].phase]
@@ -577,75 +685,137 @@ def serve_activity(
         else:
             colour, state = MUTED, "Idle" if monitor and monitor.backend else "Ready"
 
-        status = Text(state, style=f"bold {colour}")
-        if speed:
-            status.append(f"  {speed:.1f} t/s", style=f"bold {GOOD}")
-        elif not requests and last and last.rate:
-            status.append(f"  {last.rate:.1f} t/s last", style=SOFT)
-
+        heading = (
+            Text("●  ", GOOD)
+            if url and not (monitor and monitor.stats_unavailable)
+            else Text("◌  ", WARN)
+        )
+        heading.append(name, style=f"bold {SOFT}")
         address = (
             url if len(name) + len(url) + 5 <= width else url.removeprefix("http://")
         )
-        heading = Text("●  ", GOOD) if url else Text("◌  ", WARN)
-        heading.append(name, style=f"bold {SOFT}")
-        if index:
+        if expanded or index:
+            if heading.cell_len + len(state) + len(address) + 5 > width:
+                address = address.removeprefix("http://")
             heading.truncate(
-                max(8, width - status.cell_len - len(address) - 4), overflow="ellipsis"
+                max(8, width - len(address) - len(state) - 5), overflow="ellipsis"
             )
-            heading.append("  ").append_text(status)
+            heading.append("   " + state, style=colour)
         heading.truncate(max(8, width - len(address) - 2), overflow="ellipsis")
         if address:
             heading.pad_right(max(2, width - heading.cell_len - len(address)))
-            heading.append(address, style=SOFT)
+            heading.append(address, style=MUTED)
         rows.append(heading)
         if index:
             continue
 
-        details = Text("   ").append_text(status)
-        if expanded:
-            if monitor and monitor.served:
-                details.append(f"   ·   {monitor.served:,} served", style=MUTED)
-            rows.append(details)
-            details = Text(" ")
-        pool = live.pools.get(name)
         request = requests[0] if requests else last
-        if pool and pool.sessions and pool.context:
-            used = max(used for _, _, used in pool.sessions)
-            details.append(f"  {compact(used)}/{compact(pool.context)} ctx", style=SOFT)
-        elif request and request.prompt and len(requests) <= 1:
-            if requests and request.phase == "prompt":
-                details.append(
-                    f"  {compact(request.read)}/{compact(request.prompt)} read",
-                    style=SOFT,
-                )
-            else:
-                details.append(f"  {compact(request.prompt)} prompt", style=SOFT)
-        tokens = (
+        rate = speed if requests else last.rate if last else 0
+        output = (
             sum(r.tokens for r in requests) if requests else last.tokens if last else 0
         )
-        if tokens and details.cell_len + 12 <= width:
-            details.append(f"   {compact(tokens)} out", style=SOFT)
-        if (
-            not expanded
-            and monitor
-            and monitor.served
-            and details.cell_len + 16 <= width
-        ):
-            details.append(f"   {monitor.served:,} served", style=MUTED)
-        if details.plain.strip():
-            rows.append(details)
+        queue = monitor.queued if monitor else None
+        if not expanded:
+            status = Text("   " + state, style=f"bold {colour}")
+            if rate:
+                status.append(
+                    f"  {rate:.1f} t/s" + ("" if requests else " last"),
+                    style=GOOD if requests else SOFT,
+                )
+            if queue:
+                status.append(f"   {queue} queued", style=WARN)
+            if output:
+                status.append(f"   {compact(output)} out", style=SOFT)
+            if request and request.prompt:
+                status.append(f"   {compact(request.prompt)} prompt", style=MUTED)
+            rows.append(status)
+            continue
+
+        meta = Text(f"   PID {servers[name]}", style=MUTED)
+        if name in uptimes:
+            minutes = uptimes[name] // 60
+            age = (
+                f"{minutes // 60}h {minutes % 60:02}m"
+                if minutes
+                else f"{uptimes[name]}s"
+            )
+            meta.append("   up " + age)
+        if monitor and monitor.backend:
+            meta.append(f"   {monitor.backend}   {monitor.served:,} served")
+        rows.append(meta)
+        if not monitor or not monitor.backend or monitor.stats_unavailable:
+            continue
+
+        fields = [
+            (
+                "Generation" if requests else "Last speed",
+                f"{rate:.1f} t/s" if rate else "—",
+                GOOD if requests and rate else SOFT,
+            ),
+            ("Slots", f"{len(requests)} / {monitor.lanes}", SOFT),
+        ]
+        if queue is not None:
+            fields.append(("Queued", str(queue), WARN if queue else SOFT))
+        if request and request.prompt and len(requests) <= 1:
+            fields.append(
+                ("Prompt" if requests else "Last prompt", compact(request.prompt), SOFT)
+            )
+        fields.append(
+            (
+                "Output" if requests else "Last output",
+                compact(output) if request else "—",
+                SOFT,
+            )
+        )
+        length = max(10, width // len(fields))
+        titles, values = Text(), Text()
+        for label, value, style in fields:
+            titles.append(
+                (
+                    label.removeprefix("Last ").capitalize()
+                    if len(label) >= length
+                    else label
+                ).ljust(length),
+                style=MUTED,
+            )
+            values.append(value.ljust(length), style=f"bold {style}")
+        rows.extend([Text(), titles, values])
+
+        if last and last.read_seconds and last.read:
+            read = Text("Last read    ", style=MUTED)
+            read.append(f"{last.read:,} tokens in {last.read_seconds:.2f}s", style=SOFT)
+            read.append(f"   {last.read / last.read_seconds:,.0f} t/s", style=ACCENT)
+            rows.append(read)
+        pool = live.pools.get(name)
+        if pool and pool.sessions and pool.context:
+            used = max(used for _, _, used in pool.sessions)
+            rows.append(
+                Text(
+                    f"Context      {compact(used)} / {compact(pool.context)}   ·   busiest slot",
+                    style=MUTED,
+                )
+            )
 
     if len(names) > len(shown):
         rows.append(Text(f"   +{len(names) - len(shown)} more servers", style=ACCENT))
-    history = list(live.speed)[-max(1, width - 26) :]
-    peak = max((rate for rate, _ in history), default=0)
-    if peak:
-        chart = Text(f"   {len(history)}s  ", style=MUTED)
-        for rate, _ in history:
-            bar = "▁▂▃▄▅▆▇█"[round(7 * rate / peak)]
-            chart.append(bar, style=GOOD if rate else EDGE)
-        chart.append(f"  peak {peak:.0f} t/s", style=MUTED)
-        rows.append(chart)
+    if expanded and chart and width > 12:
+        rates = [r.rate for r in reversed(live.recent(width - 12))]
+        peak = max(rates, default=0)
+        if peak and len(rates) >= 4:
+            rows.append(Text())
+            for i, dots in enumerate(trace(rates, peak, 3)):
+                axis = f"{peak:.0f} t/s" if i == 0 else "0" if i == 2 else ""
+                rows.append(
+                    Text.assemble(
+                        (axis.rjust(9) + " │ ", MUTED), (dots.rjust(width - 12), GOOD)
+                    )
+                )
+            rows.append(
+                Text(
+                    f"Last {len(rates)} replies   ·   all servers".rjust(width),
+                    style=MUTED,
+                )
+            )
     for row in rows:
         row.truncate(max(width, 1), overflow="ellipsis")
     return Text("\n", no_wrap=True).join(rows)

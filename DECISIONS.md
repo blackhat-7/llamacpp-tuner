@@ -390,3 +390,7 @@ Keep the deployed precision and exact draft checks. The short logit sample canno
 ## 2026-12-28 — Separate GPU monitoring from the video memory check
 Serve and Live use native text and show each AMD and NVIDIA card separately. Poll devices off the UI thread and sample before first paint so rows stay under the pointer.
 Keep `servers.system()` on the first AMD card for the video memory check. Adding free memory across cards would overstate what fits.
+
+## 2026-12-28 — Show server load separately from the profile being browsed
+Serve keeps the busiest model visible and charts completed replies. Live charts seconds. A failed Pyroclast poll clears active counters until the next sample.
+Pyroclast's multi-slot read timer includes queue time. Only show read speed for single-slot summaries. Label derived request times with a tilde.

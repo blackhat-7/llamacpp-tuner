@@ -380,3 +380,56 @@ def test_pyroclast_tracks_concurrent_slots_independently():
     agents[3]["written"] = 92
     monitor.pyroclast_stats({"agents": agents}, 2.0)
     assert set(monitor.active) == {3} and monitor.active[3].rate == 74
+
+
+def test_pyroclast_single_slot_prefill_and_queue_then_decode():
+    monitor = Monitor("nano")
+    # A single slot has no agent detail. Last and read describe earlier work.
+    stats = {
+        "active": 3,
+        "queued": 2,
+        "slots": 1,
+        "agents": [],
+        "decoding": 0,
+        "tokens_total": 500,
+        "read": [20000, 5100.0],
+        "last": {"prompt_n": 1000},
+    }
+    monitor.pyroclast_stats(stats, 1.0)
+    assert monitor.queued == 2
+    assert monitor.lanes == 1 and list(monitor.active) == [0]
+    request = monitor.active[0]
+    assert request.phase == "prompt" and request.prompt == request.read == 0
+
+    monitor.pyroclast_stats(stats | {"decoding": 1, "tokens_total": 510}, 2.0)
+    assert monitor.active[0] is request and request.phase == "answering"
+    assert request.tokens == 10 and request.rate == 0
+    monitor.pyroclast_stats(stats | {"decoding": 1, "tokens_total": 550}, 2.5)
+    assert request.tokens == 50 and request.rate == 80
+    monitor.pyroclast_stats(
+        stats | {"active": 1, "queued": 0, "tokens_total": 555}, 3.0
+    )
+    assert monitor.queued == 0 and monitor.active[0].phase == "prompt"
+    assert monitor.active[0].tokens == 0 and monitor.active[0].started == 3.0
+
+
+def test_pyroclast_paused_slot_is_distinct_from_queue():
+    monitor = Monitor("nano")
+    agents = [
+        {"slot": 0, "state": "writing", "prompt": 100, "read": 100, "written": 20},
+        {"slot": 1, "state": "idle"},
+    ]
+    monitor.pyroclast_stats({"agents": agents, "queued": 1}, 1.0)
+    agents[0].update(state="waiting", written=32)
+    monitor.pyroclast_stats({"agents": agents, "queued": 1}, 2.0)
+    assert monitor.queued == 1 and len(monitor.active) == 1
+    assert monitor.active[0].phase == "waiting" and monitor.active[0].rate == 0
+
+
+def test_pyroclast_read_time_excludes_queued_multi_slot_reports():
+    monitor = Monitor("nano")
+    feed(monitor, PYROCLAST_RESTORED)
+    assert monitor.done[-1].read_seconds == 1.57
+    feed(monitor, PYROCLAST_RESTORED.replace("Z read", "Z [0] read"))
+    assert monitor.done[-1].read_seconds is None
+    assert monitor.done[-1].seconds == monitor.done[-2].seconds

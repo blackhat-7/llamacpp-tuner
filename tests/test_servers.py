@@ -1,12 +1,32 @@
-"""GPU telemetry shared by the TUI and CLI."""
+"""Process and GPU telemetry shared by the TUI and CLI."""
 
 import subprocess
+import time
 from unittest.mock import patch
 
 import pytest
 
 from llamacpp_tuner import servers
 from llamacpp_tuner.servers import GPU
+
+
+def test_uptime_uses_process_start_ticks_and_the_boot_clock():
+    stat = b"123 (model ) worker) S " + b"0 " * 18 + b"1250 0"
+    with (
+        patch("pathlib.Path.read_bytes", return_value=stat),
+        patch("os.sysconf", return_value=250),
+        patch("time.clock_gettime", return_value=72.8) as clock,
+    ):
+        assert servers.uptime(123) == 67
+        clock.assert_called_once_with(time.CLOCK_BOOTTIME)
+
+
+def test_uptime_is_unknown_when_a_server_exits():
+    zombie = b"123 (server) Z " + b"0 " * 18 + b"1250 0"
+    with patch("pathlib.Path.read_bytes", return_value=zombie):
+        assert servers.uptime(123) is None
+    with patch("pathlib.Path.read_bytes", side_effect=FileNotFoundError):
+        assert servers.uptime(123) is None
 
 
 def test_gpus_combines_amd_and_nvidia_and_keeps_video_on_the_first_amd(

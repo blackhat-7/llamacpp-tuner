@@ -175,6 +175,17 @@ Press `q` to quit. Servers keep running.
 
 Serve keeps the running server visible as you browse. From 112 columns and 32 rows, the library and
 selection appear side by side. Search prefers exact names, even when a stack contains the same profile.
+
+The Servers panel follows the busiest model. It shows process uptime, slots in use, queue depth when
+available, and generation speed. The chart on Serve uses one point per completed reply across all
+servers. Live samples generation once a second. Pyroclast reports prompt-read throughput separately
+in single-slot mode. Multi-slot read timing includes queue delays, so LCT omits that rate.
+
+Live summarizes the last 100 completions. The median and p95 use reported durations only, with the
+maximum shown below 20 timed requests. A tilde marks an estimate based on Pyroclast's read time and
+rounded generation rate. These are engine timings. Client latency and time to first token can differ.
+Check the finish reasons for length limits and disconnects.
+
 Both views show CPU, RAM and each supported GPU. AMD readings come from Linux sysfs. NVIDIA needs
 `nvidia-smi` on the host. Both views use Sumi colors with your terminal’s font and background.
 Serve shows server addresses. Check what is visible before sharing your screen.

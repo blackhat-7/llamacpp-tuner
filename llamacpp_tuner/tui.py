@@ -103,10 +103,9 @@ Tabs { height: 1; width: 25; }
 Tabs Underline { display: none; }
 Tabs Tab { padding: 0 2; color: $muted; }
 Tabs Tab.-active { background: transparent; color: $accent; text-style: bold underline; }
-#meters { height: auto; padding: 0 1; margin-bottom: 1; text-wrap: nowrap; }
+#meters { height: auto; padding: 0 1; margin-top: 1; text-wrap: nowrap; }
 .-wide { padding: 0 3; }
-.-wide #top { height: 4; }
-.-wide #meters { margin-bottom: 2; }
+.-wide #meters { padding: 1 1 0 1; border-top: solid $edge; }
 .-wide #hints { margin-bottom: 1; }
 ContentSwitcher { height: 1fr; }
 #side { height: auto; }
@@ -116,20 +115,24 @@ ContentSwitcher { height: 1fr; }
 #activity:hover, #preview:hover { color: $accent; }
 #history { display: none; height: auto; }
 .-wide #serve-page { layout: horizontal; }
-.-wide #catalog { width: 55%; }
+.-wide #catalog { width: 43; border: round $edge; border-title-color: $muted; }
+.-wide #catalog:focus-within { border: round $accent; border-title-color: $accent; border-title-style: bold; }
 .-wide.-details #catalog { display: block; }
-.-wide #inspector { width: 45%; }
-.-wide #side { width: 45%; height: 100%; padding-left: 2; }
-.-wide #activity, .-wide #preview, .-wide #history, .-wide #library {
-    border-top: blank $edge; border-title-color: $accent; border-title-style: bold;
-    padding: 1 1 0 1; margin-top: 0;
-}
-.-wide #activity, .-wide #preview { margin-bottom: 2; }
-.-wide #preview { max-height: 16; }
+.-wide #inspector { width: 1fr; margin-left: 2; }
+.-wide #side { width: 1fr; height: 100%; margin-left: 2; }
+.-wide #activity { margin: 0; padding: 1 2; border: round $edge; border-title-color: $success; border-title-style: bold; }
+.-wide #activity:hover { border: round $success; }
+.-wide #preview, .-wide #history { margin-top: 1; border-top: blank $edge; border-title-color: $accent; border-title-style: bold; padding: 0 1; }
+.-wide #preview { max-height: 14; }
 .-wide #history.-available { display: block; }
 #library { height: 1; padding-left: 1; margin-bottom: 1; }
-.-wide #library { height: 3; margin-bottom: 1; }
-.-wide #columns { margin-bottom: 1; }
+.-wide #library { margin: 1 0; }
+.-wide .scope { margin: 0; }
+.-wide #available, .-wide #scope-help, .-wide #columns { display: none; }
+.-wide #filter { margin-bottom: 1; }
+.-wide #profiles { padding: 0 1; }
+.-wide #browse { display: block; height: 1; padding: 0 1; margin: 1 0; color: $muted; }
+#browse { display: none; }
 .scope { width: auto; padding: 0 1; color: $muted; margin-right: 1; }
 .scope:hover { color: $accent; }
 .scope.-chosen { color: $accent; text-style: bold underline; }
@@ -406,6 +409,7 @@ class LctApp(App[None]):
         # (CPU % of the machine, GPU %, RAM, VRAM) from the last two samples.
         self.servers: dict[str, int] = {}
         self.urls: dict[str, str] = {}
+        self.uptimes: dict[str, int] = {}
         self.usage: dict[str, tuple[float, float, int, int]] = {}
         self.samples: dict[str, tuple[float, servers.Usage]] = {}
         self.system_sample: dict[str, int] = {}
@@ -428,12 +432,11 @@ class LctApp(App[None]):
             yield Static(Text("◈  lct", style=f"bold {ACCENT}"), id="title")
             yield Tabs(Tab("1 Serve", id="serve"), Tab("2 Live", id="live"))
             yield Static(id="state")
-        yield Static(id="meters")
         with ContentSwitcher(initial="serve-page"):
             with Vertical(id="serve-page"):
-                with Vertical(id="catalog"):
-                    with Horizontal(id="library") as library:
-                        library.border_title = "Library"
+                with Vertical(id="catalog") as catalog:
+                    catalog.border_title = " Library "
+                    with Horizontal(id="library"):
                         for scope in ("all", "profiles", "stacks"):
                             yield Static(id=scope + "-scope", classes="scope")
                         yield Static("a  Local only", id="available", classes="scope")
@@ -442,9 +445,13 @@ class LctApp(App[None]):
                     yield Static(id="columns")
                     with Vertical(id="profiles-column"):
                         yield PickList(id="profiles")
+                    with Horizontal(id="browse"):
+                        yield Static("s cycle", id="cycle", classes="scope")
+                        yield Static(id="local", classes="scope")
+                        yield Static("/ search", id="search", classes="scope")
                 with VerticalScroll(id="side", can_focus=False):
                     activity = Static(id="activity")
-                    activity.border_title = "Now serving"
+                    activity.border_title = " Servers "
                     yield activity
                     preview = Static(id="preview")
                     preview.border_title = "Selection"
@@ -463,6 +470,7 @@ class LctApp(App[None]):
             yield Input(id="editor-input")
         yield Splitter(id="splitter")
         yield RichLog(id="log", wrap=True, min_width=1, max_lines=5000)
+        yield Static(id="meters")
         yield Static(id="hints")
 
     def on_resize(self, event: events.Resize) -> None:
@@ -583,7 +591,9 @@ class LctApp(App[None]):
             and self.screen.has_class("-wide")
             and self.focused is self.query_one("#profiles")
         ):
-            keys = keys.replace("  o log", "  r running  o log")
+            keys = keys.replace("  / search", "").replace(
+                "  o log", "  r running  o log"
+            )
         hints = Text(self.pending[0], style=WARN) if self.pending else hint_line(keys)
         self.query_one("#hints", Static).update(hints)
 
@@ -683,7 +693,11 @@ class LctApp(App[None]):
     @on(events.Click, ".scope")
     def choose_scope(self, event: events.Click) -> None:
         if event.widget and event.widget.id:
-            if event.widget.id == "available":
+            if event.widget.id == "cycle":
+                self.action_scope()
+            elif event.widget.id == "search":
+                self.action_search()
+            elif event.widget.id in ("available", "local"):
                 self.action_available()
             else:
                 self.action_scope(event.widget.id.removesuffix("-scope"))
@@ -815,6 +829,11 @@ class LctApp(App[None]):
         options = self.query_one("#profiles", OptionList)
         current = select or self.selected_profile()
         query = self.query_one("#filter", Input).value.strip().casefold()
+        self.query_one("#cycle").display = bool(self.stacks)
+        self.query_one("#local", Static).update(
+            "a Local only ✓" if self.available_only else "a Local only"
+        )
+        self.query_one("#local").set_class(self.available_only, "-chosen")
         self.query_one("#available").set_class(self.available_only, "-chosen")
         available = {
             name
@@ -883,6 +902,10 @@ class LctApp(App[None]):
         self, name: str, engine: str, port: str, style: str, mark: str
     ) -> Text:
         width = self.query_one("#profiles").size.width or self.size.width
+        if self.screen.has_class("-wide"):
+            title = Text(name, style=SOFT)
+            title.truncate(22, overflow="ellipsis", pad=True)
+            return Text(mark, style=style).append_text(title).append(" ")
         label = Text(mark, style=style)
         title = Text(name, style=MUTED if engine == "Engine" else SOFT)
         title.truncate(
@@ -929,6 +952,16 @@ class LctApp(App[None]):
         label = self.row_prefix(
             name, details["backend"], details["port"] or DEFAULTS["port"], style, mark
         )
+        if self.screen.has_class("-wide"):
+            if name in self.usage:
+                label.append(f"cpu {self.usage[name][0]:.0f}%", style=GOOD)
+            elif name in self.servers:
+                label.append("Ready" if name in self.urls else "Starting", style=style)
+            elif details["missing"]:
+                label.append("model missing", style=WARN)
+            else:
+                label.append(details["backend"], style=MUTED)
+            return label
         if name in self.usage and self.query_one("#profiles").size.width >= 87:
             cpu, _, _, vram = self.usage[name]
             label.append(
@@ -953,6 +986,7 @@ class LctApp(App[None]):
         preview = self.query_one("#preview", Static)
         members = self.selected_members()
         if not members:
+            preview.border_title = ""
             preview.update("")
             return
         details = self.profiles.get(self.editing)
@@ -973,41 +1007,29 @@ class LctApp(App[None]):
         elif peers:
             rows.append(Text("Same port as " + ", ".join(peers), style=WARN))
         if self.screen.has_class("-wide"):
-            rows.append(Text(self.editing.removeprefix("stack:"), style=f"bold {SOFT}"))
+            name = self.editing.removeprefix("stack:")
+            preview.border_title = Text.assemble(
+                ("Selected   ", MUTED), (name, f"bold {ACCENT}")
+            )
             if details:
-                rows.append(Text(Path(details["model"]).name, style=MUTED))
+                rows.append(Text(details["model"], style=SOFT))
                 ctx = tokens(int(details["ctx"] or 0))
                 slots = details["slots"]
-                rows.append(Text())
-                for label, value in [
-                    (
-                        "Engine",
-                        details["backend"]
-                        + "   ·   port "
-                        + (details["port"] or DEFAULTS["port"]),
-                    ),
-                    (
-                        "Context",
-                        f"{ctx}   ·   {slots} slot" + ("s" if slots != "1" else ""),
-                    ),
-                    ("Vision", "Enabled" if details["mmproj"] != "none" else ""),
-                ]:
-                    if value:
-                        rows.append(setting_row(label, value))
+                parts = [
+                    details["backend"],
+                    "port " + (details["port"] or DEFAULTS["port"]),
+                    f"{ctx} context",
+                    f"{slots} slot" + ("s" if slots != "1" else ""),
+                ]
+                if details["mmproj"] != "none":
+                    parts.append("vision")
+                rows.append(Text("   ·   ".join(parts), style=MUTED))
                 if self.editing in self.usage:
                     cpu, gpu, ram, vram = self.usage[self.editing]
-                    rows.append(
-                        setting_row(
-                            "Process", f"{cpu:.0f}% cpu   ·   {ram / 2**30:.1f} GiB ram"
-                        )
-                    )
+                    load = f"CPU {cpu:.0f}%    RAM {ram / 2**30:.1f} GiB"
                     if vram:
-                        rows.append(
-                            setting_row(
-                                "GPU",
-                                f"{gpu:.0f}% load  ·   {vram / 2**30:.1f} GiB vram",
-                            )
-                        )
+                        load += f"    GPU {gpu:.0f}%    VRAM {vram / 2**30:.1f} GiB"
+                    rows.append(Text(load, style=MUTED))
             else:
                 for member in members:
                     mark, style = self.server_mark(member)
@@ -1018,7 +1040,6 @@ class LctApp(App[None]):
                             ("   " + self.profiles[member]["backend"], MUTED),
                         )
                     )
-            rows.append(Text())
         rows.append(
             Text.assemble((self.selection_command(), ACCENT), ("    w copy", MUTED))
         )
@@ -1036,6 +1057,8 @@ class LctApp(App[None]):
         options = self.query_one("#profiles", OptionList)
         for name, pid in self.servers.items():
             used = servers.usage(pid)
+            if (seconds := servers.uptime(pid)) is not None:
+                self.uptimes[name] = seconds
             then, before = self.samples.get(name, (now, used))
             elapsed = now - then or 1.0
             cpu = (used.cpu_seconds - before.cpu_seconds) / elapsed / cpus * 100
@@ -1338,7 +1361,7 @@ class LctApp(App[None]):
         if name not in self.stopping:
             self.fail(f"{name} stopped. Press o on Serve to inspect the log.")
         self.stopping.discard(name)
-        for state in (self.servers, self.urls, self.usage, self.samples):
+        for state in (self.servers, self.urls, self.usage, self.samples, self.uptimes):
             state.pop(name, None)
         self.live.forget(name)
         self.refresh_profiles()
@@ -1379,10 +1402,9 @@ class LctApp(App[None]):
                 try:
                     stats = await asyncio.to_thread(pyroclast.status, url)
                 except (OSError, ValueError):
-                    pass
-                else:
-                    if name in self.servers:
-                        self.live.pyroclast(name, stats)
+                    stats = None
+                if self.servers.get(name) == pid:
+                    self.live.pyroclast(name, stats)
             await asyncio.sleep(1)
 
     def sample_live(self) -> None:
@@ -1397,7 +1419,7 @@ class LctApp(App[None]):
             history.update(
                 recent_view(
                     self.live,
-                    min(8, self.size.height - 33),
+                    min(9, self.size.height - 32),
                     slim=history.size.width < 64,
                 )
             )
@@ -1416,5 +1438,8 @@ class LctApp(App[None]):
                     self.servers,
                     activity.size.width,
                     self.screen.has_class("-wide"),
+                    self.uptimes,
+                    chart=self.size.height >= 38
+                    and self.screen.has_class("-hidden-log"),
                 )
             )

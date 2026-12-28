@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import cache
@@ -46,6 +47,19 @@ def alive(pid: int) -> bool:
     except FileNotFoundError:
         return False
     return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+def uptime(pid: int) -> int | None:
+    """Whole seconds since launch, including suspend, or None if unavailable."""
+    try:
+        # Field 22 counts ticks since boot. The process name may contain ')'.
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        if fields[0] == b"Z":
+            return None
+        started = int(fields[19]) / os.sysconf("SC_CLK_TCK")
+        return int(time.clock_gettime(time.CLOCK_BOOTTIME) - started)
+    except (OSError, IndexError, ValueError):
+        return None
 
 
 def interrupt(pid: int) -> None:
