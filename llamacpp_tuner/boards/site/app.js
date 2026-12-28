@@ -47,7 +47,7 @@ let data,
 const limit = 12
 const tag = (label, k) => `<span class="key ${k}">${label}</span>`
 const source = (url, t = "Source ↗") =>
-  /^https:\/\//.test(url)
+  url === "board-validation.txt" || /^https:\/\//.test(url)
     ? `<a href="${esc(url)}" rel="noreferrer" target="_blank">${esc(t)}</a>`
     : "Source unavailable"
 const variant = (r) => [r.quant, r.repo.split("/")[0], r.method, r.engine].join(" · ")

@@ -115,6 +115,7 @@ def create_app(path: Path | None = None) -> Starlette:
             "newsreader.woff2",
             "dm-sans.woff2",
             "newsreader-LICENSE.txt",
+            "board-validation.txt",
             "dm-sans-LICENSE.txt",
         )
     }

@@ -16,7 +16,7 @@ Open [the board](http://127.0.0.1:7878). Choose **My setup** and edit the hardwa
 
 - **Explore** one row per model or all builds. Expand alternatives to compare files with the same nominal quantization. Search by model, publisher, quant, method, engine, filename or SHA-256.
 - **Pin** up to three builds with the plus button. Inspect an individual row for memory at other depths, evidence, repository revision and installation preview. Set the installed build as the baseline to see whether switching is justified.
-- **Measurements** separates capped timing samples, fidelity diagnostics and graded tests. Use the prompt controls to see how depth and cache reuse affect the relative order of engines. [What we measured locally](board-validation.md).
+- **Measurements** separates capped timing samples, fidelity diagnostics and graded tests. Use the prompt controls to see how depth and cache reuse affect the relative order of engines. [What we measured locally](../llamacpp_tuner/boards/site/board-validation.txt).
 - **Reddit** displays live leads on a server with the [collector](board-sources.md). Missing settings stay missing. Nearby mentions are search hints. A report can suggest a configuration without qualifying for a ranking.
 
 In the terminal press **3** for Boards. Use **m** for all hardware or your machine, **t** for task, **x** for context, **g** for agents, **v** for minimum rate, **f** for capability and **/** to search. Move with the arrow keys. Press **p** to set the highlighted recipe as your baseline, **Enter** to inspect it and **Esc** to return.

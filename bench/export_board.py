@@ -26,15 +26,14 @@ def export(out: Path) -> None:
         "newsreader.woff2",
         "dm-sans-LICENSE.txt",
         "newsreader-LICENSE.txt",
+        "board-validation.txt",
     ):
         shutil.copyfile(assets / filename, out / filename)
     markup = (assets / "index.html").read_text(encoding="utf8")
     markup = markup.replace('<html lang="en">', '<html lang="en" data-static>')
     markup = markup.replace('href="/v1/catalog"', 'href="catalog.json"')
-    markup = markup.replace(
-        'href="/v1/boards"',
-        'href="https://github.com/blackhat-7/llamacpp-tuner/blob/main/docs/boards.md"',
-    )
+    markup = markup.replace('href="/v1/boards"', 'href="boards.txt"')
+    shutil.copyfile(ROOT / "docs/boards.md", out / "boards.txt")
     (out / "index.html").write_text(markup, encoding="utf8")
     shutil.copyfile(BOARD / "ranking.py", out / "ranking.txt")
     shutil.copyfile(ROOT / "bench/board_worker.js", out / "board_worker.js")

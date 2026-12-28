@@ -207,7 +207,8 @@ def validate_catalog(data: dict) -> None:
                 f"bad or duplicate {key} id",
             )
             ids.add(name)
-            _source(row)
+            if key == "recipes" or row.get("source") != "board-validation.txt":
+                _source(row)
             if key == "recipes":
                 _validate_recipe(row)
             else:

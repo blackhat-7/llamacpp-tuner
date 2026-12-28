@@ -120,6 +120,7 @@ def test_assets_and_discovery(api):
     home = fetch(api, "/")
     assert "frame-ancestors 'none'" in home.headers["content-security-policy"]
     assert "Leaderboards" in home.text
+    assert "Staggered coding requests" in fetch(api, "/board-validation.txt").text
     for asset, mime in [
         ("style.css", "text/css"),
         ("app.js", "text/javascript"),
@@ -298,6 +299,8 @@ def test_public_export_is_self_contained_except_runtime(tmp_path, monkeypatch):
         assert b"PRIVATE_TEST_VALUE" not in p.read_bytes()
     catalog = client.snapshot(folder / "catalog.json")
     assert "data-static" in (folder / "index.html").read_text()
+    assert "Staggered coding requests" in (folder / "board-validation.txt").read_text()
+    assert "GET /v1/catalog" in (folder / "boards.txt").read_text()
     assert (folder / "ranking.txt").read_text() == Path(
         client.rank.__code__.co_filename
     ).read_text()
