@@ -12,12 +12,15 @@ from llamacpp_tuner.cache import get_llama_dir
 def adapter_base(adapter: Path) -> str:
     """The base model a PEFT adapter was trained on, as saved in adapter_config.json."""
     config = json.loads((adapter / "adapter_config.json").read_text())
-    if not (base := config.get("base_model_name_or_path")):
+    base = config.get("base_model_name_or_path") if isinstance(config, dict) else None
+    if not isinstance(base, str) or not base.strip():
         raise ValueError(f"{adapter / 'adapter_config.json'} names no base model.")
     return base
 
 
-def import_lora(adapter: Path, base: Path, quant: str, out: Path) -> Path:
+def import_lora(
+    adapter: Path, base: Path, quant: str, out: Path, *, force: bool = False
+) -> Path:
     """Merge a PEFT LoRA adapter into its Hugging Face base model and quantize it.
 
     quant is any llama-quantize type, such as Q4_K_M.
@@ -61,6 +64,9 @@ def import_lora(adapter: Path, base: Path, quant: str, out: Path) -> Path:
         ]
         for step in steps:
             subprocess.run(step, check=True)
-        # Only a finished file replaces an older import.
-        quantized.replace(out)
+        if force:
+            quantized.replace(out)
+        else:
+            # Another import can finish during the conversion. Publish without replacing it.
+            out.hardlink_to(quantized)
     return out

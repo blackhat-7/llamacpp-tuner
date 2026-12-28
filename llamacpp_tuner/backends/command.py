@@ -1,12 +1,14 @@
 """Run an installed server with its native arguments and a TCP readiness check."""
 
+import contextlib
 import ipaddress
 import os
 import shlex
-import signal
 import socket
 import subprocess
 import time
+
+import psutil
 
 from llamacpp_tuner.backends.base import (
     ServeOptions,
@@ -46,6 +48,29 @@ def validate(
         ) from error
 
 
+def _check_listener(pid: int, host: str, port: int) -> None:
+    """Another process can claim the port between the bind test and startup."""
+    addresses = {host.split("%")[0], "::"}
+    if ":" not in host:
+        addresses.update(("0.0.0.0", f"::ffff:{host}"))
+    try:
+        root = psutil.Process(pid)
+        for process in [root, *root.children(recursive=True)]:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                for connection in process.net_connections(kind="tcp"):
+                    if (
+                        connection.status == psutil.CONN_LISTEN
+                        and connection.laddr.port == port
+                        and connection.laddr.ip in addresses
+                    ):
+                        return
+    except psutil.Error as error:
+        raise RuntimeError(
+            f"Cannot verify the listener on {host} port {port}: {error}"
+        ) from error
+    raise RuntimeError(f"Port {port} on {host} belongs to another process.")
+
+
 def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
     ip, port = validate(options)
     host = str(ip)
@@ -58,20 +83,19 @@ def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
             raise RuntimeError(f"Cannot bind {host} port {port}: {error}") from error
 
     def announce(server: subprocess.Popen[bytes]) -> None:
-        # Ctrl+C and lct down interrupt the whole group. A second signal
-        # from the wrapper could kill the engine during its cleanup.
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
         target = host
         if ip.is_unspecified:
             target = "::1" if ip.version == 6 else "127.0.0.1"
         while server.poll() is None:
             try:
-                with socket.create_connection((target, port), timeout=0.25):
-                    url_host = f"[{target}]" if ip.version == 6 else target
-                    print(f"\n{READY}http://{url_host}:{port}", flush=True)
-                    return
+                socket.create_connection((target, port), timeout=0.25).close()
             except OSError:
                 time.sleep(0.25)
+                continue
+            _check_listener(server.pid, target, port)
+            url_host = f"[{target}]" if ip.version == 6 else target
+            print(f"\n{READY}http://{url_host}:{port}", flush=True)
+            return
 
     args = [
         arg.replace("{host}", host).replace("{port}", str(port))

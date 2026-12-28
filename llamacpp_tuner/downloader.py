@@ -241,12 +241,11 @@ def resolve_model(
 ) -> Path:
     """Resolve a local path, downloaded filename, or repository ID offline."""
     supplied = Path(model).expanduser()
-    if supplied.is_file():
-        return supplied
-
     if quant or filename:
         if path := get_model_path(model, quant=quant, filename=filename):
             return path
+    elif supplied.is_file():
+        return supplied
     elif model.lower().endswith(".gguf") and supplied.parent == Path("."):
         matches = [path for path in list_downloaded_models() if path.name == model]
         if len(matches) == 1:

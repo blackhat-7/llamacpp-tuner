@@ -2,16 +2,18 @@
 
 import asyncio
 import shlex
+import signal
 import socket
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import psutil
 import pytest
 from click.testing import CliRunner
 from textual.widgets import OptionList
 
 from llamacpp_tuner import servers
-from llamacpp_tuner.backends import command
+from llamacpp_tuner.backends import base, command
 from llamacpp_tuner.cli import main
 from llamacpp_tuner.profiles import load_profiles, write_profiles
 from llamacpp_tuner.tui import LctApp, profile
@@ -24,7 +26,8 @@ def port() -> int:
         return probe.getsockname()[1]
 
 
-def test_command_profile_lifecycle(monkeypatch, tmp_path, port):
+@pytest.mark.parametrize("worker", [False, True])
+def test_command_profile_lifecycle(monkeypatch, tmp_path, port, worker):
     monkeypatch.setenv("LCT_PROFILES", str(tmp_path / "profiles.toml"))
     monkeypatch.chdir(tmp_path)
     (tmp_path / "llamacpp_tuner.py").write_text("raise RuntimeError('shadowed lct')")
@@ -52,6 +55,14 @@ with socket.create_server((sys.argv[1], int(sys.argv[2]))):
         "--no-keep-awake",
     ]
     extra = shlex.join([str(script), "{host}", "{port}"])
+    if worker:
+        launcher = tmp_path / "launcher.py"
+        launcher.write_text("""
+import signal, subprocess, sys
+signal.signal(signal.SIGINT, lambda *_: None)
+subprocess.run([sys.executable, *sys.argv[1:]], check=True)
+""")
+        extra = f"{shlex.quote(str(launcher))} {extra}"
     result = runner.invoke(main, [*args, "-e", extra])
     assert result.exit_code == 0, result.output
     try:
@@ -114,6 +125,68 @@ def test_command_rejects_occupied_port():
         )
     assert result.exit_code == 1
     assert "Cannot bind" in result.output and str(port) in result.output
+
+
+def test_command_rejects_a_listener_that_wins_the_startup_race(port):
+    connect = socket.create_connection
+    with socket.socket() as other:
+
+        def steal_port(address, timeout):
+            other.bind(address)
+            other.listen()
+            return connect(address, timeout=timeout)
+
+        with patch.object(socket, "create_connection", steal_port):
+            result = CliRunner().invoke(
+                main,
+                [
+                    "serve",
+                    sys.executable,
+                    "--backend",
+                    "command",
+                    "--port",
+                    str(port),
+                    "-e",
+                    "-c 'import time; time.sleep(2)'",
+                ],
+            )
+    assert result.exit_code == 1, result.output
+    assert "another process" in result.output and str(port) in result.output
+    assert command.READY not in result.output
+
+
+def test_listener_access_denied_fails_with_a_useful_error():
+    with (
+        patch.object(
+            psutil.Process, "net_connections", side_effect=psutil.AccessDenied
+        ),
+        pytest.raises(RuntimeError, match="Cannot verify the listener"),
+    ):
+        command._check_listener(psutil.Process().pid, "127.0.0.1", 9999)
+
+
+def test_server_can_receive_sigint_even_when_background_shell_ignores_it():
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        base.run_process(
+            [
+                sys.executable,
+                "-c",
+                "import signal; assert signal.getsignal(signal.SIGINT) != signal.SIG_IGN",
+            ]
+        )
+        assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def test_startup_failure_stops_the_child():
+    fail = Mock(side_effect=RuntimeError("failed check"))
+    with pytest.raises(RuntimeError, match="failed check"):
+        base.run_process(
+            [sys.executable, "-c", "import time; time.sleep(2)"], on_start=fail
+        )
+    assert fail.call_args.args[0].returncode < 0
 
 
 @pytest.mark.parametrize(

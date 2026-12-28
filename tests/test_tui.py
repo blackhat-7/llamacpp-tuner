@@ -447,6 +447,82 @@ def test_new_copies_the_profile_and_delete_needs_y(workspace):
     asyncio.run(run())
 
 
+def test_profile_actions_keep_changes_from_another_session(workspace):
+    write_profiles({"mine": "original.gguf"})
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test() as pilot:
+            write_profiles({"mine": "updated.gguf"})
+            await edit(pilot, app, "port", "8000")
+            assert load_profiles() == {"mine": "updated.gguf"}
+            assert app.profiles["mine"]["model"] == "updated.gguf"
+            await pilot.press("escape", "d")
+            assert app.pending
+            write_profiles({"mine": "latest.gguf"})
+            await pilot.press("y")
+            assert load_profiles() == {"mine": "latest.gguf"}
+            write_profiles({"mine": "video --backend comfyui", "other": "alt.gguf"})
+            await pilot.press("n")
+            assert app.edit_target is None
+            assert load_profiles() == {
+                "mine": "video --backend comfyui",
+                "other": "alt.gguf",
+            }
+
+    asyncio.run(run())
+
+
+def test_refresh_during_an_edit_cannot_change_a_different_profile(workspace):
+    write_profiles({"mine": "original.gguf", "other": "other.gguf"})
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test() as pilot:
+            app.open_editor("port", "Port", "8000")
+            write_profiles({"other": "other.gguf"})
+            app.refresh_profiles()
+            await pilot.press("enter")
+            assert load_profiles() == {"other": "other.gguf"}
+
+    asyncio.run(run())
+
+
+def test_external_start_prevents_rename_and_delete(workspace, monkeypatch):
+    write_profiles({"mine": str(workspace)})
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test() as pilot:
+            await pilot.press("d")
+            monkeypatch.setattr("llamacpp_tuner.servers.running", lambda: {"mine": 12})
+            await pilot.press("y")
+            assert load_profiles() == {"mine": str(workspace)}
+            assert not app.save_setting("name", "renamed")
+
+    asyncio.run(run())
+
+
+def test_changing_projectors_keeps_the_offload_setting(workspace):
+    first, second = [workspace.parent / f"mmproj-{i}.gguf" for i in range(2)]
+    first.touch()
+    second.touch()
+    write_profiles({"mine": f"{workspace} --mmproj {first} --no-mmproj-offload"})
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test():
+            app.projectors[second.name] = second
+            assert app.save_setting("mmproj", second.name)
+            assert load_profiles() == {
+                "mine": f"{workspace} --mmproj {second} --no-mmproj-offload"
+            }
+            assert app.save_setting("mmproj", "none")
+            assert load_profiles() == {"mine": f"{workspace} --no-mmproj"}
+
+    asyncio.run(run())
+
+
 def test_missing_model_is_kept_when_other_settings_change(workspace):
     write_profiles({"swift": "owner/repo --file m.gguf --ctx 4096"})
 
@@ -848,5 +924,55 @@ def test_broken_profile_does_not_hide_valid_neighbor(workspace):
                 "bad": "broken --unknown",
                 "good": str(workspace),
             }
+
+    asyncio.run(run())
+
+
+def test_refresh_loads_external_edits_models_and_running_profiles(
+    tmp_path, monkeypatch
+):
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test() as pilot:
+            assert not app.profiles
+            model = tmp_path / "models/m.gguf"
+            model.touch()
+            write_profiles({"chat": str(model)})
+            monkeypatch.setattr("llamacpp_tuner.servers.running", lambda: {"chat": 123})
+            followed = []
+            monkeypatch.setattr(
+                app, "follow_server", lambda name, pid: followed.append((name, pid))
+            )
+            await pilot.press("f5")
+            assert followed == [("chat", 123)]
+            assert app.models == {"m.gguf": model}
+            assert not app.profiles["chat"]["missing"]
+
+    asyncio.run(run())
+
+
+def test_pyroclast_profile_ignores_unselected_repository_projectors(tmp_path):
+    repo = tmp_path / "models/org%2Fm"
+    repo.mkdir(parents=True)
+    for name in ["m-Q8.gguf", "mmproj-F16.gguf", "mmproj-Q8.gguf"]:
+        (repo / name).touch()
+    details = profile("org/m -q Q8 --backend pyroclast")
+    assert not details["missing"] and details["mmproj"] == "none"
+
+
+def test_launch_requires_review_after_a_profile_changes(workspace, monkeypatch):
+    write_profiles({"chat": str(workspace)})
+    starts = []
+    monkeypatch.setattr(LctApp, "start_server", lambda app, name: starts.append(name))
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test() as pilot:
+            write_profiles({"chat": "changed.gguf"})
+            await pilot.press("enter")
+            assert not starts
+            assert app.profiles["chat"]["model"] == "changed.gguf"
+            await pilot.press("enter")
+            assert starts == ["chat"]
 
     asyncio.run(run())

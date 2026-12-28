@@ -36,7 +36,6 @@ from llamacpp_tuner import servers
 from llamacpp_tuner.backends import pyroclast, strata
 from llamacpp_tuner.backends.llama import pick_projector
 from llamacpp_tuner.cache import get_models_dir, get_profiles_path
-from llamacpp_tuner.cli import parse_profile
 from llamacpp_tuner.downloader import (
     list_downloaded_models,
     resolve_model,
@@ -46,9 +45,11 @@ from llamacpp_tuner.live import Live, Pool
 from llamacpp_tuner.profiles import (
     ProfileError,
     edit_profiles,
+    expand_names,
     load_config,
     load_stacks,
 )
+from llamacpp_tuner.serve import parse_profile
 from llamacpp_tuner.servers import interrupt
 from llamacpp_tuner.tui_live import (
     ACCENT,
@@ -279,6 +280,7 @@ def setting_row(label: str, value: Text | str) -> Text:
 def profile(args: str, name: str = "", labels: dict[Path, str] | None = None) -> dict:
     """Parse a saved profile into setting values plus the tokens behind them."""
     p = parse_profile(args, name)
+    selector = p["filename"] or p["quant"]
     try:
         if p["backend"] == "command":
             env = dict(item.split("=", 1) for item in p["env"])
@@ -294,7 +296,8 @@ def profile(args: str, name: str = "", labels: dict[Path, str] | None = None) ->
             model, mmproj = (model if model.is_dir() else None), None
         else:
             model = resolve_model(p["model"], quant=p["quant"], filename=p["filename"])
-            mmproj = pick_projector(p["model"], p["mmproj"], p["no_mmproj"])
+            repo = p["model"] if selector and p["backend"] == "llama" else None
+            mmproj = pick_projector(repo, p["mmproj"], p["no_mmproj"])
     except (FileNotFoundError, ValueError):
         model = mmproj = None
     labels = labels or {}
@@ -304,7 +307,6 @@ def profile(args: str, name: str = "", labels: dict[Path, str] | None = None) ->
         del settings["mmproj"]
         if p["backend"] != "jeeves":
             del settings["ctx"]
-    selector = p["filename"] or p["quant"]
     model_tokens = [p["model"]]
     model_tokens += ["--backend", p["backend"]] if p["backend"] != "llama" else []
 
@@ -325,6 +327,7 @@ def profile(args: str, name: str = "", labels: dict[Path, str] | None = None) ->
         "1",
     )
     return {
+        "args": args,
         "backend": p["backend"],
         "settings": settings,
         "missing": model is None
@@ -414,6 +417,7 @@ class LctApp(App[None]):
         Binding("q", "quit"),
         Binding("ctrl+c", "quit", priority=True),
         Binding("ctrl+l", "clear_log"),
+        Binding("f5", "reload"),
     ]
 
     def __init__(self) -> None:
@@ -442,6 +446,7 @@ class LctApp(App[None]):
         self.projectors: dict[str, Path] = {}
         self.editing = ""
         self.edit_target: str | None = None
+        self.editor_profile: tuple[str, dict] | None = None
         # A question awaiting y, and what y does.
         self.pending: tuple[str, Callable[[], object]] | None = None
 
@@ -511,19 +516,25 @@ class LctApp(App[None]):
 
     async def on_mount(self) -> None:
         self.screen.add_class("-hidden-log")
-        self.refresh_models()
-        running = servers.running()
-        self.refresh_profiles(select=next(iter(running), ""))
+        self.action_reload()
         self.query_one("#profiles").focus()
-        for name, pid in running.items():
-            if name in self.profiles:
-                self.follow_server(name, pid)
         self.gpus = await asyncio.to_thread(servers.gpus)
         self.measure()
         self.set_interval(2, self.poll_gpus)
         self.set_interval(2, self.measure)
         self.set_interval(1, self.sample_live)
         self.set_interval(0.25, self.draw_live)
+
+    def action_reload(self) -> None:
+        """Pick up downloads, profile edits and servers from other sessions."""
+        if self.edit_target or self.pending:
+            return
+        self.refresh_models()
+        running = servers.running()
+        self.refresh_profiles(select=self.selected_profile() or next(iter(running), ""))
+        for name, pid in running.items():
+            if name in self.profiles and name not in self.servers:
+                self.follow_server(name, pid)
 
     @property
     def page(self) -> str:
@@ -797,6 +808,8 @@ class LctApp(App[None]):
     def open_editor(self, target: str, label: str, value: str) -> None:
         self.query_one("#serve-page").disabled = True
         self.edit_target = target
+        # A server exit can refresh the list and move the selection during an edit.
+        self.editor_profile = (self.editing, self.profiles[self.editing])
         self.query_one("#editor-label", Label).update(label)
         editor = self.query_one("#editor-input", Input)
         choices = {"model": self.models, "mmproj": self.projectors}.get(target)
@@ -817,6 +830,7 @@ class LctApp(App[None]):
 
         self.query_one("#serve-page").disabled = False
         self.edit_target = None
+        self.editor_profile = None
         self.query_one("#editor").remove_class("-open")
         self.focus_pane(True)
 
@@ -1278,8 +1292,10 @@ class LctApp(App[None]):
             args += details["mmproj_tokens"]
         elif values["mmproj"] in self.projectors:
             args += ["--mmproj", str(self.projectors[values["mmproj"]])]
+            if "--no-mmproj-offload" in details["mmproj_tokens"]:
+                args.append("--no-mmproj-offload")
         elif values["mmproj"] in ("", "none"):
-            args += [] if args[0].endswith(".gguf") else ["--no-mmproj"]
+            args += ["--no-mmproj"]
         else:
             raise ValueError(f"{values['mmproj']} is not a downloaded projector.")
         for flag, key in (("--ctx", "ctx"), ("--host", "host"), ("--port", "port")):
@@ -1287,23 +1303,32 @@ class LctApp(App[None]):
         args += details["run_tokens"]
         return args + (["--extra-args", values["extra"]] if values["extra"] else [])
 
+    def _check_unchanged(self, aliases: dict[str, str], name: str, args: str) -> None:
+        if aliases.get(name) != args:
+            self.close_editor()
+            self.refresh_profiles(select=name)
+            raise ProfileError(
+                f"Profile {name} changed. Review the updated list and try again."
+            )
+
     def save_setting(self, key: str, value: str) -> bool:
-        old = self.editing
-        details = self.profiles[old]
+        old, details = self.editor_profile or (
+            self.editing,
+            self.profiles[self.editing],
+        )
         values = {k: (old if k == "name" else details[k]) for k in SETTINGS}
         values[key] = value
         name = values["name"]
         try:
             if not name:
                 raise ValueError("A profile needs a name.")
-            if name != old and old in self.servers:
-                raise ValueError("Stop the server before renaming its profile.")
             args = shlex.join(self.profile_args(details, values))
             parse_profile(args, name)
             with edit_profiles() as aliases:
-                if old not in aliases:
-                    raise ValueError(f"Profile {old} no longer exists.")
+                self._check_unchanged(aliases, old, details["args"])
                 if name != old:
+                    if old in self.servers or old in servers.running():
+                        raise ValueError("Stop the server before renaming its profile.")
                     if name in aliases:
                         raise ValueError(f"A profile named {name} already exists.")
                     if any(old in members for members in load_stacks().values()):
@@ -1326,6 +1351,8 @@ class LctApp(App[None]):
             return
         try:
             with edit_profiles() as aliases:
+                if current := self.profiles.get(self.editing):
+                    self._check_unchanged(aliases, self.editing, current["args"])
                 base = aliases.get(self.editing)
                 if base is None and not self.models:
                     self.fail("Download a model first.")
@@ -1358,12 +1385,16 @@ class LctApp(App[None]):
                 )
                 return
             question = f"y delete {name}   Esc cancel"
-            self.ask(question, lambda: self.delete_profile(name))
+            args = self.profiles[name]["args"]
+            self.ask(question, lambda: self.delete_profile(name, args))
 
-    def delete_profile(self, name: str) -> None:
+    def delete_profile(self, name: str, args: str) -> None:
         try:
             with edit_profiles() as aliases:
-                aliases.pop(name, None)
+                self._check_unchanged(aliases, name, args)
+                if name in servers.running():
+                    raise ProfileError("Stop the server before deleting its profile.")
+                del aliases[name]
         except ProfileError as error:
             self.fail(str(error))
             return
@@ -1382,13 +1413,26 @@ class LctApp(App[None]):
                 interrupt(self.servers[name])
             self.update_state("◌ stopping", WARN)
             return
+        target = self.selected_profile().removeprefix("stack:")
+        try:
+            selected = expand_names((target,))
+            if list(selected) != names or any(
+                self.profiles[name]["args"] != selected[name] for name in names
+            ):
+                raise ProfileError(
+                    f"{target} changed. Review the updated settings first."
+                )
+        except ProfileError as error:
+            self.action_reload()
+            self.fail(str(error))
+            return
         for name in names:
             if name not in self.servers and name in self.profiles:
                 self.start_server(name)
 
     def start_server(self, name: str) -> None:
         try:
-            pid = servers.start(name)
+            pid = servers.start(name, self.profiles[name]["args"])
         except (OSError, RuntimeError) as error:
             self.fail(str(error))
             return

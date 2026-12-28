@@ -12,9 +12,16 @@ from pathlib import Path
 import click
 
 from llamacpp_tuner import servers
-from llamacpp_tuner.backends.comfyui import data_dir
+from llamacpp_tuner.backends.base import installed_python
+from llamacpp_tuner.backends.comfyui import comfyui_dir, data_dir
 from llamacpp_tuner.cache import get_profiles_path
-from llamacpp_tuner.profiles import edit_profiles, load_profiles
+from llamacpp_tuner.profiles import (
+    ProfileError,
+    edit_profiles,
+    load_profiles,
+    load_stacks,
+)
+from llamacpp_tuner.serve import parse_profile
 from llamacpp_tuner.video import (
     ASPECTS,
     FILES,
@@ -87,14 +94,33 @@ OUT = click.option(
 )
 
 
+def check_video_profile(profiles: dict[str, str]) -> str | None:
+    """Video jobs stage files under the managed ComfyUI data directory."""
+    args = profiles.get(VIDEO_PROFILE)
+    if args is None:
+        if VIDEO_PROFILE in load_stacks():
+            raise ProfileError("Rename the 'video' stack before setting up ComfyUI.")
+        return None
+    params = parse_profile(args, VIDEO_PROFILE)
+    if (
+        params["backend"] != "comfyui"
+        or Path(params["model"]).expanduser().resolve() != data_dir().resolve()
+    ):
+        raise ProfileError(
+            f"The 'video' profile must run {data_dir()} --backend comfyui. "
+            f"Rename the existing profile in {get_profiles_path()} or choose another LCT_PROFILES file."
+        )
+    return args
+
+
 def setup_video() -> None:
     """Add the default ComfyUI profile and download missing video models."""
     with edit_profiles() as profiles:
-        if VIDEO_PROFILE not in profiles:
-            data_dir().mkdir(parents=True, exist_ok=True)
+        if not check_video_profile(profiles):
             args = [str(data_dir()), "--backend", "comfyui", "--port", "8188"]
             profiles[VIDEO_PROFILE] = shlex.join(args)
             click.echo(f"Added profile '{VIDEO_PROFILE}' to {get_profiles_path()}")
+    data_dir().mkdir(parents=True, exist_ok=True)
     if missing := missing_files():
         click.echo(f"Downloading {len(missing)} model files…")
         download_files(missing)
@@ -144,11 +170,11 @@ def _labels(
 
 def video_server() -> str:
     """The video profile's address; starts it first when it is not running."""
-    if VIDEO_PROFILE not in load_profiles():
+    if not (args := check_video_profile(load_profiles())):
         raise click.ClickException(
             f"No '{VIDEO_PROFILE}' profile. Run 'lct setup --backend comfyui' first."
         )
-    active = servers.running()
+    active = servers.running(expected={VIDEO_PROFILE: args})
     if VIDEO_PROFILE in active:
         pid = active[VIDEO_PROFILE]
     else:
@@ -162,8 +188,8 @@ def video_server() -> str:
                 "Stop servers with 'lct down NAME'."
             )
         click.echo(f"Starting ComfyUI ('lct down {VIDEO_PROFILE}' stops it)…")
-        pid = servers.start(VIDEO_PROFILE)
-    while not (address := servers.url(VIDEO_PROFILE)):
+        pid = servers.start(VIDEO_PROFILE, args)
+    while not (address := servers.url(VIDEO_PROFILE, expected="comfyui")):
         if not servers.alive(pid):
             raise click.ClickException(
                 f"ComfyUI exited; see {servers.log_path(VIDEO_PROFILE)}"
@@ -465,9 +491,9 @@ def guide(ref: bool) -> None:
 @video.command(name="status")
 def video_status() -> None:
     """Show whether ComfyUI, its model files and the video server are ready."""
-    installed = (data_dir().parent / "venv" / "bin" / "python").is_file()
+    installed = installed_python(comfyui_dir())
     click.echo(f"ComfyUI    {'installed' if installed else 'not installed'}")
-    profile = VIDEO_PROFILE in load_profiles()
+    profile = check_video_profile(load_profiles())
     click.echo(f"Profile    {VIDEO_PROFILE if profile else 'missing'}")
     missing = missing_files()
     click.echo(
@@ -475,7 +501,7 @@ def video_status() -> None:
         + (f", missing: {', '.join(missing)}" if missing else "")
     )
     pid = servers.running().get(VIDEO_PROFILE)
-    address = servers.url(VIDEO_PROFILE) if pid else ""
+    address = servers.url(VIDEO_PROFILE, expected="comfyui") if pid else ""
     click.echo(f"Server     {address or ('loading' if pid else 'stopped')}")
     gpu = servers.system()
     if "vram_total" in gpu:

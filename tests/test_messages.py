@@ -204,6 +204,30 @@ def test_stream_opens_and_closes_one_block_per_kind():
     assert sent[-2]["usage"]["output_tokens"] == 4
 
 
+def test_interleaved_tool_calls_keep_their_arguments_in_one_block_each():
+    stream = Stream("m")
+    starts = [
+        {"index": i, "id": f"c{i}", "function": {"name": "read", "arguments": '{"p":'}}
+        for i in (0, 1)
+    ]
+    ends = [{"index": i, "function": {"arguments": f'"{i}.txt"}}'}} for i in (1, 0)]
+    first = stream.feed({"choices": [{"delta": {"tool_calls": starts}}]})
+    assert events(b"".join(first))[1]["delta"]["partial_json"] == '{"p":'
+    last = stream.feed(
+        {"choices": [{"delta": {"tool_calls": ends}, "finish_reason": "tool_calls"}]}
+    )
+    sent = events(b"".join(first + last + stream.finish()))
+
+    for i in (0, 1):
+        start, *parts, stop = [e for e in sent if e.get("index") == i]
+        assert start["content_block"]["id"] == f"c{i}"
+        assert stop["type"] == "content_block_stop"
+        assert json.loads("".join(p["delta"]["partial_json"] for p in parts)) == {
+            "p": f"{i}.txt"
+        }
+    assert [e["index"] for e in sent if "index" in e] == [0] * 4 + [1] * 4
+
+
 class FakeLoom(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -250,6 +274,44 @@ def post(url, data):
     )
     with urllib.request.urlopen(request, timeout=10) as response:
         return response.read()
+
+
+@pytest.mark.parametrize("upstream_error", [False, True])
+def test_an_interrupted_message_stream_reports_an_error(upstream_error):
+    class InterruptedLoom(FakeLoom):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n')
+            if upstream_error:
+                self.wfile.write(b'data: {"error":{"message":"out of memory"}}\n\n')
+                self.wfile.write(b"data: [DONE]\n\n")
+
+    loom = ThreadingHTTPServer(("127.0.0.1", 0), InterruptedLoom)
+    server = make_server("127.0.0.1", 0, f"127.0.0.1:{loom.server_address[1]}")
+    for s in (loom, server):
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    message = {
+        "model": "m",
+        "max_tokens": 9,
+        "stream": True,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    try:
+        sent = events(
+            post(f"http://127.0.0.1:{server.server_address[1]}/v1/messages", message)
+        )
+    finally:
+        server.shutdown()
+        loom.shutdown()
+
+    assert sent[-1]["type"] == "error"
+    assert sent[-1]["error"]["type"] == "api_error"
+    if upstream_error:
+        assert sent[-1]["error"]["message"] == "out of memory"
+    assert not any(e["type"] in {"message_delta", "message_stop"} for e in sent)
 
 
 def test_server_translates_messages_and_forwards_the_rest():

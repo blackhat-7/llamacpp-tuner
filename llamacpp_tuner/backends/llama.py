@@ -40,6 +40,21 @@ def get_llama_binary(name: str = "llama-server") -> Path | None:
     return _managed_binary(get_llama_dir(), name)
 
 
+def _clone_source(source_dir: Path) -> None:
+    # A prebuilt installation or local files can already share this directory.
+    with tempfile.TemporaryDirectory(dir=source_dir) as scratch:
+        subprocess.run(
+            ["git", "clone", "--depth", "1", LLAMA_REPO_URL, scratch], check=True
+        )
+        entries = list(Path(scratch).iterdir())
+        for entry in entries:
+            target = source_dir / entry.name
+            if target.exists() or target.is_symlink():
+                raise FileExistsError(f"Cannot install llama.cpp over {target}.")
+        for entry in entries:
+            entry.rename(source_dir / entry.name)
+
+
 def build_from_source(
     force: bool = False, extra_cmake_args: Sequence[str] = ()
 ) -> Path:
@@ -49,16 +64,8 @@ def build_from_source(
 
     if (binary := _managed_binary(source_dir)) and not force:
         return binary
-    if force and build_dir.exists():
-        shutil.rmtree(build_dir)
-
     if not (source_dir / ".git").exists():
-        if source_dir.exists():
-            shutil.rmtree(source_dir)
-        subprocess.run(
-            ["git", "clone", "--depth", "1", LLAMA_REPO_URL, str(source_dir)],
-            check=True,
-        )
+        _clone_source(source_dir)
 
     configure = ["cmake", "-S", str(source_dir), "-B", str(build_dir)]
     nvcc = shutil.which("nvcc")
@@ -67,16 +74,27 @@ def build_from_source(
     elif shutil.which("vulkaninfo"):
         configure.append("-DGGML_VULKAN=ON")
     configure.extend(extra_cmake_args)
-    subprocess.run(configure, check=True)
-
     jobs = min(os.cpu_count() or 4, 4) if nvcc else os.cpu_count() or 4
-    subprocess.run(
-        ["cmake", "--build", str(build_dir), "--config", "Release", "-j", str(jobs)],
-        check=True,
-    )
-    if not (binary := _managed_binary(source_dir)):
-        raise RuntimeError("Build succeeded but llama-server was not created.")
-    return binary
+    build = ["cmake", "--build", str(build_dir), "--config", "Release", "-j", str(jobs)]
+
+    # CMake embeds absolute paths, so build in place and move the old build aside.
+    with tempfile.TemporaryDirectory(dir=source_dir) as scratch:
+        previous = Path(scratch) / "previous"
+        had_build = os.path.lexists(build_dir)
+        if force and had_build:
+            build_dir.rename(previous)
+        try:
+            subprocess.run(configure, check=True)
+            subprocess.run(build, check=True)
+            if not (binary := _managed_binary(source_dir)):
+                raise RuntimeError("Build succeeded but llama-server was not created.")
+            return binary
+        except BaseException:
+            if (force or not had_build) and build_dir.exists():
+                build_dir.rename(Path(scratch) / "failed")
+            if force and had_build:
+                previous.rename(build_dir)
+            raise
 
 
 def _release_assets() -> list[tuple[str, str]]:
@@ -180,6 +198,11 @@ def list_devices(binary: Path) -> str:
     result = subprocess.run(
         [str(binary), "--list-devices"], capture_output=True, text=True, check=False
     )
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        raise RuntimeError(
+            f"{binary} --list-devices exited with code {result.returncode}. {detail}"
+        )
     return (result.stdout or result.stderr).strip()
 
 
@@ -197,7 +220,8 @@ def run_server(
     args: list[str], env: dict[str, str] | None = None, binary: Path | None = None
 ) -> None:
     """Run llama-server in the foreground; env adds variables to its environment."""
-    binary = binary or get_llama_binary()
+    # A Path strips "./", which would let the shell search path win instead.
+    binary = binary.absolute() if binary else get_llama_binary()
     if not binary:
         raise FileNotFoundError(
             "llama-server not found. Install it or run 'lct setup'."
@@ -205,11 +229,13 @@ def run_server(
     run_process([str(binary), *args], env=env)
 
 
-def pick_projector(model: str, mmproj: Path | None, no_mmproj: bool) -> Path | None:
+def pick_projector(
+    repo: str | None, mmproj: Path | None, no_mmproj: bool
+) -> Path | None:
     """Use an explicit projector, else a repository's downloaded one."""
-    if mmproj or no_mmproj or model.lower().endswith(".gguf"):
+    if mmproj or no_mmproj or not repo:
         return mmproj
-    return get_mmproj_path(model)
+    return get_mmproj_path(repo)
 
 
 def validate(options: ServeOptions) -> None:
@@ -221,7 +247,8 @@ def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
     """Run llama-server for a GGUF path or a downloaded repository."""
     validate(options)
     model_path = resolve_model(model, quant=options.quant, filename=options.filename)
-    mmproj = pick_projector(model, options.mmproj, options.no_mmproj)
+    repo = model if options.quant or options.filename else None
+    mmproj = pick_projector(repo, options.mmproj, options.no_mmproj)
     if options.no_mmproj_offload and not mmproj:
         raise UnsupportedOptionError(
             "--no-mmproj-offload requires --mmproj or a downloaded repository projector."
@@ -256,6 +283,9 @@ def setup(force: bool, cmake_args: tuple[str, ...], torch_index: str | None) -> 
 
 
 def address(line: str) -> str:
-    if "listening on" in line:
-        return line.split("listening on")[-1].strip()
+    prefix, _, url = line.partition("listening on ")
+    if prefix.endswith((": ", "server is ")) and url.startswith(
+        ("http://", "https://")
+    ):
+        return url.split()[0]
     return ""

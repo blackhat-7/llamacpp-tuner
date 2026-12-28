@@ -1,6 +1,7 @@
 """What every backend shares: the serve options, the usage error, the engine
 build script runner and the foreground process runner."""
 
+import contextlib
 import os
 import signal
 import subprocess
@@ -8,6 +9,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+
+import psutil
 
 from llamacpp_tuner.cache import get_cache_dir, get_checkout_dir
 
@@ -63,6 +66,12 @@ class UnsupportedOptionError(Exception):
     """An option this engine cannot take; the CLI shows it as a usage error."""
 
 
+def installed_python(root: Path) -> Path | None:
+    """uv creates Python before it finishes installing an engine's dependencies."""
+    python = root / "venv/bin/python"
+    return python if python.is_file() and not (root / ".installing").exists() else None
+
+
 def build_engine(name: str, force: bool) -> str:
     """Run the repository's engines/<name>/build.sh, which rebuilds the engine
     with our changes under the cache dir."""
@@ -84,6 +93,17 @@ def build_engine(name: str, force: bool) -> str:
     return f"{name}: built by {script}"
 
 
+def _abort_start(server: subprocess.Popen[bytes]) -> None:
+    # The server can share a process group with the caller, so target its tree.
+    if server.poll() is not None:
+        return
+    with contextlib.suppress(psutil.Error):
+        for child in psutil.Process(server.pid).children(recursive=True):
+            with contextlib.suppress(psutil.Error):
+                child.kill()
+    server.kill()
+
+
 def run_process(
     command: list[str],
     env: dict[str, str] | None = None,
@@ -91,25 +111,29 @@ def run_process(
     on_start: Callable[[subprocess.Popen[bytes]], None] | None = None,
 ) -> None:
     """Run a server in the foreground until it exits or lct is stopped."""
-    with subprocess.Popen(
-        command, env={**os.environ, **env} if env else None, cwd=cwd
-    ) as server:
-        # Without this, a SIGTERM to lct kills only the wrapper and orphans
-        # the server, leaving the model resident in VRAM.
-        def shutdown(signum: int, frame: object) -> None:
-            server.terminate()
-
-        previous = {
-            sig: signal.signal(sig, shutdown) for sig in (signal.SIGINT, signal.SIGTERM)
-        }
-        try:
+    # Ctrl+C and lct down signal the entire group. A caught signal resets on
+    # exec, so even a background shell's ignored SIGINT reaches the child once.
+    previous = {signal.SIGINT: signal.signal(signal.SIGINT, lambda *_: None)}
+    try:
+        with subprocess.Popen(
+            command, env={**os.environ, **env} if env else None, cwd=cwd
+        ) as server:
+            # SIGTERM may target only the wrapper.
+            previous[signal.SIGTERM] = signal.signal(
+                signal.SIGTERM, lambda *_: server.terminate()
+            )
             if on_start:
-                on_start(server)
+                try:
+                    on_start(server)
+                except BaseException:
+                    # Popen waits on context exit, even for failed readiness checks.
+                    _abort_start(server)
+                    raise
             code = server.wait()
-        finally:
-            for sig, handler in previous.items():
-                if handler is not None:
-                    signal.signal(sig, handler)
+    finally:
+        for sig, handler in previous.items():
+            if handler is not None:
+                signal.signal(sig, handler)
 
     if code < 0 and -code not in (signal.SIGINT, signal.SIGTERM):
         raise RuntimeError(

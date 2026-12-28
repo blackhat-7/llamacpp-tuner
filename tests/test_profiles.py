@@ -105,6 +105,16 @@ def test_a_cache_dir_that_needs_quoting_is_refused_for_lct_home(tmp_path, monkey
     # Such a path is never written back as ${LCT_HOME}, so it stays readable.
     write_profiles({"b": f"'{home}/m.gguf'"})
     assert "${LCT_HOME}" not in (home / "aliases.toml").read_text()
+    result = CliRunner().invoke(main, ["save", "new", "${LCT_HOME}/m.gguf"])
+    assert result.exit_code != 0
+    assert load_profiles() == {"b": f"'{home}/m.gguf'"}
+
+
+def test_save_keeps_control_characters_readable():
+    args = ["model.gguf", "--env", "X=a\x7fb"]
+    result = CliRunner().invoke(main, ["save", "chat", *args])
+    assert result.exit_code == 0
+    assert shlex.split(load_profiles()["chat"]) == args
 
 
 def test_save_uses_private_file_and_preserves_stack_and_quoted_args(
@@ -140,6 +150,10 @@ def test_save_uses_private_file_and_preserves_stack_and_quoted_args(
     [
         ["../other", "model"],
         ["stacks", "model"],
+        ["chat", "", "--backend", "command", "--port", "8000"],
+        ["chat", "model", "--quant", ""],
+        ["chat", "model", "--file", ""],
+        ["chat", "model", "--host", ""],
         ["chat", "model", "--ctx", "0"],
         ["chat", "model", "--env", "=broken"],
         ["chat", "program", "--backend", "command"],
@@ -167,6 +181,7 @@ def test_invalid_save_keeps_existing_file(tmp_path, args):
         '[stacks]\na = ["a"]',
         "[stacks]\ns = []",
         '[stacks]\ns = ["missing"]',
+        '[stacks]\ns = ["a", "a"]',
     ],
 )
 def test_malformed_stack_fails_before_start(tmp_path, bad):

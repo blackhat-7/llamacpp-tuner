@@ -106,3 +106,33 @@ def test_import_needs_a_downloaded_base(tmp_path, monkeypatch):
 
     assert result.exit_code != 0
     assert "lct pull Qwen/Qwen3-4B --all" in result.output
+
+
+def test_import_handles_invalid_adapter_metadata(tmp_path):
+    for data in ["[]", '{"base_model_name_or_path": 12}']:
+        (tmp_path / "adapter_config.json").write_text(data)
+        result = CliRunner().invoke(
+            main, ["import", str(tmp_path), "--name", "style", "-q", "Q4_K_M"]
+        )
+        assert result.exit_code == 1 and "adapter_config.json" in result.output
+
+
+def test_concurrent_import_cannot_replace_a_finished_model(tmp_path, monkeypatch):
+    adapter, _ = _setup(tmp_path, monkeypatch)
+    out = tmp_path / "models/imported/style-Q4.gguf"
+
+    def run(command, check):
+        if "llama-quantize" in command[0]:
+            out.write_text("first")
+            write_profiles({"style": str(out)})
+            Path(command[2]).write_text("second")
+
+    args = ["import", str(adapter), "--name", "style", "-q", "Q4"]
+    with (
+        patch("llamacpp_tuner.lora.get_llama_binary", side_effect=Path),
+        patch("llamacpp_tuner.lora.subprocess.run", side_effect=run),
+    ):
+        assert CliRunner().invoke(main, args).exit_code == 1
+        assert out.read_text() == "first" and load_profiles() == {"style": str(out)}
+        assert CliRunner().invoke(main, [*args, "--force"]).exit_code == 0
+        assert out.read_text() == "second"

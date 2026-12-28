@@ -167,7 +167,7 @@ def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
     """Run Loom for a model package; MODEL is the package directory."""
     validate(options)
     run_loom(
-        Path(model).expanduser(),
+        Path(model).expanduser().absolute(),
         shlex.split(options.extra_args),
         env=env,
         host=options.host or "127.0.0.1",

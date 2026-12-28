@@ -288,7 +288,10 @@ def test_make_needs_exactly_one_prompt(tmp_path):
 
 def test_video_refuses_a_busy_gpu(monkeypatch):
     with (
-        patch("llamacpp_tuner.video_cli.load_profiles", return_value={"video": "x"}),
+        patch(
+            "llamacpp_tuner.video_cli.load_profiles",
+            return_value={"video": f"{comfyui.data_dir()} --backend comfyui"},
+        ),
         patch("llamacpp_tuner.video_cli.missing_for", return_value=[]),
         patch(
             "llamacpp_tuner.video_cli.servers.running",
@@ -393,10 +396,10 @@ def test_wait_stops_at_a_crash_in_the_server_log(monkeypatch, tmp_path):
 
 
 def test_comfyui_starts_with_the_rocm_fix_node(tmp_path):
-    python = tmp_path / "python"
-    python.write_text("")
+    python = tmp_path / "comfyui/venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.touch()
     with (
-        patch("llamacpp_tuner.backends.comfyui._python", return_value=python),
         patch("llamacpp_tuner.backends.comfyui.run_process") as run_process,
         patch("llamacpp_tuner.backends.comfyui.resource.setrlimit"),
     ):
@@ -405,9 +408,49 @@ def test_comfyui_starts_with_the_rocm_fix_node(tmp_path):
     node = tmp_path / "custom_nodes" / "lct_rocm_fix.py"
     compile(node.read_text(), str(node), "exec")
     assert "Qwen35VisionPatchEmbed" in node.read_text()
+    assert run_process.call_args.args[0][0] == str(python)
     assert run_process.call_args.args[0][-4:] == [
         "--base-directory",
         str(tmp_path),
         "--port",
         "8188",
     ]
+
+
+@pytest.mark.parametrize("value", ["m.gguf", "/other --backend comfyui"])
+def test_video_rejects_an_unrelated_profile_before_install_or_use(tmp_path, value):
+    (tmp_path / "aliases.toml").write_text(f'video = "{value}"\n')
+    with (
+        patch.object(comfyui, "install_comfyui") as install,
+        patch("llamacpp_tuner.video_cli.download_files") as download,
+        patch("llamacpp_tuner.video_cli.missing_for", return_value=[]),
+        patch.object(servers, "system", return_value={}),
+        patch.object(servers, "running", return_value={"video": 100}),
+        patch.object(servers, "url", return_value="http://example.invalid"),
+        patch("llamacpp_tuner.video_cli.submit") as submit,
+        patch("llamacpp_tuner.video_cli.wait", side_effect=RuntimeError("wrong API")),
+    ):
+        for command in [["setup", "--backend", "comfyui"], ["video", "make", "a cat"]]:
+            result = CliRunner().invoke(main, command)
+            assert result.exit_code == 1 and "profile" in result.output.lower()
+        install.assert_not_called()
+        download.assert_not_called()
+        submit.assert_not_called()
+
+
+def test_video_checks_the_running_server_even_after_profile_change(tmp_path):
+    (tmp_path / "aliases.toml").write_text(
+        f'video = "{comfyui.data_dir()} --backend comfyui"\n'
+    )
+    servers.log_path("video").write_text(
+        "main: server is listening on http://127.0.0.1:8080\n"
+    )
+    with (
+        patch.object(servers, "running", return_value={"video": 100}),
+        patch("llamacpp_tuner.video_cli.missing_for", return_value=[]),
+        patch("llamacpp_tuner.video_cli.submit") as submit,
+        patch("llamacpp_tuner.video_cli.wait", side_effect=RuntimeError("wrong API")),
+    ):
+        result = CliRunner().invoke(main, ["video", "make", "a cat"])
+    submit.assert_not_called()
+    assert result.exit_code == 1 and "comfyui" in result.output.lower()

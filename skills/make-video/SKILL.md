@@ -10,6 +10,7 @@ Use `lct` from an installed tool or `uv run lct` from a checkout. H3 generates v
 ## 1. Check readiness
 
 - Run `lct video status` and `lct ps --json`. Check ComfyUI, the `video` profile and the model files. Verify ffmpeg and ffprobe separately. Note whether a server is already running. Video starts ComfyUI automatically. The terminal UI omits video profiles.
+- Keep the `video` name for ComfyUI with its managed data directory. If another profile or stack uses that name, preserve it. Choose a separate `LCT_PROFILES` file and an independent `LCT_HOME` for a separate deployment.
 - Check memory on the actual GPU. The RX 7900 XTX tests needed about 18 GiB free on a single card. Status may omit memory or show a different device on mixed systems. Run one job at a time. Leave power limits unchanged. Do not stop another workload without authorization.
 - If files or the profile are missing, `lct setup --backend comfyui` installs the environment and models. Check disk space and approval for about 80 GB of first-time downloads. Use a compatible PyTorch index for the device. The tested AMD setup used `--torch-index https://download.pytorch.org/whl/rocm7.2`. Check the result with `lct video status` again.
 - Use permitted reference media. Check the model's terms and the destination's rules before commercial or public use. Never publish as part of rendering.

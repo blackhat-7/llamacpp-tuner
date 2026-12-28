@@ -269,6 +269,9 @@ def test_up_starts_a_stack_waits_and_down_stops_it(monkeypatch, tmp_path):
         assert "a: http://127.0.0.1:9" in result.output
         assert set(servers.running()) == {"a", "b"}
         assert "b " in CliRunner().invoke(main, ["ps"]).output
+        active = servers.running()
+        assert CliRunner().invoke(main, ["up", "both", "--timeout", "5"]).exit_code == 0
+        assert servers.running() == active
 
         result = CliRunner().invoke(main, ["down"])
         assert "a: stopped" in result.output and "b: stopped" in result.output
@@ -289,7 +292,7 @@ def test_a_server_leaves_the_callers_cgroup(monkeypatch):
         "llamacpp_tuner.servers.LCT", [sys.executable, "-c", FAKE_SERVER]
     )
     ours = Path("/proc/self/cgroup").read_text()
-    pid = servers.start("a")
+    pid = servers.start("a", "m.gguf")
     cgroup = Path(f"/proc/{pid}/cgroup")
     try:
         deadline = time.monotonic() + 10
@@ -728,3 +731,120 @@ def test_wait_timeout_keeps_loading_server_visible_and_stoppable(tmp_path):
     ):
         assert runner.invoke(main, ["down", "chat"]).exit_code == 0
         stop.assert_called_once_with(123)
+
+
+def test_explicit_server_and_repository_win_over_other_files(
+    monkeypatch, tmp_path, capfd
+):
+    monkeypatch.chdir(tmp_path)
+    repo = tmp_path / "models/org%2Fm.gguf"
+    repo.mkdir(parents=True)
+    model, projector = repo / "m-Q8_0.gguf", repo / "mmproj.gguf"
+    model.touch()
+    projector.touch()
+    Path("org").mkdir()
+    Path("org/m.gguf").touch()
+    Path("demo").write_text('#!/bin/sh\necho "selected $@"\n')
+    Path("demo").chmod(0o755)
+    other = tmp_path / "bin/demo"
+    other.parent.mkdir()
+    other.write_text("#!/bin/sh\necho wrong\n")
+    other.chmod(0o755)
+    monkeypatch.setenv("PATH", str(other.parent))
+
+    args = ["serve", "org/m.gguf", "-q", "Q8_0", "--server", "./demo"]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert capfd.readouterr().out.strip() == f"selected -m {model} --mmproj {projector}"
+
+
+@pytest.mark.parametrize("flag", ["--file", "--quant"])
+def test_no_fallback_to_local_file_for_missing_repository_selection(tmp_path, flag):
+    model = tmp_path / "local-Q4_K_M.gguf"
+    model.touch()
+    with patch("llamacpp_tuner.backends.llama.run_server") as run:
+        result = CliRunner().invoke(main, ["serve", str(model), flag, "absent"])
+    assert result.exit_code != 0 and "Error:" in result.output
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", ["jeeves", "comfyui", "loom"])
+def test_model_paths_still_work_after_backend_changes_directory(
+    monkeypatch, tmp_path, backend
+):
+    monkeypatch.chdir(tmp_path)
+    model = tmp_path / "relative/model"
+    model.mkdir(parents=True)
+    with patch(f"llamacpp_tuner.backends.{backend}.run_{backend}") as launch:
+        result = CliRunner().invoke(
+            main, ["serve", "relative/model", "--backend", backend]
+        )
+    assert result.exit_code == 0, result.output
+    args = launch.call_args.args[0]
+    assert args[1] == str(model) if backend == "jeeves" else args == model
+
+
+def test_strata_resolves_a_relative_working_directory(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    python = tmp_path / "engine/.venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    config = tmp_path / "config.json"
+    config.write_text('{"cwd": "engine"}')
+    with patch.object(strata, "run_process") as run:
+        strata.run_strata(config, [])
+    assert run.call_args.args[0][0] == str(python)
+
+
+@pytest.mark.parametrize("bad", ["[]", '{"cwd":4}'])
+def test_invalid_strata_config_is_a_cli_error(tmp_path, bad):
+    config = tmp_path / "config.json"
+    config.write_text(bad)
+    result = CliRunner().invoke(main, ["serve", str(config), "--backend", "strata"])
+    assert result.exit_code == 1 and str(config) in result.output
+
+
+def test_readiness_requires_a_real_announcement_and_strips_color():
+    ready = servers.Readiness()
+    assert not ready.feed("worker is not listening on 8080 yet")
+    assert not ready.feed("worker is not listening on http://localhost:9")
+    assert (
+        ready.feed("srv  llama_server: listening on \x1b[32mhttp://h:5\x1b[0m")
+        == "http://h:5"
+    )
+    assert ready.feed("srv  server_on_li: listening on https://h:6") == "https://h:6"
+
+
+def test_up_uses_the_validated_profile_even_if_concurrently_replaced(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "aliases.toml"
+    monkeypatch.setenv("LCT_PROFILES", str(path))
+    model = tmp_path / "m.gguf"
+    model.touch()
+    binary = tmp_path / "engine"
+    binary.write_text(
+        '#!/bin/sh\necho "main: server is listening on http://h:7"\nexec sleep 15\n'
+    )
+    binary.chmod(0o755)
+    write_profiles(
+        {"chat": f"{model} --server {binary} --env X=private --no-keep-awake"}
+    )
+    start = servers.start
+
+    def race(*args, **kwargs):
+        write_profiles({"chat": "other.gguf --server /does/not/exist --no-keep-awake"})
+        return start(*args, **kwargs)
+
+    monkeypatch.setattr(servers, "start", race)
+    runner = CliRunner()
+    try:
+        result = runner.invoke(main, ["up", "--timeout", "5", "chat"])
+        assert result.exit_code == 0 and "http://h:7" in result.output, result.output
+        assert "private" not in servers.log_path("chat").read_text()
+        assert "private" not in (tmp_path / "servers/chat.json").read_text()
+        again = runner.invoke(main, ["up", "--timeout", "5", "chat"])
+        assert again.exit_code == 1 and "lct down" in again.output
+        assert "chat" in servers.running()
+    finally:
+        runner.invoke(main, ["down", "chat"])

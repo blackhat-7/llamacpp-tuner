@@ -81,6 +81,8 @@ def _validate(profiles: dict, stacks: dict) -> None:
         for member in members:
             if not isinstance(member, str) or member not in profiles:
                 raise ProfileError(f"Unknown profile or stack: {member} (in '{name}')")
+        if len(set(members)) != len(members):
+            raise ProfileError(f"Stack '{name}' lists the same profile more than once.")
 
 
 def _read() -> tuple[dict[str, str], dict[str, list[str]]]:
@@ -132,19 +134,23 @@ def edit_profiles() -> Iterator[dict[str, str]]:
         raise ProfileError(f"Cannot edit {get_profiles_path()}: {error}") from error
 
 
+def _toml(value: str | list[str]) -> str:
+    # TOML forbids a literal DEL even though JSON permits it.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
+
+
 def write_profiles(profiles: dict[str, str]) -> None:
     """Replace every profile, keeping stacks. Rewriting drops comments."""
     stacks = load_stacks()
     _validate(profiles, stacks)
     lines = [
-        f"{json.dumps(key, ensure_ascii=False)} = {json.dumps(_collapse(value), ensure_ascii=False)}\n"
+        f"{_toml(key)} = {_toml(_collapse(_expand(value)))}\n"
         for key, value in profiles.items()
     ]
     if stacks:
         lines.append("\n[stacks]\n")
         lines += [
-            f"{json.dumps(key, ensure_ascii=False)} = {json.dumps(members, ensure_ascii=False)}\n"
-            for key, members in stacks.items()
+            f"{_toml(key)} = {_toml(members)}\n" for key, members in stacks.items()
         ]
     try:
         path = get_profiles_path().resolve()

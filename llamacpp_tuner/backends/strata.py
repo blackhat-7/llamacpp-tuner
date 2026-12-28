@@ -32,8 +32,13 @@ def run_strata(
             "'lct setup --backend strata' (engines/strata/build.sh)."
         )
     # The Strata checkout; a config's "cwd" lets configs live apart from it.
-    cwd = json.loads(config.read_text()).get("cwd")
-    folder = Path(cwd).expanduser() if cwd else config.parent
+    settings = json.loads(config.read_text())
+    if not isinstance(settings, dict) or not isinstance(settings.get("cwd", ""), str):
+        raise ValueError(
+            f"Expected a JSON object with an optional cwd path in {config}."
+        )
+    cwd = settings.get("cwd")
+    folder = Path(cwd).expanduser().absolute() if cwd else config.parent
     python = folder / ".venv" / "bin" / "python"
     if not python.is_file():
         raise FileNotFoundError(

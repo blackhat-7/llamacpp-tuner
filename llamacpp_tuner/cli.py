@@ -6,14 +6,13 @@ import signal
 import sqlite3
 import subprocess
 import time
-from dataclasses import fields
 from pathlib import Path
 
 import click
 
 from llamacpp_tuner import __version__, servers
 from llamacpp_tuner.backends import BACKENDS
-from llamacpp_tuner.backends.base import ServeOptions, UnsupportedOptionError
+from llamacpp_tuner.backends.base import UnsupportedOptionError
 from llamacpp_tuner.cache import get_models_dir, get_profiles_path
 from llamacpp_tuner.downloader import (
     download_mmproj,
@@ -32,15 +31,8 @@ from llamacpp_tuner.profiles import (
     load_profiles,
     validate_name,
 )
-from llamacpp_tuner.video_cli import setup_video, video
-
-BACKEND = click.option(
-    "--backend",
-    type=click.Choice(list(BACKENDS)),
-    default="llama",
-    show_default=True,
-    help="Use command to run an executable you installed.",
-)
+from llamacpp_tuner.serve import BACKEND, parse_profile, serve, split_profile
+from llamacpp_tuner.video_cli import check_video_profile, setup_video, video
 
 
 class _ProfileGroup(click.Group):
@@ -53,7 +45,7 @@ class _ProfileGroup(click.Group):
                 and not args[1].startswith("-")
                 and (saved := load_profiles().get(args[1])) is not None
             ):
-                args = ["serve", *_split_profile(saved, args[1]), *args[2:]]
+                args = ["serve", *split_profile(saved, args[1]), *args[2:]]
         except ProfileError as error:
             raise click.ClickException(str(error)) from error
         return super().parse_args(ctx, args)
@@ -90,6 +82,8 @@ def setup(
     """Find or download llama-server for this GPU (--cmake-arg builds it), build
     Strata, Pyroclast or Loom from engines/, or install Jeeves or ComfyUI."""
     try:
+        if backend == "comfyui":
+            check_video_profile(load_profiles())
         click.echo(BACKENDS[backend].setup(force, cmake_arg, torch_index))
         if backend == "comfyui":
             setup_video()
@@ -155,153 +149,15 @@ def pull(
         raise click.ClickException(str(error)) from error
 
 
-@main.command()
-@click.argument("model")
-@click.option("--quant", "-q", help="Exact quant for a downloaded repository")
-@click.option("--file", "filename", help="Exact GGUF filename for a repository")
-@click.option("--ctx", "-c", type=click.IntRange(min=1))
-@click.option("--host", "-h")
-@click.option("--port", "-p", type=click.IntRange(min=1, max=65535))
-@click.option(
-    "--mmproj",
-    type=click.Path(path_type=Path),
-    help="Explicit multimodal projector for a local model",
-)
-@click.option("--no-mmproj", is_flag=True, help="Disable multimodal support")
-@click.option("--no-mmproj-offload", is_flag=True, help="Keep the projector off GPU")
-@click.option(
-    "--extra-args",
-    "-e",
-    default="",
-    help="Quoted server arguments, split without a shell",
-)
-@click.option(
-    "--env",
-    "env",
-    multiple=True,
-    help="NAME=VALUE added to the server's environment; repeatable",
-)
-@click.option(
-    "--server",
-    type=click.Path(path_type=Path),
-    help="llama-server binary to run instead of the installed one",
-)
-@click.option(
-    "--keep-awake/--no-keep-awake",
-    default=True,
-    help="Keep AMD GPUs powered while the server runs (default); an idle card "
-    "with no display otherwise suspends and moves a Vulkan server's model to RAM",
-)
-@BACKEND
-def serve(
-    model: str,
-    quant: str | None,
-    filename: str | None,
-    ctx: int | None,
-    host: str | None,
-    port: int | None,
-    mmproj: Path | None,
-    no_mmproj: bool,
-    no_mmproj_offload: bool,
-    extra_args: str,
-    env: tuple[str, ...],
-    server: Path | None,
-    keep_awake: bool,
-    backend: str,
-) -> None:
-    """Run a server, overriding only explicitly supplied settings.
-
-    MODEL is a GGUF path, a downloaded repository, or a profile name.
-    With --backend jeeves, --ctx is Jeeves's --max-len and --extra-args go to
-    its server. With --backend strata, MODEL is the strata-<model>.json its setup
-    wrote; context and files live in that config. With --backend loom, MODEL is a
-    Loom model package directory; its preset (--extra-args '--preset=NAME') sets
-    context and drafting. With --backend comfyui, MODEL is ComfyUI's base
-    directory (models, input, output). Pyroclast takes a GGUF target and native server flags.
-
-    With --backend command, MODEL is an executable. Supply --port for the TCP
-    readiness check. Use {host} and {port} in --extra-args to pass the address
-    to the executable. The default host is 127.0.0.1.
-
-    lct serve python --backend command --port 8000 -e '-m http.server {port} --bind {host}'
-    """
-    options = ServeOptions(
-        quant=quant,
-        filename=filename,
-        ctx=ctx,
-        host=host,
-        port=port,
-        mmproj=mmproj,
-        no_mmproj=no_mmproj,
-        no_mmproj_offload=no_mmproj_offload,
-        extra_args=extra_args,
-        server=server,
-    )
-    _check_options(backend, env, options)
-    for flag, path in (("--server", server), ("--mmproj", mmproj)):
-        if path and not path.is_file():
-            raise click.UsageError(f"{flag} needs an existing file: {path}")
-
-    environment = dict(item.split("=", 1) for item in env)
-    if keep_awake:
-        # A server that cannot keep its GPU awake still runs; it only slows after idle gaps.
-        try:
-            if held := servers.keep_awake():
-                gpus = "GPU" if held == 1 else "GPUs"
-                click.echo(
-                    f"Keeping {held} AMD {gpus} powered while the server runs.",
-                    err=True,
-                )
-        except RuntimeError as error:
-            click.echo(f"Warning: {error}", err=True)
-
-    try:
-        BACKENDS[backend].serve(model, options, environment)
-    except UnsupportedOptionError as error:
-        raise click.UsageError(str(error)) from error
-    except (OSError, ValueError, RuntimeError) as error:
-        raise click.ClickException(str(error)) from error
-    except subprocess.CalledProcessError as error:
-        raise click.ClickException(
-            f"The server exited with code {error.returncode}."
-        ) from error
+main.add_command(serve)
 
 
-def _check_options(backend: str, env: tuple[str, ...], options: ServeOptions) -> None:
-    if options.quant and options.filename:
-        raise click.UsageError("--quant and --file cannot be combined.")
-    if options.mmproj and options.no_mmproj:
-        raise click.UsageError("--mmproj and --no-mmproj cannot be combined.")
-    if any("=" not in item or item.startswith("=") for item in env):
-        raise click.UsageError("--env needs NAME=VALUE.")
-    if options.server and backend != "llama":
-        raise click.UsageError(
-            "--server picks a llama-server binary; use it with llama.cpp."
-        )
-
-
-def _split_profile(args: str, name: str) -> list[str]:
-    try:
-        return shlex.split(args)
-    except ValueError as error:
-        raise ProfileError(f"Invalid profile {name!r}: {error}") from error
-
-
-def parse_profile(args: str, name: str = "") -> dict:
-    """Use the same options as serve, without running it or requiring local files."""
-    tokens = _split_profile(args, name)
-    try:
-        with serve.make_context("serve", tokens, help_option_names=[]) as ctx:
-            params = ctx.params
-            options = ServeOptions(
-                **{f.name: params[f.name] for f in fields(ServeOptions)}
-            )
-            _check_options(params["backend"], params["env"], options)
-            BACKENDS[params["backend"]].validate(options)
-            shlex.split(options.extra_args)
-            return params
-    except (click.UsageError, UnsupportedOptionError, ValueError) as error:
-        raise ProfileError(f"Invalid profile {name!r}: {error}") from error
+@main.command(name="_serve", hidden=True)
+@click.argument("name")
+def detached_serve(name: str) -> None:
+    """Read the profile checked by the caller without exposing it in argv."""
+    args = click.get_binary_stream("stdin").read().decode()
+    serve.main(args=split_profile(args, name), prog_name="lct serve")
 
 
 JSON_OUTPUT = click.option("--json", "as_json", is_flag=True, help="Print JSON.")
@@ -409,7 +265,7 @@ def import_adapter(
         raise click.ClickException(f"{name} already exists; --force replaces it.")
     try:
         base_dir = resolve_repository(base or adapter_base(adapter))
-        model = import_lora(adapter, base_dir, quant, out)
+        model = import_lora(adapter, base_dir, quant, out, force=force)
     except (OSError, ValueError) as error:
         raise click.ClickException(str(error)) from error
     except subprocess.CalledProcessError as error:
@@ -441,10 +297,10 @@ def up(names: tuple[str, ...], timeout: int | None) -> None:
     for name, args in selected.items():
         parse_profile(args, name)
     pending = {}
-    active = servers.running()
+    active = servers.running(expected=selected)
     try:
-        for name in selected:
-            pending[name] = active.get(name) or servers.start(name)
+        for name, args in selected.items():
+            pending[name] = active.get(name) or servers.start(name, args)
     except RuntimeError as error:
         raise click.ClickException(str(error)) from error
     deadline = time.monotonic() + timeout if timeout else None

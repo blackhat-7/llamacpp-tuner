@@ -270,8 +270,7 @@ class Stream:
     def __init__(self, model: str) -> None:
         self.index = -1  # the open content block, or the last one
         self.kind = ""  # "thinking", "text" or "tool_use" while a block is open
-        self.tools: dict[int, int] = {}  # OpenAI tool call index -> block index
-        self.stop = "end_turn"
+        self.pending: dict[int, list[dict]] = {}
         self.reason: str | None = None  # OpenAI's finish_reason
         self.usage: dict = {}
         message = {
@@ -310,13 +309,34 @@ class Stream:
             )
         ]
 
-    def _delta(self, index: int, delta: dict) -> bytes:
+    def _delta(self, delta: dict) -> bytes:
         return _event(
             "content_block_delta",
-            {"type": "content_block_delta", "index": index, "delta": delta},
+            {"type": "content_block_delta", "index": self.index, "delta": delta},
         )
 
+    def _tool(self, call: dict) -> list[bytes]:
+        events: list[bytes] = []
+        function = call.get("function") or {}
+        if self.kind != "tool_use":
+            events += self._open(
+                {
+                    "type": "tool_use",
+                    "id": call["id"],
+                    "name": function["name"],
+                    "input": {},
+                }
+            )
+        if arguments := function.get("arguments"):
+            events.append(
+                self._delta({"type": "input_json_delta", "partial_json": arguments})
+            )
+        return events
+
     def feed(self, chunk: dict) -> list[bytes]:
+        if error := chunk.get("error"):
+            message = error.get("message", error) if isinstance(error, dict) else error
+            raise http.client.HTTPException(str(message))
         events: list[bytes] = []
         self.usage = chunk.get("usage") or self.usage
         for choice in chunk.get("choices", []):
@@ -330,44 +350,44 @@ class Stream:
                     "type": "thinking_delta",
                     "thinking": delta["reasoning_content"],
                 }
-                events.append(self._delta(self.index, thinking))
+                events.append(self._delta(thinking))
             if delta.get("content"):
                 if self.kind != "text":
                     events += self._open({"type": "text", "text": ""})
                 text = {"type": "text_delta", "text": delta["content"]}
-                events.append(self._delta(self.index, text))
+                events.append(self._delta(text))
             for call in delta.get("tool_calls") or []:
-                function = call.get("function") or {}
-                if call.get("index", 0) not in self.tools:
-                    block = {
-                        "type": "tool_use",
-                        "id": call["id"],
-                        "name": function["name"],
-                    }
-                    events += self._open({**block, "input": {}})
-                    self.tools[call.get("index", 0)] = self.index
-                if function.get("arguments"):
-                    json_delta = {
-                        "type": "input_json_delta",
-                        "partial_json": function["arguments"],
-                    }
-                    events.append(
-                        self._delta(self.tools[call.get("index", 0)], json_delta)
-                    )
+                # OpenAI may interleave arguments. Anthropic closes one block
+                # before opening the next, so only the first call can stream live.
+                if index := call.get("index", 0):
+                    self.pending.setdefault(index, []).append(call)
+                else:
+                    events += self._tool(call)
             if choice.get("finish_reason"):
                 self.reason = choice["finish_reason"]
-                self.stop = STOP_REASONS.get(choice["finish_reason"], "end_turn")
         return events
 
     def finish(self) -> list[bytes]:
-        delta = {"stop_reason": self.stop, "stop_sequence": None}
+        if not self.reason:
+            raise http.client.HTTPException(
+                "The model stream ended without a finish reason"
+            )
+        events = self._close()
+        for index in sorted(self.pending):
+            for call in self.pending[index]:
+                events += self._tool(call)
+            events += self._close()
+        delta = {
+            "stop_reason": STOP_REASONS.get(self.reason, "end_turn"),
+            "stop_sequence": None,
+        }
         message_delta = {
             "type": "message_delta",
             "delta": delta,
             "usage": _usage(self.usage),
         }
         return [
-            *self._close(),
+            *events,
             _event("message_delta", message_delta),
             _event("message_stop", {"type": "message_stop"}),
         ]
@@ -557,11 +577,15 @@ def make_server(
             self.end_headers()
             stream = Stream(body["model"])
             self.wfile.write(stream.start)
-            for chunk in _chunks(response):
-                for event in stream.feed(chunk):
-                    self.wfile.write(event)
-                self.wfile.flush()
-            self.wfile.write(b"".join(stream.finish()))
+            try:
+                for chunk in _chunks(response):
+                    for event in stream.feed(chunk):
+                        self.wfile.write(event)
+                    self.wfile.flush()
+                self.wfile.write(b"".join(stream.finish()))
+            except (OSError, http.client.HTTPException, ValueError) as error:
+                self.wfile.write(_event("error", _error(502, str(error).encode())))
+                return
             self._end_stream()
             parking.finish(plan, stream.reason, stream.usage)
 

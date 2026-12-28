@@ -26,13 +26,14 @@ never the only copy of anything we rely on.
 `cache.py` resolves all writable locations. `LCT_PROFILES` selects one file. Defaults are the checkout’s ignored `profiles.toml` and an installed tool’s `$LCT_HOME/aliases.toml`. A checkout can share a data directory while keeping separate profiles. The managed server namespace and logs belong to the data directory.
 
 - `profiles.py` reads TOML, validates names and stack members, and expands `${LCT_HOME}` in arguments. `edit_profiles()` locks the directory across each edit and replaces the file in one operation. This protects concurrent lct writers. A text editor does not take this lock. Rewrites drop comments.
-- `lct save`, `lct up` and the TUI use the same Click parser as `lct serve`. A profile need not have its models or binaries on disk until launch. Options typed after a profile override its saved values. Repeated `--env` entries accumulate and the last value for a key wins.
-- `servers.py` launches a new session for each profile. On Linux with a working user systemd manager it also creates a separate scope. The CLI and TUI share logs and check process identity before stopping a group. Saved commands are trusted code.
+- [`serve.py`](../llamacpp_tuner/serve.py) defines the Click command and the parser shared by the CLI, TUI and video jobs. A profile need not have its models or binaries on disk until launch. Repeated `--env` entries accumulate and the last value for a key wins.
+- `servers.py` launches a new session for each profile. The child reads the validated arguments from standard input. Concurrent edits cannot change that launch. The state file records the PID, process creation time and a digest of the arguments so `up` can detect changed settings. This check cannot detect a change to a model file, an external config or the inherited environment.
+- On Linux with a working user systemd manager, each server also gets a separate scope. The CLI and TUI share logs and check process identity before stopping a group. Saved commands are trusted code.
 - The tracked [hardware recipes](../examples/7900-xtx.toml) are opt-in. Keep paths portable and default to loopback. Document prerequisites in the engine folder. Never commit your active file.
 
 ## Backends (Python)
 
-For a new executable, try [the command backend](../README.md#run-another-engine) first. It runs the given argv and checks the local TCP port. The TUI shows its log and resource usage. It has no knowledge of the engine’s requests or health API.
+For a new executable, try [the command backend](../README.md#run-another-engine) first. It runs the given arguments and checks the local TCP listener against the child process tree. The TUI shows its log and resource usage. Check model health separately through the engine's API.
 
 For native option mapping, installation or readiness messages, use [Strata](../llamacpp_tuner/backends/strata.py) as a small example.
 
@@ -42,7 +43,9 @@ For native option mapping, installation or readiness messages, use [Strata](../l
 4. Register the module in [BACKENDS](../llamacpp_tuner/backends/__init__.py). This supplies both CLI choices and the log parser. The TUI assumes GGUF by default. Adjust `tui.profile` if your model is a directory, config or executable. Add request counters only if the engine exposes them.
 5. Test option mapping, rejected options, missing files, noisy output, readiness and stop. [The command test](../tests/test_command.py) uses a real CPU-only child. Run `uv run pytest`, `uv run ruff check .`, `uv run ruff format --check .` and `uv run pyright`.
 
-`messages.py` supplies the Anthropic Messages bridge for OpenAI-style servers. `video_cli.py` owns the video commands and uses `video.py` for workflow construction and rendering.
+`messages.py` supplies Loom's Anthropic Messages bridge. The first tool call streams live. It buffers later calls by index so interleaved arguments stay in the right block. An interruption before the finish reason produces an error and skips checkpoint storage.
+
+`video_cli.py` uses the `video` profile with ComfyUI's managed data directory. `video.py` builds workflows and renders clips.
 
 ## Engines: the pattern
 

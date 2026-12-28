@@ -3,12 +3,15 @@
 import io
 import json
 import shutil
+import subprocess
 import tarfile
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
 from llamacpp_tuner.backends import base, llama
+from llamacpp_tuner.cli import main
 
 
 def test_finds_system_binary_without_touching_cache(monkeypatch):
@@ -70,6 +73,9 @@ def test_build_passes_backend_arguments(monkeypatch, tmp_path):
 def test_build_enables_vulkan_without_cuda(monkeypatch, tmp_path):
     (tmp_path / ".git").mkdir()
     binary = tmp_path / "build" / "bin" / "llama-server"
+    local_file = tmp_path / "build" / "notes"
+    local_file.parent.mkdir()
+    local_file.write_text("keep")
     commands: list[list[str]] = []
 
     def fake_run(command: list[str], check: bool):
@@ -87,8 +93,72 @@ def test_build_enables_vulkan_without_cuda(monkeypatch, tmp_path):
     monkeypatch.setattr(llama.subprocess, "run", fake_run)
 
     assert llama.build_from_source() == binary
+    assert local_file.read_text() == "keep"
     assert "-DGGML_VULKAN=ON" in commands[0]
     assert "-DGGML_CUDA=ON" not in commands[0]
+
+
+@pytest.mark.parametrize("failure", ["clone", "configure", "build", "missing"])
+def test_source_upgrade_keeps_working_release_on_failure(
+    monkeypatch, tmp_path, failure
+):
+    source = tmp_path / "llama.cpp"
+    binary = source / "build/bin/llama-server"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("working")
+    notes = source / "notes"
+    notes.write_text("keep")
+
+    def fake_run(command, check):
+        if command[0] == "git":
+            if failure == "clone":
+                raise subprocess.CalledProcessError(1, command)
+            (Path(command[-1]) / ".git").mkdir(parents=True)
+        elif "-S" in command:
+            assert command[2:5] == [str(source), "-B", str(source / "build")]
+            if failure == "configure":
+                raise subprocess.CalledProcessError(1, command)
+        elif failure == "build":
+            binary.parent.mkdir(parents=True)
+            binary.write_text("partial")
+            raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(llama.subprocess, "run", fake_run)
+    with pytest.raises((subprocess.CalledProcessError, RuntimeError)):
+        llama.build_from_source(force=True)
+
+    assert notes.read_text() == "keep"
+    assert binary.read_text() == "working"
+
+
+def test_source_clone_refuses_to_overwrite_user_files(monkeypatch, tmp_path):
+    source = tmp_path / "llama.cpp"
+    source.mkdir()
+    readme = source / "README.md"
+    readme.write_text("keep")
+
+    def clone(command, check):
+        assert command[0] == "git"
+        repo = Path(command[-1])
+        (repo / ".git").mkdir(parents=True)
+        (repo / "README.md").write_text("upstream")
+
+    monkeypatch.setattr(llama.subprocess, "run", clone)
+    with pytest.raises(FileExistsError, match="README.md"):
+        llama.build_from_source(force=True)
+
+    assert readme.read_text() == "keep"
+    assert not (source / ".git").exists()
+
+
+def test_setup_reports_device_probe_failure(monkeypatch, tmp_path):
+    binary = tmp_path / "llama-server"
+    binary.write_text("#!/bin/sh\necho missing-library >&2\nexit 127\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    result = CliRunner().invoke(main, ["setup"])
+    assert result.exit_code == 1
+    assert "--list-devices" in result.output and "missing-library" in result.output
 
 
 SERVER = "llama-b1/llama-server"

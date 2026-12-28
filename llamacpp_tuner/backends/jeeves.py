@@ -13,6 +13,7 @@ from pathlib import Path
 from llamacpp_tuner.backends.base import (
     ServeOptions,
     UnsupportedOptionError,
+    installed_python,
     run_process,
 )
 from llamacpp_tuner.cache import get_cache_dir
@@ -27,23 +28,22 @@ def _jeeves_dir() -> Path:
     return get_cache_dir() / "jeeves"
 
 
-def _python() -> Path:
-    return _jeeves_dir() / "venv" / "bin" / "python"
-
-
 def install_jeeves(torch_index: str | None = None, force: bool = False) -> Path:
     """Clone Jeeves and install it into its own venv; returns that venv's python.
 
     torch_index is a PyTorch wheel index, such as a ROCm one; PyPI's torch is CUDA.
     """
-    if _python().is_file() and not force:
-        return _python()
+    pending = _jeeves_dir() / ".installing"
+    if not force and (python := installed_python(_jeeves_dir())):
+        return python
     uv = shutil.which("uv")
     if not uv:
         raise FileNotFoundError("uv not found; it is needed to install Jeeves.")
     source = _jeeves_dir() / "src"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    pending.touch()
     if force:
-        shutil.rmtree(_jeeves_dir(), ignore_errors=True)
+        shutil.rmtree(source, ignore_errors=True)
     if not (source / ".git").exists():
         subprocess.run(
             ["git", "clone", "--depth", "1", JEEVES_REPO_URL, str(source)], check=True
@@ -64,17 +64,18 @@ def install_jeeves(torch_index: str | None = None, force: bool = False) -> Path:
         command += ["--index-strategy", "unsafe-best-match"]
         command += ["--extra-index-url", torch_index]
     subprocess.run(command, check=True)
-    return _python()
+    pending.unlink()
+    return venv / "bin/python"
 
 
 def run_jeeves(args: list[str], env: dict[str, str] | None = None) -> None:
     """Run Jeeves's /v1/systemone server in the foreground."""
-    if not _python().is_file():
+    if not (python := installed_python(_jeeves_dir())):
         raise FileNotFoundError(
             "Jeeves is not installed. Run 'lct setup --backend jeeves'."
         )
     run_process(
-        [str(_python()), "-m", "inference.serve", *args],
+        [str(python), "-m", "inference.serve", *args],
         env=env,
         cwd=_jeeves_dir() / "src",
     )
@@ -90,7 +91,7 @@ def validate(options: ServeOptions) -> None:
 def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
     """Run Jeeves on a model directory or a downloaded repository; --ctx is --max-len."""
     validate(options)
-    weights = resolve_repository(model)
+    weights = resolve_repository(model).absolute()
     args = ["--model", str(weights)]
     args += ["--drafter", str(weights / "drafter_k4.safetensors")]
     for flag, value in (

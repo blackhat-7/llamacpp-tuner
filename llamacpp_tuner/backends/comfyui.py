@@ -13,6 +13,7 @@ from pathlib import Path
 from llamacpp_tuner.backends.base import (
     ServeOptions,
     UnsupportedOptionError,
+    installed_python,
     run_process,
 )
 from llamacpp_tuner.cache import get_cache_dir
@@ -33,21 +34,20 @@ def data_dir() -> Path:
     return comfyui_dir() / "data"
 
 
-def _python() -> Path:
-    return comfyui_dir() / "venv" / "bin" / "python"
-
-
 def install_comfyui(torch_index: str | None = None, force: bool = False) -> Path:
     """Clone ComfyUI and install it into its own venv; returns that venv's python.
 
     torch_index is a PyTorch wheel index, such as a ROCm one; PyPI's torch is CUDA.
     """
-    if _python().is_file() and not force:
-        return _python()
+    pending = comfyui_dir() / ".installing"
+    if not force and (python := installed_python(comfyui_dir())):
+        return python
     uv = shutil.which("uv")
     if not uv:
         raise FileNotFoundError("uv not found; it is needed to install ComfyUI.")
     source, venv = comfyui_dir() / "src", comfyui_dir() / "venv"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    pending.touch()
     if force:
         shutil.rmtree(source, ignore_errors=True)
     if not (source / ".git").exists():
@@ -82,7 +82,8 @@ def install_comfyui(torch_index: str | None = None, force: bool = False) -> Path
         + ["-c", str(constraints)],
         check=True,
     )
-    return _python()
+    pending.unlink()
+    return venv / "bin/python"
 
 
 # A ComfyUI custom node lct installs. ComfyUI turns MIOpen off on AMD, and
@@ -110,7 +111,7 @@ def run_comfyui(
     base_dir: Path, args: list[str], env: dict[str, str] | None = None
 ) -> None:
     """Run ComfyUI's server in the foreground; base_dir holds models, input and output."""
-    if not _python().is_file():
+    if not (python := installed_python(comfyui_dir())):
         raise FileNotFoundError(
             "ComfyUI is not installed. Run 'lct setup --backend comfyui'."
         )
@@ -123,7 +124,7 @@ def run_comfyui(
     # the server still looks alive.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     run_process(
-        [str(_python()), "main.py", "--base-directory", str(base_dir), *args],
+        [str(python), "main.py", "--base-directory", str(base_dir), *args],
         env=env,
         cwd=comfyui_dir() / "src",
     )
@@ -144,7 +145,9 @@ def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
         if value is not None:
             args.extend([flag, str(value)])
     run_comfyui(
-        Path(model).expanduser(), args + shlex.split(options.extra_args), env=env
+        Path(model).expanduser().absolute(),
+        args + shlex.split(options.extra_args),
+        env=env,
     )
 
 

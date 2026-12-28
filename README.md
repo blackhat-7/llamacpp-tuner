@@ -27,7 +27,8 @@ From a clone, use `uv run lct` in place of `lct` throughout. The example uses a 
 - Check the devices listed by setup. With no GPU available, try CPU inference with `--extra-args '-dev none'` on a compatible build.
 - To choose a binary, pass `--server /path/to/llama-server`. For a source build, install CMake, a compiler and the backend's development tools. Example for Vulkan, `lct setup --force --cmake-arg=-DGGML_VULKAN=ON`.
 - `lct pull` verifies the requested quantization and fetches every shard. Use `--file exact/name.gguf` instead of `--quant` to disambiguate. For vision, omit `--no-mmproj` on both commands. Pick a projector with `--mmproj-file` when pulling and `--mmproj PATH` when serving.
-- `lct serve` resolves files offline. Set environment variables with repeated `--env NAME=VALUE`. Use `--no-keep-awake` to skip keeping idle AMD devices powered.
+- `lct serve` resolves files offline. With `--quant` or `--file`, MODEL is always a repository ID. For a local file, give its path alone. Use absolute paths in saved profiles so they work from any directory.
+- Set environment variables with repeated `--env NAME=VALUE`. Use `--no-keep-awake` to skip keeping idle AMD devices powered.
 
 ## Run another engine
 
@@ -43,7 +44,7 @@ lct down experiment
 
 The executable is resolved on PATH or by its path. lct splits `--extra-args` into words using shell quoting, then replaces literal `{host}` and `{port}` inside each word. It never invokes a shell. Specify a local IP or `localhost` for `--host` (default `127.0.0.1`). The port is required. **Pass the bind options your engine needs.** lct only substitutes the placeholders you include. The engine controls its actual listeners, authentication and API.
 
-A successful TCP check means the port accepts connections. Check the engine's own health endpoint and send a small request before using it. For built-in backends, lct reads the engine's ready message. Request metrics depend on the engine.
+lct checks that the port accepts connections and that the executable or one of its workers owns the listener. If the OS denies access to that information, startup fails. Check the engine's own health endpoint and send a small request before using it. For built-in backends, lct reads the engine's ready message. Request metrics depend on the engine.
 
 ## Profiles and stacks
 
@@ -68,6 +69,8 @@ local = ["chat", "embed"]
 | Read managed PIDs, URLs and memory in bytes | `lct ps --json` |
 
 `up` without a timeout waits until each server announces readiness or exits. A timeout leaves servers running. Check `lct ps` and `servers/NAME.log` in the data directory. A null JSON URL means the address is unknown. Foreground runs are outside `ps`. Bare `lct down` stops **all** managed servers in this data directory.
+
+Editing a profile leaves its running server unchanged. If `up` detects different launch arguments, check who is using that server before running `lct down NAME` and `lct up NAME`. Servers started with older lct versions may lack this check. Each profile can appear once per stack.
 
 | Location | Installed tool | Source checkout |
 |---|---|---|
@@ -170,6 +173,7 @@ Serve shows server addresses. Check what is visible before sharing your screen.
 | Switch between all entries, profiles and stacks | `s` or click a category |
 | Hide missing models and stacks that need them | `a` to toggle Local only |
 | Jump between running servers | `r` or click the running server |
+| Reload profiles, downloads and servers started in another session | `F5` |
 | Filter by name, model or backend | `/` to type, `Enter` to browse matches, `Esc` to clear |
 | Edit a profile | `Tab` to settings, `Enter` to edit or save, `Esc` to cancel |
 | Copy the selected profile or create one | `n` |

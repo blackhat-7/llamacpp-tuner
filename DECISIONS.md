@@ -410,3 +410,9 @@ Only completed Pyroclast logs report fresh tokens as `read`. The in-flight count
 
 ## 2026-12-28 — Run external servers through one command backend
 Pass explicit arguments without a shell. Probe the local TCP port because engines have different logs. Use a registered module for native option mapping or installation. psutil provides process identity and CPU/RAM counters without requiring Linux procfs.
+
+## 2026-12-28 — Start the profile that passed validation
+CLI and TUI share the parser in `serve.py`. The detached wrapper reads its arguments from standard input so an edit during startup cannot change the command. A digest lets `up` detect a changed profile without storing argument values in the state file.
+
+## 2026-12-28 — Verify the command owns its listener
+Another process can claim a free port during model loading. Check the launched process and its workers after connecting. Fail if ownership cannot be verified. Leave model health checks to the API client.

@@ -28,7 +28,7 @@ lct pull owner/repo --file exact.gguf --no-mmproj
 lct serve owner/repo --file exact.gguf --no-mmproj --host 127.0.0.1 --port 8080
 ```
 
-- A local GGUF can go straight to `lct serve /absolute/model.gguf`. For vision, replace `--no-mmproj` on pull with `--mmproj-file exact-projector.gguf` and on serve with `--mmproj /absolute/projector.gguf`.
+- Use `lct serve /absolute/model.gguf` for a local file. Omit `--file` and `--quant` because either makes MODEL a repository ID. Use absolute paths for local binaries, models and configs in saved profiles. For vision, replace `--no-mmproj` on pull with `--mmproj-file exact-projector.gguf` and on serve with `--mmproj /absolute/projector.gguf`.
 - `--server /path/to/llama-server` selects a different llama.cpp build. Use `--env KEY=VALUE` for process settings and `--extra-args '...'` for the engine's flags. Check that build's help. Keep the user's sampling, context and precision requirements.
 - Check `lct serve --help` for other engines. Strata takes a run configuration, Loom takes a package directory and Pyroclast takes a target GGUF. Check the matching `engines/` recipe in a checkout for hardware, license and build requirements.
 - For an already installed executable, inspect its help and use `--backend command`. For example, replace MODEL with the chosen model in `lct serve vllm --backend command --port 8000 -e 'serve MODEL --host {host} --port {port}'`. The executable receives arguments directly. Keep loopback unless the user requests remote access.
@@ -44,7 +44,9 @@ lct ps --json
 ```
 
 - Review imported profiles before running them. They can execute programs. Keep secrets out of the file. Use `lct save --force chat ...` only for an intended replacement. Saving rewrites the file and drops comments.
-- Group existing profiles on distinct ports under `[stacks]` in the file from `lct profiles --json`. For example, `work = ["chat", "embed"]` requires both names. Check all members before switching a stack.
+- Group existing profiles on distinct ports under `[stacks]` in the file from `lct profiles --json`. List each member once. For example, `work = ["chat", "embed"]` requires both names. Press F5 in the TUI to reload CLI changes.
+- If `up` reports different settings, the existing server still uses the earlier arguments. Confirm it is safe to restart before stopping it. Changes to external files or the inherited environment require separate checks.
+- The command backend checks that the executable or its worker owns the listening socket. Use a foreground server. A port owned by a separate daemon or an OS restriction on reading sockets can fail the check.
 - The timeout bounds the wait in seconds. Servers keep running. A null URL means the server has not reported a listener yet. Check status and logs before retrying.
 - For an OpenAI-compatible chat server, check `/v1/models` at the reported URL, then send a short `/v1/chat/completions` request with the returned model ID. A listening port alone cannot prove that generation works. Check tools, images or streaming if the client depends on them.
 

@@ -3,8 +3,10 @@
 import contextlib
 import ctypes
 import fcntl
+import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -22,7 +24,7 @@ import psutil
 
 from llamacpp_tuner.backends import BACKENDS, command
 from llamacpp_tuner.cache import get_servers_dir
-from llamacpp_tuner.profiles import validate_name
+from llamacpp_tuner.profiles import ProfileError, validate_name
 
 LCT = [sys.executable, "-m", "llamacpp_tuner.cli"]
 DRM = Path("/sys/class/drm")
@@ -78,7 +80,12 @@ def interrupt(pid: int) -> None:
             os.killpg(pid, signal.SIGINT)
 
 
-def running() -> dict[str, int]:
+def _profile_id(args: str) -> str:
+    # Compare launch settings without copying environment values into server state.
+    return hashlib.sha256(shlex.join(shlex.split(args)).encode()).hexdigest()
+
+
+def running(*, expected: dict[str, str] | None = None) -> dict[str, int]:
     """Read without deleting state. Another client may be replacing a dead server."""
     found = {}
     for path in sorted(get_servers_dir().glob("*.json")):
@@ -100,6 +107,17 @@ def running() -> dict[str, int]:
                     continue
             elif process.cmdline()[1:] != [*LCT[1:], "serve", path.stem]:
                 continue
+            if (
+                expected
+                and path.stem in expected
+                and "profile" in state
+                and _profile_id(expected[path.stem]) != state["profile"]
+            ):
+                raise ProfileError(
+                    f"{path.stem} is running with different settings. "
+                    f"Check 'lct ps'. To apply the changes, run lct down {shlex.quote(path.stem)} "
+                    f"then lct up {shlex.quote(path.stem)}."
+                )
             found[path.stem] = pid
         except (OSError, psutil.Error, ValueError, KeyError, TypeError, OverflowError):
             continue
@@ -122,11 +140,12 @@ def _user_systemd() -> bool:
     return probe.returncode == 0
 
 
-def start(name: str) -> int:
-    """Start `lct serve NAME` in its own session so it outlives the caller."""
+def start(name: str, args: str) -> int:
+    """Start the profile the caller validated, even if the file changes."""
     logfile = log_path(name)
+    profile_id = _profile_id(args)
     # Keep Python from importing another checkout from the caller's working directory.
-    cmd = [LCT[0], "-P", *LCT[1:], "serve", name]
+    cmd = [LCT[0], "-P", *LCT[1:], "_serve", name]
     # Isolate the server from shutdown and OOM kills in an agent's cgroup.
     if _user_systemd():
         cmd = ["systemd-run", "--user", "--scope", "--collect", "--", *cmd]
@@ -134,14 +153,16 @@ def start(name: str) -> int:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if name in running():
             raise RuntimeError(f"{name} is already running.")
-        with logfile.open("w") as log:
+        with logfile.open("w") as log, tempfile.TemporaryFile() as profile:
+            profile.write(args.encode())
+            profile.seek(0)
             # A multiline argument must never look like a server readiness message.
             command = shlex.join(cmd).replace("\n", r"\n")
             log.write(f"$ {command}\n")
             log.flush()
             proc = subprocess.Popen(
                 cmd,
-                stdin=subprocess.DEVNULL,
+                stdin=profile,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 env=child_env(),
@@ -151,7 +172,11 @@ def start(name: str) -> int:
             created = psutil.Process(proc.pid).create_time()
             with tempfile.TemporaryDirectory(dir=get_servers_dir()) as tmp:
                 state = Path(tmp) / "state"
-                state.write_text(json.dumps({"pid": proc.pid, "created": created}))
+                state.write_text(
+                    json.dumps(
+                        {"pid": proc.pid, "created": created, "profile": profile_id}
+                    )
+                )
                 state.replace(_state_path(name))
         except BaseException:
             # A launch without a state file cannot be stopped with lct down.
@@ -175,22 +200,30 @@ def address(line: str) -> str:
 class Readiness:
     """An external command may print another engine's ready line before binding."""
 
-    def __init__(self) -> None:
+    def __init__(self, expected: str | None = None) -> None:
         self.external = False
+        self.expected = expected
 
     def feed(self, line: str) -> str:
+        line = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line)
         if line.rstrip() == command.STARTING:
             self.external = True
-        return command.address(line) if self.external else address(line)
+        found = command.address(line) if self.external else address(line)
+        if found and self.expected and BACKENDS[self.expected].address(line) != found:
+            raise ProfileError(
+                f"The running server does not match the {self.expected} profile. "
+                "Check 'lct ps' before restarting it."
+            )
+        return found
 
 
-def url(name: str) -> str:
+def url(name: str, expected: str | None = None) -> str:
     """The server's announced address, empty while loading."""
     with (
         contextlib.suppress(FileNotFoundError),
         log_path(name).open(errors="replace") as log,
     ):
-        ready = Readiness()
+        ready = Readiness(expected)
         for line in log:
             if found := ready.feed(line):
                 return found

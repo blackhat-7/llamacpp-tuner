@@ -53,7 +53,7 @@ def test_only_one_start_per_profile_with_no_user_bus(monkeypatch):
         patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1)),
         ThreadPoolExecutor(2) as pool,
     ):
-        starts = [pool.submit(servers.start, "a") for _ in range(2)]
+        starts = [pool.submit(servers.start, "a", "m.gguf") for _ in range(2)]
         errors = [str(s.exception()) for s in starts if s.exception()]
         children = [s.result() for s in starts if not s.exception()]
         try:
@@ -74,7 +74,7 @@ def test_state_write_failure_stops_the_untracked_child(monkeypatch):
     )
     (servers.get_servers_dir() / "a.json").mkdir()
     with patch("os.killpg", wraps=os.killpg) as stop, pytest.raises(OSError):
-        servers.start("a")
+        servers.start("a", "m.gguf")
     stop.assert_called_once()
     assert not servers.alive(stop.call_args.args[0])
 

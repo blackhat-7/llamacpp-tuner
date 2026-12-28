@@ -1,15 +1,17 @@
 # Progress
 
-## Portable lct · 2026-12-28
+## Independent portability review · 2026-12-28
 
 - Start at `README.md` for a working chat or `skills/run-local-model/SKILL.md` for an agent.
 - Fresh clones have no active profiles. Use `lct save NAME MODEL ...` or set `LCT_PROFILES` to a trusted TOML file.
 - The checkout’s `profiles.toml` is private. Reviewed build recipes live in `examples/7900-xtx.toml`. Copy only the profiles you need.
 - Use `lct profiles --json`, `lct models --json` and `lct ps --json` for discovery. `lct up --timeout 60 NAME` leaves slow servers running.
-- `--backend command` handles external TCP servers. Verify the actual API after the port opens. See `docs/architecture.md` for built-in adapters.
-- The terminal UI keeps duplicate filenames distinct. Video commands live in `llamacpp_tuner/video_cli.py`.
-- Linux checks passed with 263 tests, lint, format and types. Verified a fresh checkout, a real CPU Qwen chat and a wheel running an embedding model alongside an external server.
-- macOS process behavior has simulated coverage only. Native Windows lacks the POSIX process and file controls. No GPU benchmark or video render in this session.
+- `serve.py` parses launches for the CLI, terminal UI and video jobs. `--quant` and `--file` always select a repository. Use absolute paths for local files.
+- `up` starts the arguments it validated. It detects changed arguments on servers started with this version. Check external configs separately. Press F5 to reload the terminal UI.
+- `--backend command` requires an observable TCP listener in the launched process tree. Check the API separately. See `docs/architecture.md` for built-in adapters.
+- The Loom Messages bridge reports interrupted streams and keeps interleaved tool arguments together. ComfyUI jobs check the managed data directory and server.
+- Linux checks passed with 308 tests, lint, format and types. Verified a wheel with real CPU embeddings and a separate HTTP server. Setup failures and Loom used local fixtures.
+- macOS has simulated coverage only. Native Windows lacks the POSIX process and file controls. No GPU benchmark or video render in this review.
 
 ## Engine work
 
@@ -22,7 +24,7 @@
 
 ## Gotchas
 
-- Run tests in the foreground so child servers receive SIGINT. The cgroup test needs a working user systemd manager.
+- The cgroup test needs a working user systemd manager. Use `--force` once to repair a partial Jeeves or ComfyUI install from before this review.
 - Benchmark Strata with copied configs. It updates learned profiles on exit. On gfx1100 keep `STRATA_PF_GEMM=0` to avoid token-zero output.
 - Keep Loom’s prompt chunks at 512 for parked Inkling chats. A 1,024-token chunk corrupted long follow-ups.
 - Check links before deleting shards. On the reference machine `local-flash` still lacks its IQ4_XS shards.
