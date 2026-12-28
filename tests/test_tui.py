@@ -294,6 +294,9 @@ def test_board_shorter_input_keeps_reply_reserve_and_speed(board_machine):
             await pilot.press("b", "v", *("x",) * 6)
             filters = rendered(app, "#board-filters")
             assert "262,144 in" in filters and "8,192 reply" in filters
+            assert "No verified winner" in text(app, "#board-decision")
+            await pilot.press("x", "x")
+            assert "1,048,576 in" in rendered(app, "#board-filters")
             decision = rendered(app, "#board-decision")
             assert (
                 "INSUFFICIENT" in decision and "u Use 253,952 input tokens" in decision

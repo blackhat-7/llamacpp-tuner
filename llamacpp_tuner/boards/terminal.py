@@ -69,6 +69,15 @@ def _report(row: dict, answer: dict, runs: list[dict]) -> Text:
         style=MUTED,
     )
     text.append("Tags   " + ", ".join(recipe["tags"]) + "\n", style=MUTED)
+    if recipe.get("base_created"):
+        text.append(
+            f"Hub   {recipe['base_created']} · {recipe['base_repo']}\n", style=MUTED
+        )
+    if score := row["quant_test"]:
+        text.append(
+            f"OpenEvals TB 2.1   {score['score']:g}% ({score['low']:g}–{score['high']:g}%), {score['effort']} effort{' (provisional)' if score['provisional'] else ''}. Label only. Hash unconfirmed.\n{answer['quant_source']}\n",
+            style=SOFT,
+        )
     if row["trial_reason"]:
         text.append("Why test   " + row["trial_reason"] + "\n", style=SOFT)
     if row["target"] != "not_requested":

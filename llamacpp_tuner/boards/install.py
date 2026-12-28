@@ -135,6 +135,8 @@ def install(
     )
     for repo, commit, filename, _ in files:
         click.echo(f"  {repo}@{commit} / {filename}")
+    if recipe.get("shared_ngram"):
+        click.echo("  Link the shared n-gram table as the matching second shard.")
     if args:
         click.echo(f"New local profile {save!r}\n  lct serve {args}")
     else:
@@ -147,6 +149,16 @@ def install(
     for repo, commit, filename, digest in files:
         try:
             path = _fetch(repo, commit, filename, digest)
+            if recipe.get("shared_ngram") and filename == recipe["files"][1]:
+                # llama.cpp discovers the n-gram table by its local shard name.
+                first = recipe["files"][0]
+                alias = board_revision(repo, commit) / first.replace(
+                    "-00001-of-00002.gguf", "-00002-of-00002.gguf"
+                )
+                try:
+                    alias.hardlink_to(path)
+                except FileExistsError:
+                    _verify(alias, digest)
         except Exception as error:
             raise click.ClickException(f"Cannot install {filename}. {error}") from error
         click.echo(f"Verified {path}")

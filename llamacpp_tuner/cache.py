@@ -58,3 +58,11 @@ def board_database() -> Path | str:
 def board_revision(repo: str, revision: str) -> Path:
     """Keep pinned board artifacts away from ordinary, unversioned Hub downloads."""
     return get_cache_dir() / "models" / ".board" / repo / revision
+
+
+def board_discovery() -> Path:
+    return get_cache_dir() / "boards" / "discovery.json"
+
+
+def board_quant_tests() -> Path:
+    return get_cache_dir() / "boards" / "quant-tests.json"

@@ -24,8 +24,8 @@
         >
         <nav aria-label="Pages">
           <button data-nav="boards" aria-current="page">Leaderboards</button
-          ><button data-nav="runs">Measurements</button><button data-nav="community">Reddit</button
-          ><button data-nav="guide">Method</button>
+          ><button data-nav="releases">Releases</button><button data-nav="runs">Measurements</button
+          ><button data-nav="community">Reddit</button><button data-nav="guide">Method</button>
         </nav>
         <div class="head-tools">
           <button id="share" title="Copy a link with filters and hardware">
@@ -109,6 +109,7 @@
             /></label>
             <select aria-label="Sort rows" id="sort">
               <option value="default">Board order</option>
+              <option value="recent">Newest model</option>
               <option value="small">Least memory</option>
               <option value="large">Most memory</option>
               <option value="model">Model name</option>
@@ -118,6 +119,11 @@
           </div>
         </div>
         <div id="filters" class="line"></div>
+        <details id="studies">
+          <summary id="study-count">Quality evidence</summary>
+          <label class="field">Choose a shared test<select id="study"></select></label>
+          <div id="study-table"></div>
+        </details>
         <div id="legend" class="line"></div>
         <div id="table"></div>
         <div class="line pager">
@@ -126,6 +132,33 @@
             <button id="prev" class="box">← Previous</button>
             <button id="next" class="box">Next →</button>
           </div>
+        </div>
+      </section>
+      <section id="releases" hidden>
+        <h1>Releases<i>.</i></h1>
+        <p class="lead">Find a recent model or check which new files are still awaiting review.</p>
+        <div class="line section">
+          <h3>In the catalog</h3>
+          <input
+            id="release-search"
+            type="search"
+            maxlength="128"
+            placeholder="Find a model or publisher…"
+            aria-label="Search releases"
+          />
+        </div>
+        <p class="note">
+          Dates show when the original model repository was created on the Hub. A new quant upload
+          does not reset the clock. Select a model to compare its builds.
+        </p>
+        <div id="reviewed"></div>
+        <div id="incoming" hidden>
+          <div class="line section">
+            <h3>Awaiting review</h3>
+            <button class="box" id="check-release">Reload</button>
+          </div>
+          <p class="note" id="last-check"></p>
+          <div id="incoming-list"></div>
         </div>
       </section>
       <section id="runs" hidden>
@@ -234,6 +267,19 @@
             <p>
               Estimated speeds need comparable measurements. A dash means the data cannot support a
               number.
+            </p>
+          </article>
+          <article>
+            <h3>How old is the evidence?</h3>
+            <p>
+              See Releases for model dates and pending changes. The quality panel links to each
+              test. Scores from different tests use different tasks and settings. Compare them
+              within their own study.
+            </p>
+            <p>
+              OpenEvals references match a repository, quant label and engine. They do not verify
+              the exact file revision. The board flags a quant when its published interval falls
+              entirely below a fitting alternative tested at the same effort.
             </p>
           </article>
           <article>

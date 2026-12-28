@@ -1362,3 +1362,91 @@ dialog > .line:first-child {
     font-size: 12px;
   }
 }
+
+#studies {
+  margin: 12px 0;
+  border-bottom: 1px solid var(--line);
+  padding: 10px 0;
+}
+#study-count,
+.quality-link {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mint);
+  text-align: left;
+}
+#study-count:hover,
+.quality-link:hover {
+  color: var(--rust);
+}
+#studies select {
+  width: min(100%, 470px);
+}
+#study-table table,
+#reviewed table {
+  margin-top: 14px;
+}
+#study-table td,
+#reviewed td {
+  padding-block: 11px;
+}
+#study-table .value {
+  text-align: right;
+}
+#reviewed .name {
+  overflow-wrap: anywhere;
+}
+.compact-tests {
+  display: none;
+}
+#incoming-list {
+  margin-top: 18px;
+}
+#incoming-list summary {
+  word-break: break-word;
+}
+@media (max-width: 980px) {
+  .compact-tests {
+    display: inline;
+  }
+  nav {
+    gap: 14px;
+  }
+}
+@media (max-width: 760px) {
+  nav {
+    gap: 10px;
+    justify-content: space-between;
+    flex-wrap: nowrap;
+    overflow: auto;
+  }
+  nav button {
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+}
+@media (max-width: 400px) {
+  nav {
+    gap: 8px;
+  }
+  nav button {
+    font-size: 11px;
+  }
+  .compact-tests {
+    display: block;
+  }
+}
+
+.mapped {
+  white-space: normal;
+  max-width: 96px;
+  font-size: 11px;
+  margin-left: auto;
+  font-weight: 400;
+}
+@media (max-width: 760px) {
+  .mapped {
+    max-width: 60px;
+    font-size: 10px;
+  }
+}

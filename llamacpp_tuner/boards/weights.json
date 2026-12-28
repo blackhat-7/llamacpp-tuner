@@ -1,6 +1,8 @@
 {
   "meta-models/Muse-Glimmer-1.5-30B-GGUF": {
     "model": "Muse Glimmer 1.5 30B",
+    "base_repo": "meta-models/Muse-Glimmer-1.5-30B",
+    "base_created": "2026-12-10",
     "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
     "license": "apache-2.0",
     "params": 27854794240,
@@ -32,8 +34,122 @@
       "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2"
     }
   },
+  "unsloth/Muse-Glimmer-1.5-30B-GGUF": {
+    "model": "Muse Glimmer 1.5 30B",
+    "base_repo": "meta-models/Muse-Glimmer-1.5-30B",
+    "base_created": "2026-12-10",
+    "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a",
+    "license": "apache-2.0",
+    "params": 27854794240,
+    "context": 1048576,
+    "kv_bytes_per_token": 13312,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Text only. Requires Muse Glimmer support. Budget excludes 39 sliding windows. No speculative draft.",
+    "weights": {
+      "UD-IQ3_M": [
+        {
+          "file": "Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf",
+          "bytes": 13354025248,
+          "sha256": "35f3b01dde6e168d973ce8af4b6a7495acd92c4d05eb116af53f991168e71595"
+        }
+      ],
+      "UD-Q3_K_XL": [
+        {
+          "file": "Muse-Glimmer-1.5-30B-UD-Q3_K_XL.gguf",
+          "bytes": 14115152160,
+          "sha256": "8a52c27e22b8b87391d601a379ba122d27dc7e23b97ac7a477e85ea34cf8e5e0"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+          "bytes": 15686273120,
+          "sha256": "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa"
+        }
+      ],
+      "UD-Q5_K_M": [
+        {
+          "file": "Muse-Glimmer-1.5-30B-UD-Q5_K_M.gguf",
+          "bytes": 19194299168,
+          "sha256": "522167651d54599f1531eff28071d08617be6128256eb2079afae07f0662f349"
+        }
+      ],
+      "UD-Q5_K_XL": [
+        {
+          "file": "Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+          "bytes": 21777060128,
+          "sha256": "875403b2b9fa8764ad62953b323f196814361ef3067f50e645f329f31869cb54"
+        }
+      ],
+      "Q8_0": [
+        {
+          "file": "Muse-Glimmer-1.5-30B-Q8_0.gguf",
+          "bytes": 29612982336,
+          "sha256": "3ecb6a111c87cd1ebf51898b2f5472d2d4faeb639ca9dfa058d34fac19a3e77f"
+        }
+      ]
+    }
+  },
+  "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF": {
+    "model": "Muse Glimmer 1.5 30B",
+    "base_repo": "meta-models/Muse-Glimmer-1.5-30B",
+    "base_created": "2026-12-10",
+    "revision": "910b6e20c9764098ef08b708df2e2be98a3c8394",
+    "license": "apache-2.0",
+    "params": 27854794240,
+    "context": 1048576,
+    "kv_bytes_per_token": 13312,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Text only. Requires Muse Glimmer support. Budget excludes 39 sliding windows. No speculative draft.",
+    "weights": {
+      "IQ2_XS": [
+        {
+          "file": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf",
+          "bytes": 10989277440,
+          "sha256": "06ad2611f6118d314d478f52d9b99bc74e58e6185b6f7fe923e3d97ce81f9484"
+        }
+      ],
+      "IQ2_S": [
+        {
+          "file": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf",
+          "bytes": 11805729024,
+          "sha256": "fe871ecf9420538c62023caaa024f77c023e8df0509a75ae6e57b7282d2281d0"
+        }
+      ],
+      "IQ3_XXS": [
+        {
+          "file": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+          "bytes": 12627774976,
+          "sha256": "744d7b43e7b256047920671588dc3e6ad6fb23b99f5cc68e512cfc856c620762"
+        }
+      ],
+      "IQ3_S": [
+        {
+          "file": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
+          "bytes": 13442362880,
+          "sha256": "646f88d3fc5837a5d1c2a5e698c26669c800ca3a693ad069301708849ea984a5"
+        }
+      ]
+    }
+  },
   "loom-fun/NemoChonk-Nano-95B-A7B-Preview-GGUF": {
     "model": "NemoChonk Nano 95B A7B",
+    "base_repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "base_created": "2026-12-16",
     "revision": "64d2042e3ac9b91ec9b0db412442d1ec0706d785",
     "license": "other",
     "params": 95192439439,
@@ -65,13 +181,137 @@
       "sha256": "634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce"
     }
   },
+  "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF": {
+    "model": "NemoChonk Nano 95B A7B",
+    "base_repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "base_created": "2026-12-16",
+    "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+    "license": "other",
+    "params": 95192439439,
+    "context": 1048576,
+    "kv_bytes_per_token": 10240,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Mistral 5 Nano Preview. Requires NemoChonk support. Includes eight full-length KV and indexer caches. Reserve additional space for recurrent state.",
+    "weights": {
+      "UD-IQ2_XXS": [
+        {
+          "file": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+          "bytes": 26760020512,
+          "sha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839"
+        }
+      ],
+      "UD-IQ3_XXS": [
+        {
+          "file": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ3_XXS.gguf",
+          "bytes": 41400149536,
+          "sha256": "188ff74867fc4e4658269c961164232537bb8a7bc1666b6d91a780c1a5861e29"
+        }
+      ],
+      "UD-Q3_K_XL": [
+        {
+          "file": "NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf",
+          "bytes": 49906151968,
+          "sha256": "47fc2bff47fa9bfa7298aac15229bb436e843fd4d1340b29928a1d7f48687821"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+          "bytes": 49524185280,
+          "sha256": "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d"
+        },
+        {
+          "file": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf",
+          "bytes": 3858659584,
+          "sha256": "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4"
+        }
+      ],
+      "UD-Q8_K_XL": [
+        {
+          "file": "UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf",
+          "bytes": 49963182176,
+          "sha256": "6ec65a7884ab65aa334d30bdfd8f918a779ee9d35745221f1950abf883701392"
+        },
+        {
+          "file": "UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf",
+          "bytes": 8061577568,
+          "sha256": "9186494fce5b6b12c1dd8a3dfc8ce05d28cc10bd8b6d5e82c95be21d1b286c26"
+        }
+      ]
+    }
+  },
+  "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF": {
+    "model": "NemoChonk Nano 95B A7B",
+    "base_repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "base_created": "2026-12-16",
+    "revision": "e91443894077fb5c48c426c242fe05e277bf9137",
+    "license": "other",
+    "params": 95192439439,
+    "context": 1048576,
+    "kv_bytes_per_token": 10240,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Mistral 5 Nano Preview. Requires NemoChonk support. Includes eight full-length KV and indexer caches. Reserve additional space for recurrent state.",
+    "weights": {
+      "IQ2_XXS": [
+        {
+          "file": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf",
+          "bytes": 28141301344,
+          "sha256": "b989bc6f1353aae89e4678e8c46031fb3d699c4a245674e8d875a4c1f46b7906"
+        }
+      ],
+      "IQ2_XS": [
+        {
+          "file": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf",
+          "bytes": 31086095968,
+          "sha256": "4ad38de37c7f537aa6ee4d23699a890f2b1fd05d9c91f53325353e8ebc15997a"
+        }
+      ],
+      "IQ2_S": [
+        {
+          "file": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf",
+          "bytes": 34051706464,
+          "sha256": "b069ce9b8cccaf8d7fd03c632e9558d175b5d6b530da5990813cab950755816d"
+        }
+      ],
+      "IQ3_XXS": [
+        {
+          "file": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf",
+          "bytes": 37009231456,
+          "sha256": "2cf406d8e2e4d1ac09012c77a5e47a0933ff91d2a80b174dffa053b067285276"
+        }
+      ],
+      "IQ3_S": [
+        {
+          "file": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+          "bytes": 39965122144,
+          "sha256": "39f1a2f2c07d827973a198e65a7ede995d5e137cf6562e0012c11c0c21276409"
+        }
+      ]
+    }
+  },
   "unsloth/Qwen4-35B-A3B-GGUF": {
     "model": "Qwen4 35B A3B",
+    "base_repo": "Qwen/Qwen4-35B-A3B",
+    "base_created": "2026-12-03",
     "revision": "b068eeccbecff93347583944ec4d42bca763b8ce",
     "license": "apache-2.0",
     "params": 56376690560,
     "context": 1048576,
-    "kv_bytes_per_token": 20480,
+    "kv_bytes_per_token": 23040,
     "tags": [
       "chat",
       "writing",
@@ -81,7 +321,7 @@
       "vision",
       "long"
     ],
-    "notes": "Requires Strata pack conversion, a separate draft and CPU vision projector. Expert placement depends on available memory.",
+    "notes": "Dynamic v3.5 release. llama.cpp maps the final n-gram shard from host storage. Requires Qwen4 support and space for recurrent state.",
     "weights": {
       "UD-Q6_K_XL": [
         {
@@ -91,6 +331,114 @@
         },
         {
           "file": "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+          "bytes": 21760487616,
+          "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+        }
+      ],
+      "UD-IQ1_S": [
+        {
+          "file": "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+          "bytes": 10373881952,
+          "sha256": "defe6c22cfd4134054eb8fdd157834f01c69e6c8855b124a170f429f1496c053"
+        },
+        {
+          "file": "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ],
+      "UD-Q2_K_XL": [
+        {
+          "file": "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf",
+          "bytes": 16161538144,
+          "sha256": "ba1ed0ef5fb65487e798b3cda07960e525329a6de4f99370507962f0cf124e70"
+        },
+        {
+          "file": "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ],
+      "UD-IQ3_XXS": [
+        {
+          "file": "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
+          "bytes": 17301864544,
+          "sha256": "0a55bfdb706aef740d138c4d1c4c0ac19ca4d715eaf5c37523bb0a028edc20e4"
+        },
+        {
+          "file": "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ],
+      "UD-IQ3_S": [
+        {
+          "file": "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf",
+          "bytes": 18365120608,
+          "sha256": "2a4b83f05d1f335012f9dc1368c8ddfc7ab409d4a00361c6fe8931e075be80bf"
+        },
+        {
+          "file": "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ],
+      "UD-Q3_K_XL": [
+        {
+          "file": "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+          "bytes": 19360743520,
+          "sha256": "00a6fed8ad4548162940ba7e112ab9150f416fd452da5b78394bfc043aa9b5be"
+        },
+        {
+          "file": "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ],
+      "UD-IQ4_XS": [
+        {
+          "file": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+          "bytes": 20516282464,
+          "sha256": "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"
+        },
+        {
+          "file": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ],
+      "UD-Q4_K_M": [
+        {
+          "file": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+          "bytes": 23664328800,
+          "sha256": "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+        },
+        {
+          "file": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+          "bytes": 25096552544,
+          "sha256": "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce"
+        },
+        {
+          "file": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+          "bytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ],
+      "Q8_0": [
+        {
+          "file": "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+          "bytes": 38232743776,
+          "sha256": "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04"
+        },
+        {
+          "file": "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
           "bytes": 21760487616,
           "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
         }
@@ -109,10 +457,132 @@
       "file": "mmproj-F16.gguf",
       "bytes": 899283200,
       "sha256": "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+    },
+    "ngram_shard": true
+  },
+  "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF": {
+    "model": "Qwen4 35B A3B",
+    "base_repo": "Qwen/Qwen4-35B-A3B",
+    "base_created": "2026-12-03",
+    "revision": "5b8788d17dd22efd7ba0b78c05ac2d02ce35a121",
+    "license": "apache-2.0",
+    "params": 56376690560,
+    "context": 1048576,
+    "kv_bytes_per_token": 23040,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Uses the shared BF16 n-gram table as shard two. llama.cpp maps that shard from host storage. Requires Qwen4 support, hard links and room for recurrent state.",
+    "ngram_shard": true,
+    "shared_ngram": true,
+    "weights": {
+      "IQ2_S": [
+        {
+          "file": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+          "bytes": 13386391840,
+          "sha256": "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11"
+        },
+        {
+          "file": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+          "bytes": 40960917696,
+          "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+        }
+      ],
+      "Q2_K_XL": [
+        {
+          "file": "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf",
+          "bytes": 14462927136,
+          "sha256": "a8b4b6a39d44fb17547b1fecf2882d59cd9b49de3c2c67ac666c2cbccfc28de8"
+        },
+        {
+          "file": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+          "bytes": 40960917696,
+          "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+        }
+      ],
+      "IQ3_XXS": [
+        {
+          "file": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+          "bytes": 15537914144,
+          "sha256": "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"
+        },
+        {
+          "file": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+          "bytes": 40960917696,
+          "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+        }
+      ],
+      "IQ3_S": [
+        {
+          "file": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+          "bytes": 16613949728,
+          "sha256": "4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6"
+        },
+        {
+          "file": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+          "bytes": 40960917696,
+          "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+        }
+      ],
+      "Q3_K_XXS": [
+        {
+          "file": "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf",
+          "bytes": 14460526880,
+          "sha256": "34b840dd43e0fe8a261718571c7e0d114a201cdf2369e2bdbe492ee292d1a6fe"
+        },
+        {
+          "file": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+          "bytes": 40960917696,
+          "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+        }
+      ],
+      "Q3_K": [
+        {
+          "file": "Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf",
+          "bytes": 16614736160,
+          "sha256": "9dfb9b4696d471f16497e8053fd209550858f3dd64ebee7e2572a6e76cfc54f5"
+        },
+        {
+          "file": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+          "bytes": 40960917696,
+          "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+        }
+      ],
+      "Q3_K_XL": [
+        {
+          "file": "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XL-00001-of-00002.gguf",
+          "bytes": 18772705568,
+          "sha256": "4e2eb154f46317735a9d6ab93e6dc20526b648d2e3840ce6e8e543e8dbd735ad"
+        },
+        {
+          "file": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+          "bytes": 40960917696,
+          "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+        }
+      ],
+      "Q4_K_S": [
+        {
+          "file": "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf",
+          "bytes": 20924383520,
+          "sha256": "1176f80cdc04a581ce8490405217ee98112fd96fec488d02d8bd6d4f4390f374"
+        },
+        {
+          "file": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+          "bytes": 40960917696,
+          "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+        }
+      ]
     }
   },
   "unsloth/Qwen3.8-27B-GGUF": {
     "model": "Qwen3.8 27B",
+    "base_repo": "Qwen/Qwen3.8-27B",
+    "base_created": "2026-08-05",
     "revision": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
     "license": "apache-2.0",
     "params": 27320697856,
@@ -174,6 +644,8 @@
   },
   "Xylolabs/Qwen3.8-27B-GSQ-RCO-GGUF": {
     "model": "Qwen3.8 27B",
+    "base_repo": "Qwen/Qwen3.8-27B",
+    "base_created": "2026-08-05",
     "revision": "d37bb734e2f0c14796565eb5460a894fea99018b",
     "license": "apache-2.0",
     "params": 26895998464,
@@ -214,6 +686,8 @@
   },
   "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF": {
     "model": "Qwen3.8 27B",
+    "base_repo": "Qwen/Qwen3.8-27B",
+    "base_created": "2026-08-05",
     "revision": "b00a77081c17303af762b6166ebfe0f07d0bfc90",
     "license": "apache-2.0",
     "params": 26895998464,
@@ -254,6 +728,8 @@
   },
   "Xylolabs/Qwen3.8-27B-GGUF": {
     "model": "Qwen3.8 27B",
+    "base_repo": "Qwen/Qwen3.8-27B",
+    "base_created": "2026-08-05",
     "revision": "29c1731143150f6c761bd992e2d254cf81a31617",
     "license": "apache-2.0",
     "params": 26895998464,
@@ -294,6 +770,8 @@
   },
   "unsloth/Qwen3.6-35B-A3B-GGUF": {
     "model": "Qwen3.6 35B A3B",
+    "base_repo": "Qwen/Qwen3.6-35B-A3B",
+    "base_created": "2026-04-15",
     "revision": "a483e9e6cbd595906af30beda3187c2663a1118c",
     "license": "apache-2.0",
     "params": 34660610688,
@@ -348,6 +826,8 @@
   },
   "unsloth/Qwen3.5-0.8B-GGUF": {
     "model": "Qwen3.5 0.8B",
+    "base_repo": "Qwen/Qwen3.5-0.8B",
+    "base_created": "2026-02-28",
     "revision": "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
     "license": "apache-2.0",
     "params": 752393024,
@@ -388,6 +868,8 @@
   },
   "unsloth/Qwen3.5-2B-GGUF": {
     "model": "Qwen3.5 2B",
+    "base_repo": "Qwen/Qwen3.5-2B",
+    "base_created": "2026-02-28",
     "revision": "f6d5376be1edb4d416d56da11e5397a961aca8ae",
     "license": "apache-2.0",
     "params": 1881825088,
@@ -428,6 +910,8 @@
   },
   "unsloth/Qwen3.5-4B-GGUF": {
     "model": "Qwen3.5 4B",
+    "base_repo": "Qwen/Qwen3.5-4B",
+    "base_created": "2026-02-27",
     "revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
     "license": "apache-2.0",
     "params": 4205751296,
@@ -482,6 +966,8 @@
   },
   "unsloth/Qwen3.5-9B-GGUF": {
     "model": "Qwen3.5 9B",
+    "base_repo": "Qwen/Qwen3.5-9B",
+    "base_created": "2026-02-27",
     "revision": "3885219b6810b007914f3a7950a8d1b469d598a5",
     "license": "apache-2.0",
     "params": 8953803264,
@@ -536,6 +1022,8 @@
   },
   "unsloth/Qwen3.5-27B-GGUF": {
     "model": "Qwen3.5 27B",
+    "base_repo": "Qwen/Qwen3.5-27B",
+    "base_created": "2026-02-24",
     "revision": "3221f178a6b842d04f1fb42f1c413534adcc0a6a",
     "license": "apache-2.0",
     "params": 26895998464,
@@ -576,6 +1064,8 @@
   },
   "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF": {
     "model": "Qwen3 Coder 30B A3B",
+    "base_repo": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+    "base_created": "2025-07-31",
     "revision": "b17cb02dd882d5b6ab62fc777ad2995f19668350",
     "license": "apache-2.0",
     "params": 30532122624,
@@ -629,6 +1119,8 @@
   },
   "unsloth/Qwen3-Coder-Next-GGUF": {
     "model": "Qwen3 Coder Next",
+    "base_repo": "Qwen/Qwen3-Coder-Next",
+    "base_created": "2026-01-30",
     "revision": "ce09c67b53bc8739eef83fe67b2f5d293c270632",
     "license": "apache-2.0",
     "params": 79674391296,
@@ -668,6 +1160,8 @@
   },
   "unsloth/Qwen3-0.6B-GGUF": {
     "model": "Qwen3 0.6B",
+    "base_repo": "Qwen/Qwen3-0.6B",
+    "base_created": "2025-04-27",
     "revision": "50968a4468ef4233ed78cd7c3de230dd1d61a56b",
     "license": "apache-2.0",
     "params": 596049920,
@@ -709,6 +1203,8 @@
   },
   "unsloth/Qwen3-4B-Instruct-2507-GGUF": {
     "model": "Qwen3 4B Instruct 2507",
+    "base_repo": "Qwen/Qwen3-4B-Instruct-2507",
+    "base_created": "2025-08-05",
     "revision": "a06e946bb6b655725eafa393f4a9745d460374c9",
     "license": "apache-2.0",
     "params": 4022468096,
@@ -750,6 +1246,8 @@
   },
   "unsloth/Qwen3-8B-GGUF": {
     "model": "Qwen3 8B",
+    "base_repo": "Qwen/Qwen3-8B",
+    "base_created": "2025-04-27",
     "revision": "a6adef130ffb23ddaf1a62fec9dced968c9bc482",
     "license": "apache-2.0",
     "params": 8190735360,
@@ -805,6 +1303,8 @@
   },
   "unsloth/Qwen3-14B-GGUF": {
     "model": "Qwen3 14B",
+    "base_repo": "Qwen/Qwen3-14B",
+    "base_created": "2025-04-27",
     "revision": "a04a82c4739b3ef5fa6da7d10261db2c67dd1985",
     "license": "apache-2.0",
     "params": 14768307200,
@@ -846,6 +1346,8 @@
   },
   "unsloth/Qwen3-32B-GGUF": {
     "model": "Qwen3 32B",
+    "base_repo": "Qwen/Qwen3-32B",
+    "base_created": "2025-04-27",
     "revision": "931c84066f88693a02ab8de820cfcd066d913241",
     "license": "apache-2.0",
     "params": 32762123264,
@@ -887,6 +1389,8 @@
   },
   "unsloth/gemma-3-4b-it-GGUF": {
     "model": "Gemma 3 4B",
+    "base_repo": "google/gemma-3-4b-it",
+    "base_created": "2025-02-20",
     "revision": "5a3566e716d80f709ed7b79817eaf7733d2a1fce",
     "license": "gemma",
     "params": 3880263168,
@@ -924,6 +1428,8 @@
   },
   "unsloth/gemma-3-12b-it-GGUF": {
     "model": "Gemma 3 12B",
+    "base_repo": "google/gemma-3-12b-it",
+    "base_created": "2025-03-01",
     "revision": "d15e4c7dc21dc55d56bf8549db57a71ad8a2a35d",
     "license": "gemma",
     "params": 11766034176,
@@ -961,6 +1467,8 @@
   },
   "unsloth/gemma-4-E4B-it-GGUF": {
     "model": "Gemma 4 E4B",
+    "base_repo": "google/gemma-4-E4B-it",
+    "base_created": "2026-03-02",
     "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
     "license": "apache-2.0",
     "params": 7518069290,
@@ -1001,6 +1509,8 @@
   },
   "unsloth/gemma-4-26B-A4B-it-GGUF": {
     "model": "Gemma 4 26B-A4B",
+    "base_repo": "google/gemma-4-26B-A4B-it",
+    "base_created": "2026-03-11",
     "revision": "c099eb48e663fd284577b04978a94ffccb261841",
     "license": "apache-2.0",
     "params": 25233142046,
@@ -1041,6 +1551,8 @@
   },
   "unsloth/gemma-4-31B-it-GGUF": {
     "model": "Gemma 4 31B",
+    "base_repo": "google/gemma-4-31B-it",
+    "base_created": "2026-03-11",
     "revision": "c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
     "license": "apache-2.0",
     "params": 30697345596,
@@ -1081,6 +1593,8 @@
   },
   "unsloth/gpt-oss-20b-GGUF": {
     "model": "gpt-oss 20B",
+    "base_repo": "openai/gpt-oss-20b",
+    "base_created": "2025-08-04",
     "revision": "d449b42d93e1c2c7bda5312f5c25c8fb91dfa9b4",
     "license": "apache-2.0",
     "params": 20914757184,
@@ -1113,6 +1627,8 @@
   },
   "unsloth/gpt-oss-120b-GGUF": {
     "model": "gpt-oss 120B",
+    "base_repo": "openai/gpt-oss-120b",
+    "base_created": "2025-08-04",
     "revision": "ff1a82da6ad466e32284fa3d2b86694db3204789",
     "license": "apache-2.0",
     "params": 116829156672,
@@ -1155,6 +1671,8 @@
   },
   "bartowski/Llama-3.2-3B-Instruct-GGUF": {
     "model": "Llama 3.2 3B Instruct",
+    "base_repo": "meta-llama/Llama-3.2-3B-Instruct",
+    "base_created": "2024-09-18",
     "revision": "5ab33fa94d1d04e903623ae72c95d1696f09f9e8",
     "license": "llama3.2",
     "params": 3212749888,
@@ -1195,6 +1713,8 @@
   },
   "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF": {
     "model": "Llama 3.1 8B Instruct",
+    "base_repo": "meta-llama/Llama-3.1-8B-Instruct",
+    "base_created": "2024-07-18",
     "revision": "bf5b95e96dac0462e2a09145ec66cae9a3f12067",
     "license": "llama3.1",
     "params": 8030261312,
@@ -1235,6 +1755,8 @@
   },
   "unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF": {
     "model": "Mistral Small 3.2 24B",
+    "base_repo": "mistralai/Mistral-Small-3.2-24B-Instruct-2506",
+    "base_created": "2025-06-19",
     "revision": "b750ec2299225e492f1bd27cab88a0a595fa848f",
     "license": "apache-2.0",
     "params": 23572403200,
@@ -1275,6 +1797,8 @@
   },
   "unsloth/DeepSeek-R1-Distill-Qwen-7B-GGUF": {
     "model": "DeepSeek R1 Distill Qwen 7B",
+    "base_repo": "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+    "base_created": "2025-01-20",
     "revision": "097680e4eed7a83b3df6b0bb5e5134099cadf1b0",
     "license": "apache-2.0",
     "params": 7615616512,
@@ -1307,6 +1831,8 @@
   },
   "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF": {
     "model": "DeepSeek R1 0528 Qwen3 8B",
+    "base_repo": "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
+    "base_created": "2025-05-29",
     "revision": "eb48357c179d34dbf515983f798dfb8752a0f261",
     "license": "mit",
     "params": 8190735360,
@@ -1343,5 +1869,311 @@
       ]
     },
     "bandwidth_model": true
+  },
+  "unsloth/Qwen3.8-Flash-Next-GGUF": {
+    "model": "Qwen3.8 Flash Next",
+    "base_repo": "Qwen/Qwen3.8-Flash-Next",
+    "base_created": "2026-08-24",
+    "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+    "license": "other",
+    "params": 176943899520,
+    "context": 262144,
+    "kv_bytes_per_token": 27648,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Hybrid MoE. Requires Qwen4 architecture support. llama.cpp maps the final n-gram shard from host storage. Reserve additional space for recurrent state.",
+    "ngram_shard": true,
+    "weights": {
+      "UD-IQ1_S": [
+        {
+          "file": "UD-IQ1_S/Qwen3.8-Flash-Next-UD-IQ1_S-00001-of-00003.gguf",
+          "bytes": 10946618,
+          "sha256": "df6ba2c00267aa4853231fdb203ba76b67b7eadcfb372df65842760b9efa1a8d"
+        },
+        {
+          "file": "UD-IQ1_S/Qwen3.8-Flash-Next-UD-IQ1_S-00002-of-00003.gguf",
+          "bytes": 37568095648,
+          "sha256": "7101e65fb6084e65c9e2c678291d8b6b62dfcce89c422958633cf5585a68cbb6"
+        },
+        {
+          "file": "UD-IQ1_S/Qwen3.8-Flash-Next-UD-IQ1_S-00003-of-00003.gguf",
+          "bytes": 28800138432,
+          "sha256": "05716382c280d999b81afff92b2d527fadbfd926ac225ffdc273f2d1d13331c6"
+        }
+      ],
+      "UD-Q2_K_XL": [
+        {
+          "file": "UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00004.gguf",
+          "bytes": 10946618,
+          "sha256": "297e174dc185f2bf3ab1856461059cb8a05aa741bc27edf42461cde87e5420af"
+        },
+        {
+          "file": "UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00004.gguf",
+          "bytes": 49732486272,
+          "sha256": "a4782511810bb61bd6b3236607a0aad05b1bfa04b90356defd202bb17e7db16d"
+        },
+        {
+          "file": "UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00003-of-00004.gguf",
+          "bytes": 1037181344,
+          "sha256": "4dffc4a1cea7ad484f2d5c711b747840e459b040b636cc8ddaa524d01e60662e"
+        },
+        {
+          "file": "UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00004-of-00004.gguf",
+          "bytes": 28800138432,
+          "sha256": "5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36"
+        }
+      ],
+      "UD-Q3_K_XL": [
+        {
+          "file": "UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00004.gguf",
+          "bytes": 10946618,
+          "sha256": "7666000ba91eb5527f8e12e0414de36766dc82a082876337f7827c2caa859143"
+        },
+        {
+          "file": "UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00002-of-00004.gguf",
+          "bytes": 49742117248,
+          "sha256": "e954cb3044ae087a003ce8cc1631c9d40fe15ae64a8befcf4aa06457848c647c"
+        },
+        {
+          "file": "UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00003-of-00004.gguf",
+          "bytes": 10911746208,
+          "sha256": "fcce26b1e5e6e54559a7e7c2f8d6e37067ec695ff1f14bce662810bde78abe1f"
+        },
+        {
+          "file": "UD-Q3_K_XL/Qwen3.8-Flash-Next-UD-Q3_K_XL-00004-of-00004.gguf",
+          "bytes": 28800138432,
+          "sha256": "5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+          "bytes": 10946618,
+          "sha256": "acc44040f74d0e55fb89c3967056cce5dbda1bcc52e909c3ba6fc72b5e9c0858"
+        },
+        {
+          "file": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf",
+          "bytes": 49720539552,
+          "sha256": "45792ae869072d8229384c51c7c73dd959e191505252b41dd71852d9746f5ce4"
+        },
+        {
+          "file": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf",
+          "bytes": 32803030176,
+          "sha256": "8c76e79d444b16a663d9c8db54e585ed3b1da13eebd2619c37b0c355da803c82"
+        },
+        {
+          "file": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf",
+          "bytes": 28800138432,
+          "sha256": "5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36"
+        }
+      ]
+    }
+  },
+  "unsloth/Inkling-2-Mini-GGUF": {
+    "model": "Inkling 2 Mini",
+    "base_repo": "thinkingmachines/Inkling-2-Mini",
+    "base_created": "2026-11-17",
+    "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+    "license": "apache-2.0",
+    "params": 26070390272,
+    "context": 1048576,
+    "kv_bytes_per_token": 32768,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Three passes through the loop produce eight global attention layers in total. Local windows require extra memory. Text only.",
+    "weights": {
+      "UD-IQ1_S": [
+        {
+          "file": "Inkling-2-Mini-UD-IQ1_S.gguf",
+          "bytes": 7764293056,
+          "sha256": "17a7ff34acb0e1fe878309962458e0633172c7f93ffe3b1c4f5f6b317dc317db"
+        }
+      ],
+      "UD-Q2_K_XL": [
+        {
+          "file": "Inkling-2-Mini-UD-Q2_K_XL.gguf",
+          "bytes": 9138716608,
+          "sha256": "b42841608ea380ddde5a3f1125081357128a3c71b80d006246de4e31292fc6c1"
+        }
+      ],
+      "UD-Q3_K_XL": [
+        {
+          "file": "Inkling-2-Mini-UD-Q3_K_XL.gguf",
+          "bytes": 13631779296,
+          "sha256": "e2d03e8c92ac21cff0e3309b95f40dfd27d1825184f0d2bc09db249797273639"
+        }
+      ],
+      "UD-Q4_K_M": [
+        {
+          "file": "Inkling-2-Mini-UD-Q4_K_M.gguf",
+          "bytes": 16610544608,
+          "sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+          "bytes": 17629760736,
+          "sha256": "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3"
+        }
+      ],
+      "UD-Q8_K_XL": [
+        {
+          "file": "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+          "bytes": 22867452896,
+          "sha256": "2da51788d43a17e1f033bec420fa83ba9cb87ac1f0130dc9135a4d2ed2678b68"
+        }
+      ]
+    }
+  },
+  "unsloth/flint-v1.1-GGUF": {
+    "model": "Flint v1.1",
+    "base_repo": "RecursiveSI/flint-v1.1",
+    "base_created": "2026-12-02",
+    "revision": "3a53d35c54c9cc25c24d535df4d262e10ab04b33",
+    "license": "apache-2.0",
+    "params": 39785287456,
+    "context": 262144,
+    "kv_bytes_per_token": 28672,
+    "tags": [
+      "code",
+      "chat",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Coding and tool-use model. Fourteen full attention layers. Local windows require extra memory.",
+    "focus": "coding",
+    "weights": {
+      "UD-IQ1_M": [
+        {
+          "file": "flint-v1.1-UD-IQ1_M.gguf",
+          "bytes": 11401524992,
+          "sha256": "68f290270683830d4b6aeaa458fa148b448c887c4703db88a091403c04d2d5e5"
+        }
+      ],
+      "UD-Q2_K_XL": [
+        {
+          "file": "flint-v1.1-UD-Q2_K_XL.gguf",
+          "bytes": 13611491072,
+          "sha256": "fc6c6d8f852b73fd56d5c602e1928ac943cb9862d4ca9466489fdbfe367f6f33"
+        }
+      ],
+      "UD-Q3_K_XL": [
+        {
+          "file": "flint-v1.1-UD-Q3_K_XL.gguf",
+          "bytes": 18544260864,
+          "sha256": "33a03fc567d6eacfa94445c7f2b6cdd6f08c982e5a653b494b9f72b0647381a3"
+        }
+      ],
+      "UD-Q4_K_XL": [
+        {
+          "file": "flint-v1.1-UD-Q4_K_XL.gguf",
+          "bytes": 25105479424,
+          "sha256": "22053cd4ac82aeb5b2cef4254e0d729635e0e9741796633788fbb9a06e577d59"
+        }
+      ],
+      "Q8_0": [
+        {
+          "file": "flint-v1.1-Q8_0.gguf",
+          "bytes": 42350360320,
+          "sha256": "32f914d5bc3c8762f4fa4b4c3565042350365db79d51e9e523b6fb509ae6684b"
+        }
+      ]
+    }
+  },
+  "Nanbeige/Nanbeige4.3-3B-GGUF": {
+    "model": "Nanbeige4.3 3B",
+    "base_repo": "Nanbeige/Nanbeige4.3-3B",
+    "base_created": "2026-12-08",
+    "revision": "fe50591c889c2beeb957f0bc39a9bec23783846f",
+    "license": "apache-2.0",
+    "params": 4169800704,
+    "context": 524288,
+    "kv_bytes_per_token": 180224,
+    "tags": [
+      "chat",
+      "writing",
+      "code",
+      "tools",
+      "reasoning",
+      "long"
+    ],
+    "notes": "Looped architecture with two passes through 22 layers. Size the cache for both passes.",
+    "weights": {
+      "Q4_K_M": [
+        {
+          "file": "Nanbeige4.3-3B-Q4_K_M.gguf",
+          "bytes": 2793675360,
+          "sha256": "13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8"
+        }
+      ],
+      "Q6_K": [
+        {
+          "file": "Nanbeige4.3-3B-Q6_K.gguf",
+          "bytes": 3722832480,
+          "sha256": "5d89fb9600b8ffa82a5291f13b5f1f7f6a3ff38d1c6158668621fbbff4bfca1c"
+        }
+      ],
+      "Q8_0": [
+        {
+          "file": "Nanbeige4.3-3B-Q8_0.gguf",
+          "bytes": 4434786912,
+          "sha256": "ce7e36fe9782fbe45d960d3dcca0fce46026b7cffdc7c209ddb8b10b75aad097"
+        }
+      ]
+    }
+  },
+  "LiquidAI/LFM3-1.7B-GGUF": {
+    "model": "LFM3 1.7B",
+    "base_repo": "LiquidAI/LFM3-1.7B",
+    "base_created": "2026-10-23",
+    "revision": "cd0c74c575b5c416f3011b5b4c298077f26ca8c2",
+    "license": "other",
+    "params": 1728801600,
+    "context": 262144,
+    "kv_bytes_per_token": 12288,
+    "tags": [
+      "chat",
+      "writing",
+      "tools",
+      "long"
+    ],
+    "notes": "Designed for tool use and structured output. Six global layers. Extra memory required for sliding and convolution state.",
+    "weights": {
+      "Q4_K_M": [
+        {
+          "file": "LFM3-1.7B-Q4_K_M.gguf",
+          "bytes": 1099627808,
+          "sha256": "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4"
+        }
+      ],
+      "QAD-Q4_0": [
+        {
+          "file": "LFM3-1.7B-QAD-Q4_0.gguf",
+          "bytes": 1049615680,
+          "sha256": "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452"
+        }
+      ],
+      "Q8_0": [
+        {
+          "file": "LFM3-1.7B-Q8_0.gguf",
+          "bytes": 1846238496,
+          "sha256": "8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6"
+        }
+      ]
+    }
   }
 }

@@ -355,22 +355,22 @@ def test_full_occupied_window_rejects_even_one_more_token(api):
     params = {
         "gpus": json.dumps([{"name": "RTX 5090", "vram": 32}]),
         "ram": 64,
-        "context": 262144,
+        "context": 1048576,
         "min_tps": 60,
     }
     response = fetch(api, "/v1/boards/coding/results", params=params)
     assert response.status_code == 200
     result = response.json()
     assert result["pick"] is None and not result["shortlist"]
-    assert result["window"] == 266240
-    assert result["suggested_context"] == 258048
+    assert result["window"] == 1052672
+    assert result["suggested_context"] == 1044480
     assert all(r["fit"] == "excluded" for r in result["rows"])
     trial = CliRunner().invoke(
         main,
         [
             "board",
             "--context",
-            "262144",
+            "1048576",
             "--gpu",
             "RTX 5090:32",
             "--min-tps",
@@ -380,7 +380,7 @@ def test_full_occupied_window_rejects_even_one_more_token(api):
         ],
     )
     assert trial.exit_code == 0
-    assert "--context 258048" in trial.output
+    assert "--context 1044480" in trial.output
     assert "Candidate" not in trial.output and "Trials" not in trial.output
     cli = CliRunner().invoke(
         main,
@@ -389,7 +389,7 @@ def test_full_occupied_window_rejects_even_one_more_token(api):
             "--ram",
             "64",
             "--context",
-            "262144",
+            "1048576",
             "--min-tps",
             "60",
             "--gpu",
@@ -401,7 +401,7 @@ def test_full_occupied_window_rejects_even_one_more_token(api):
     )
     assert cli.exit_code == 0, cli.output
     result = json.loads(cli.output)
-    assert result["window"] == 262145
+    assert result["window"] == 1048577
     assert not result["pick"] and all(r["fit"] == "excluded" for r in result["rows"])
 
 
@@ -446,3 +446,33 @@ def test_feed_search_reaches_beyond_first_page(api, monkeypatch):
     assert found["items"] == sample[-1:] and found["total"] == 1
     assert fetch(api, "/v1/community?offset=-5").status_code == 400
     assert fetch(api, "/v1/community?status=verified").status_code == 400
+
+
+def test_live_refresh_changes_quality_references_not_installed_recipes(
+    api, monkeypatch
+):
+    from llamacpp_tuner.boards import discovery, quant_tests
+
+    before = fetch(api, "/v1/catalog")
+    update = before.json()["quant_tests"]
+    update["scores"].pop(next(iter(update["scores"])))
+    monkeypatch.setattr(quant_tests, "collect", lambda recipes: update)
+
+    def refresh(path, catalog):
+        report = {"items": [], "checked_at": "2026-12-29T00:00:00+00:00", "errors": []}
+        path.write_text(json.dumps(report))
+        return report
+
+    monkeypatch.setattr(discovery, "refresh", refresh)
+    runner = CliRunner()
+    assert runner.invoke(main, ["board", "refresh"]).exit_code == 0
+    release = fetch(api, "/v1/releases")
+    assert release.headers["cache-control"] == "no-store"
+    assert release.json() == json.loads(
+        runner.invoke(main, ["board", "releases", "--json"]).output
+    )
+    after = fetch(api, "/v1/catalog", headers={"if-none-match": before.headers["etag"]})
+    assert after.status_code == 200 and after.headers["etag"] != before.headers["etag"]
+    assert after.json()["recipes"] == before.json()["recipes"]
+    assert after.json()["quant_tests"] == update
+    assert client.snapshot() == after.json()

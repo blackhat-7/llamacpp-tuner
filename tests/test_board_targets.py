@@ -70,7 +70,13 @@ def test_actual_screenshot_request_and_output_boundary():
     full = client.recommend(request)
     assert full["window"] == 266240
     assert full["pick"] is None
-    assert full["suggested_context"] == 258048
+    assert full["suggested_context"] is None and full["shortlist"]
+    by_id = {r["id"]: r for r in full["rows"]}
+    assert by_id["qwen3-6-35b-a3b-unsloth-ud-q4-k-xl"]["fit"] == "excluded"
+    assert all(by_id[key]["target"] == "unknown" for key in full["shortlist"])
+    assert all("qwen3-6" not in key for key in full["shortlist"])
+    assert by_id["qwen4-35b-a3b-unsloth-ud-q4-k-m"]["fit"] == "likely"
+    assert by_id["qwen4-strata"]["fit"] == "excluded"
     short = client.recommend(dict(request, context=258048))
     build = "qwen3-6-35b-a3b-unsloth-ud-q4-k-xl"
     row = next(r for r in short["rows"] if r["id"] == build)
@@ -101,14 +107,17 @@ def test_model_studies_give_trials_context_but_never_grade_a_quant(sparse):
     codes = client.recommend(
         dict(MACHINES[0], context=258048, min_tps=60), catalog=sparse
     )
-    assert {x["benchmark"] for x in codes["model_tests"]} == {
+    assert {x["benchmark"] for x in codes["model_tests"]} >= {
         "Terminal-Bench 2.0",
         "SWE-bench Verified",
+        "Aider Polyglot · 225",
+        "Agent-eval · repository fixes",
     }
-    assert (
-        codes["rows"][0]["trial_reason"]
-        == codes["rows"][1]["trial_reason"]
-        == "Compare published model tests."
+    assert len({model for t in codes["model_tests"] for model in t["scores"]}) >= 16
+    assert all(
+        codes["rows"][i]["model_comparison"]["peers"]
+        and "peers" in codes["rows"][i]["trial_reason"]
+        for i in (0, 1)
     )
     assert all(x["evidence"] == "unverified" for x in codes["rows"])
 

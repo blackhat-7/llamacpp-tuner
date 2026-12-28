@@ -431,3 +431,9 @@ Keep `AGENTS.md` as a short index. Each skill works when copied with its referen
 - Reserve reply space per agent. An input filling the model window cannot generate a response. Offer a shorter input explicitly and keep the requested performance targets.
 - Keep the pick empty without measured evidence. One trusted failure can veto a claim. Positive grades require the same task and seed set on independent machines using the active devices.
 - Keep published model comparisons, traffic scenarios and speed transfers in the trial list. Each can guide a test. None can verify a quant or meet a speed requirement.
+
+## 2026-12-29: Surface current models without awarding untested wins
+
+- Use within-study peer comparisons to select trials. Keep conflicts mixed, absent scores unknown and each peer counted once. Show a newer direct challenger or an untested recent option when available.
+- Keep quant-label references distinct from exact local measurements. Report intervals, effort and provisional status. Discovery checks for changes without replacing reviewed weight pins.
+- Keep portable builds separate from hardware-specific recipes. Show verified host-mapped lookup shards separately from dedicated GPU memory and include them in download size.

@@ -16,7 +16,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from ..cache import board_database
+from ..cache import board_database, board_quant_tests
 from . import client
 
 ASSETS = Path(__file__).with_name("site")
@@ -100,6 +100,17 @@ def board_query(request: Request) -> dict:
 
 
 def create_app(path: Path | None = None) -> Starlette:
+    cache = board_quant_tests()
+
+    def stamp() -> int | None:
+        if path is None:
+            try:
+                return cache.stat().st_mtime_ns
+            except FileNotFoundError:
+                return None
+        return None
+
+    modified = stamp()
     data = client.snapshot(path)
     recipes = {item["id"]: item for item in data["recipes"]}
     payload = JSONResponse(data).body
@@ -120,6 +131,15 @@ def create_app(path: Path | None = None) -> Starlette:
         )
     }
 
+    def refresh_scores() -> None:
+        nonlocal modified, data, payload, etag
+        current = stamp()
+        if current != modified:
+            data = client.snapshot(path)
+            payload = JSONResponse(data).body
+            etag = f'W/"{data["snapshot"]}-{client.RULES}"'
+            modified = current
+
     async def static(request: Request) -> Response:
         name = request.path_params.get("asset", "index.html")
         if name not in assets:
@@ -134,6 +154,7 @@ def create_app(path: Path | None = None) -> Starlette:
         )
 
     async def info(request: Request) -> Response:
+        refresh_scores()
         return JSONResponse(
             {
                 "boards": client.TASKS,
@@ -142,10 +163,14 @@ def create_app(path: Path | None = None) -> Starlette:
                 "date": data["date"],
                 "recipes": len(recipes),
                 "runs": len(data["runs"]),
+                "models": len({r["model"] for r in data["recipes"]}),
+                "studies": len(data.get("model_tests", [])),
+                "quant_references": len(data.get("quant_tests", {}).get("scores", {})),
             }
         )
 
     async def catalog(request: Request) -> Response:
+        refresh_scores()
         headers = {
             "ETag": etag,
             "Cache-Control": "public, max-age=300, must-revalidate",
@@ -155,6 +180,7 @@ def create_app(path: Path | None = None) -> Starlette:
         return Response(bytes(payload), media_type="application/json", headers=headers)
 
     async def recipe(request: Request) -> Response:
+        refresh_scores()
         ident = request.path_params["ident"]
         if ident not in recipes:
             return JSONResponse({"error": "Unknown recipe."}, status_code=404)
@@ -167,6 +193,7 @@ def create_app(path: Path | None = None) -> Starlette:
         )
 
     async def compare(request: Request) -> Response:
+        refresh_scores()
         try:
             if request.method == "POST":
                 query = await body(request)
@@ -178,6 +205,18 @@ def create_app(path: Path | None = None) -> Starlette:
             return JSONResponse(answer, headers={"Cache-Control": "no-store"})
         except (ValueError, OverflowError) as exc:
             return JSONResponse({"error": str(exc)[:220]}, status_code=400)
+
+    async def releases(request: Request) -> Response:
+        from ..cache import board_discovery
+        from .discovery import read
+
+        try:
+            report = await run_in_threadpool(read, board_discovery())
+        except (OSError, ValueError):
+            return JSONResponse(
+                {"error": "Release report unavailable."}, status_code=503
+            )
+        return JSONResponse(report, headers={"Cache-Control": "no-store"})
 
     async def community(request: Request) -> Response:
         from .community import feed_snapshot
@@ -258,6 +297,7 @@ def create_app(path: Path | None = None) -> Starlette:
             Route("/v1/boards/{task}/results", compare),
             Route("/v1/recommend", compare, methods=["POST"]),
             Route("/v1/community", community),
+            Route("/v1/releases", releases),
             Route("/v1/runs", submit, methods=["POST"]),
             Route("/{asset}", static),
         ],

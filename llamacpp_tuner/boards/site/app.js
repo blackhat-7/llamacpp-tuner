@@ -205,7 +205,7 @@ function landscape() {
 }
 const art = landscape()
 function navigate(p) {
-  if (!["boards", "guide", "runs", "community"].includes(p)) return
+  if (!["boards", "guide", "runs", "community", "releases"].includes(p)) return
   if (isStatic && p === "community") p = "boards"
   screen = p
   for (const el of document.querySelectorAll("main>section")) el.hidden = el.id !== p
@@ -216,6 +216,7 @@ function navigate(p) {
     archive()
   }
   if (p === "community") community()
+  if (p === "releases") releases()
   window.scrollTo(0, 0)
 }
 function setup() {
@@ -403,6 +404,7 @@ async function update() {
       (answer.stale ? " · Stale snapshot" : "")
     $("method-order").textContent = answer.method
     renderDecision()
+    loadStudies()
     table()
     tray()
   } catch (e) {
@@ -410,6 +412,7 @@ async function update() {
     error(e.message)
     answer = null
     $("decision").innerHTML = ""
+    $("studies").hidden = true
     $("table").innerHTML = empty("Could not compare", "Change your filters or reset to retry.")
     $("total").textContent = "No results"
     $("position").textContent = ""
@@ -492,7 +495,7 @@ function renderDecision() {
     <div class="stat"><div class="number">${statistic}<small> / ${a.rows.length}</small></div><div class="label">${caption}</div></div></article>
     <div class="note"><strong>${fmt(a.window)} tokens per agent</strong> · ${esc(summary)} <button data-nav="guide">How it works</button></div>
     ${q.current ? `<div class="note"><strong>Baseline</strong> · <button data-id="${esc(q.current)}">${esc(title(recipes.get(q.current)))}</button>${a.tuning_candidate ? ` · Same weights <button data-id="${esc(a.tuning_candidate)}">${esc(recipes.get(a.tuning_candidate).engine)}</button>` : ""}</div>` : ""}
-    ${trials.length ? `<div class="trials" role="group" aria-label="Builds to test">${trials.map((id) => `<button data-id="${esc(id)}"><strong>${esc(recipes.get(id).model)} ↗</strong><span>${esc(recipes.get(id).quant)} · ${fmt(size(rows.get(id)), 2)} GiB min</span><span>${esc(rows.get(id).trial_reason)}</span>${rows.get(id).traffic ? `<span class="demand">Traffic at target · ${traffic(rows.get(id))}</span>` : ""}</button>`).join("")}</div>` : ""}`
+    ${trials.length ? `<div class="trials" role="group" aria-label="Builds to test">${trials.map((id) => `<button data-id="${esc(id)}"><strong>${esc(recipes.get(id).model)} ↗</strong><span>${esc(recipes.get(id).quant)} · ${fmt(size(rows.get(id)), 2)} GiB min${hostLabel(rows.get(id)) ? " + " + hostLabel(rows.get(id)) : ""}</span><span>${esc(rows.get(id).trial_reason)}</span>${rows.get(id).quant_test ? `<span>${quantSummary(rows.get(id).quant_test)}</span>` : ""}${rows.get(id).traffic ? `<span class="demand">Traffic at target · ${traffic(rows.get(id))}</span>` : ""}</button>`).join("")}</div>` : ""}`
 }
 function visibleRows() {
   const words = $("search").value.toLowerCase().trim().split(/\s+/)
@@ -510,6 +513,7 @@ function visibleRows() {
     matches.sort((a, b) => {
       const r = recipes.get(a.id),
         s = recipes.get(b.id)
+      if (sort === "recent") return (s.base_created || "").localeCompare(r.base_created || "")
       if (sort === "model") return r.model.localeCompare(s.model)
       if (sort === "bpw") return r.bpw - s.bpw
       return (size(a) - size(b)) * (sort === "large" ? -1 : 1)
@@ -522,9 +526,20 @@ function extras(r) {
 function download(r) {
   return fmt(r.size_gib + (r.draft_gib || 0) + (r.projector?.bytes || 0) / 2 ** 30, 2) + " GiB"
 }
-function size(row) {
+function weights(row) {
   const r = recipes.get(row.id)
-  return r.size_gib + (row.kv_gib || 0) + extras(r)
+  return (
+    r.size_gib -
+    (row.placement === "gpu" || row.placement === "offload" ? r.host_weights_gib || 0 : 0)
+  )
+}
+function size(row) {
+  return weights(row) + (row.kv_gib || 0) + extras(recipes.get(row.id))
+}
+function hostLabel(row) {
+  const r = recipes.get(row.id)
+  if (!r.host_weights_gib || weights(row) === r.size_gib) return ""
+  return fmt(r.host_weights_gib, 2) + " GiB mapped"
 }
 function pin(id) {
   const selected = pins.includes(id)
@@ -566,23 +581,23 @@ function table() {
     const owner = r.repo.split("/")[0]
     const mem = size(row)
     const width = (n) => ((100 * n) / max).toFixed(3) + "%"
-    const breakdown = `${fmt(r.size_gib, 2)} GiB weights · ${fmt(row.kv_gib, 2)} GiB cache · ${fmt(extras(r), 2)} GiB known extras`
+    const breakdown = `${fmt(weights(row), 2)} GiB weights · ${fmt(row.kv_gib, 2)} GiB cache · ${fmt(extras(r), 2)} GiB known extras`
     const status = q.gpus
       ? { fits: "Fits", likely: "Likely", unknown: "Unclear", excluded: "Excluded" }[row.fit]
       : fmt(r.context, 0)
-    return `<tr class="${i ? "more" : ""}"><td><button class="name" data-id="${r.id}">${esc(r.model)}</button><span class="minor">${esc(r.quant)} · ${esc(owner)}<span class="mobile-only"> · ${esc(r.method)} · ${esc(r.engine)}</span></span>${change}</td>
+    return `<tr class="${i ? "more" : ""}"><td><button class="name" data-id="${r.id}">${esc(r.model)}</button><span class="minor">${esc(r.quant)} · ${esc(owner)}<span class="mobile-only"> · ${esc(r.method)} · ${esc(r.engine)}</span></span><span class="minor">${esc(r.base_created || "Date unknown")}<span class="compact-tests"> · ${esc(qualityLabel(row))}</span></span>${change}</td>
  <td class="mobile-hide">${esc(r.engine)}<span class="minor">${esc(r.method)}</span></td>
- <td class="barcol" title="${esc(breakdown)}"><div class="track" role="img" aria-label="${esc(breakdown)}"><span class="weights" style="width:${width(r.size_gib)}"></span><span class="kvbar" style="width:${width(row.kv_gib || 0)}"></span><span class="waitbar" style="width:${width(extras(r))}"></span></div></td>
- <td class="metric" title="${esc(breakdown)}">${fmt(mem, 2)}<small> GiB</small></td>
- <td class="hide value">${fmt(r.bpw, 2)}</td>
+ <td class="barcol" title="${esc(breakdown)}"><div class="track" role="img" aria-label="${esc(breakdown)}"><span class="weights" style="width:${width(weights(row))}"></span><span class="kvbar" style="width:${width(row.kv_gib || 0)}"></span><span class="waitbar" style="width:${width(extras(r))}"></span></div></td>
+ <td class="metric" title="${esc(breakdown)}">${fmt(mem, 2)}<small> GiB</small>${hostLabel(row) ? `<span class="minor mapped">+${hostLabel(row)}</span>` : ""}</td>
+ <td class="hide"><button class="quality-link" data-id="${r.id}">${esc(qualityLabel(row))}</button>${row.quant_test ? `<span class="minor">${quantSummary(row.quant_test)}</span>` : ""}</td>
  <td><button class="mark ${row.fit}" data-id="${r.id}">${status}</button>${q.gpus && row.target !== "not_requested" && (row.fit !== "excluded" || row.target === "missed") ? `<span class="minor">${targetStatus(row)}</span>` : ""}${!q.gpus && row.fit === "excluded" ? '<span class="minor">Excluded</span>' : ""}</td>
- <td class="hide"><span class="mark">${esc(row.evidence)}</span><span class="minor">${row.quality != null ? fmt(row.quality * 100) + "% solved" : row.run_ids.length ? row.run_ids.length + " runs" : "No grade"}</span></td>
+ <td class="hide"><span class="mark">${esc(row.evidence)}</span><span class="minor">${row.quality != null ? fmt(row.quality * 100) + "% solved" : row.run_ids.length ? countLabel(row.run_ids.length, "run") : "No local grade"}</span></td>
  <td><div class="actions">${pin(r.id)}<button class="circle" data-id="${r.id}" aria-label="View ${esc(r.id)}">↗</button></div></td></tr>`
   }
   $("legend").innerHTML =
     `<div>${tag("Weights", "") + tag("KV cache", "cache") + tag("Known extras", "wait")}</div><span>Estimated minimum · excludes unknown buffers · scale to ${fmt(max, 2)} GiB</span>`
   $("table").innerHTML =
-    `<table aria-label="Builds for ${esc(jobs[q.task])}"><thead><tr><th>Model / file</th><th class="mobile-hide">Engine / method</th><th class="barcol">Memory</th><th class="align-right">Min GiB</th><th class="hide align-right" title="Effective bits per weight">Bits/wt</th><th>${q.gpus ? (q.min_tps || q.max_queue_s != null ? "Fit / target" : "Fit") : "Max ctx"}</th><th class="hide">Evidence</th><th class="align-right">Pin</th></tr></thead>
+    `<table aria-label="Builds for ${esc(jobs[q.task])}"><thead><tr><th>Model / file / Hub date</th><th class="mobile-hide">Engine / method</th><th class="barcol">Memory</th><th class="align-right">Min GiB</th><th class="hide">Task quality</th><th>${q.gpus ? (q.min_tps || q.max_queue_s != null ? "Fit / target" : "Fit") : "Max ctx"}</th><th class="hide">Evidence</th><th class="align-right">Pin</th></tr></thead>
  <tbody>${[...groups.entries()]
    .slice(start, start + limit)
    .map(([name, items]) =>
@@ -623,11 +638,67 @@ function speed(row) {
   if (row.tps) return row.tps.map((x) => fmt(x)).join("–") + " tok/s estimated"
   return "No matched speed"
 }
+function quantSummary(record) {
+  return `TB 2.1 ref. · ${fmt(record.score)}% · ${esc(record.effort)}${record.provisional ? " (provisional)" : ""}`
+}
+function quantLabel(record) {
+  if (!record) return "No matching label"
+  return `${fmt(record.score)}% · interval ${fmt(record.low)}–${fmt(record.high)}% · ${record.effort} effort${record.provisional ? " (provisional)" : ""}`
+}
+function quantScope() {
+  return `<p class="note">${source(answer.quant_source, "OpenEvals ↗")} · Pi, llama.cpp, 88 graded tasks. Repository and quant label match. Revision, sampling and local speed are unverified. Compare only at matched effort.</p>`
+}
+function qualityLabel(row) {
+  const c = row.model_comparison
+  if (row.quality != null && row.eligible) return fmt(row.quality * 100) + "% solved"
+  if (!c.peers)
+    return c.tests
+      ? c.tests === 1
+        ? "1 study"
+        : c.tests + " studies"
+      : row.quant_test
+        ? "Quant reference"
+        : "No task test"
+  return `${c.leads} ahead · ${c.mixed} mixed · ${c.trails} behind`
+}
+function loadStudies() {
+  const tests = answer.model_tests
+  $("study-count").textContent =
+    `Quality evidence · ${tests.length} studies · ${new Set(tests.flatMap((t) => Object.keys(t.scores))).size} models`
+  $("studies").hidden = !tests.length
+  const previous = $("study").value
+  $("study").innerHTML = options(
+    tests.map((t) => [t.benchmark, t.benchmark]),
+    previous,
+  )
+  showStudy()
+}
+function showStudy() {
+  const study = answer?.model_tests[$("study").selectedIndex]
+  if (!study) return
+  const values = Object.entries(study.scores).sort(
+    (a, b) => (a[1] - b[1]) * (study.lower_is_better ? 1 : -1),
+  )
+  const best = new Map()
+  for (const row of answer.rows) {
+    const model = recipes.get(row.id).model
+    if (!best.has(model)) best.set(model, row)
+  }
+  $("study-table").innerHTML =
+    `<p class="note">${esc(study.scope)} ${source(study.source)} · Model-level results. Local build and speed checks are separate.</p>
+ <table><thead><tr><th>Model</th><th>Fit</th><th class="value">Score ${study.lower_is_better ? "↓" : "↑"}</th></tr></thead><tbody>
+ ${values
+   .map(([name, value]) => {
+     const r = best.get(name)
+     return `<tr><td><button class="name" data-id="${r.id}">${esc(name)}</button></td><td>${esc(r.fit)}</td><td class="value">${fmt(value, 3)}</td></tr>`
+   })
+   .join("")}</tbody></table>`
+}
 function published(models) {
   const tests = answer.model_tests.filter((s) => models.some((m) => Object.hasOwn(s.scores, m)))
   if (!tests.length) return ""
   return `<section class="references"><h4>Published model tests</h4>
- <p class="note">These scores describe the original models. They cannot establish accuracy or speed for the selected files. Compare scores only within the same test.</p>
+ <p class="note">These studies cover different builds of each model. They cannot establish accuracy or speed for the selected files. Compare scores only within the same test.</p>
  ${tests
    .map(
      (
@@ -667,6 +738,11 @@ function compare(ids = pins) {
   const columns = ids.map((k) => [recipes.get(k), rows.get(k)])
   const fields = [
     ["Model", (r) => r.model],
+    ["Base on Hub", (r) => r.base_created],
+    ["Model comparisons", (r, x) => qualityLabel(x)],
+    ...(columns.some(([, x]) => x.quant_test)
+      ? [["TB 2.1 quant reference", (r, x) => quantLabel(x.quant_test)]]
+      : []),
     ["Quant", (r) => r.quant],
     ["Publisher", (r) => r.repo.split("/")[0]],
     ["Method", (r) => r.method],
@@ -674,7 +750,10 @@ function compare(ids = pins) {
     ["Bits / weight", (r) => fmt(r.bpw, 2)],
     ["Weights", (r) => fmt(r.size_gib, 2) + " GiB"],
     ["KV cache", (r, x) => (x.kv_gib == null ? "Unknown" : fmt(x.kv_gib, 2) + " GiB")],
-    ["Total min", (r, x) => fmt(size(x), 2) + " GiB"],
+    ["Memory min", (r, x) => fmt(size(x), 2) + " GiB"],
+    ...(columns.some(([, x]) => hostLabel(x))
+      ? [["Host mapping", (r, x) => hostLabel(x) || "—"]]
+      : []),
     ...(columns.some(([r]) => kl(r.id) != null)
       ? [["Reported mean KL ↓", (r) => fmt(kl(r.id), 6)]]
       : []),
@@ -705,6 +784,7 @@ function compare(ids = pins) {
  <div class="scroll"><table class="compare"><tbody>${fields.map(([k, fn]) => `<tr><th scope="row">${k}</th>${columns.map(([r, x]) => `<td>${esc(fn(r, x))}</td>`).join("")}</tr>`).join("")}
  <tr><th>Inspect</th>${ids.map((id) => `<td><button class="subtle" data-id="${id}">Build details ↗</button></td>`).join("")}</tr></tbody></table></div>
  ${columns.some(([, x]) => traffic(x) !== "—") ? '<p class="note">Traffic assumes one read per token. KV-only figures omit weights and other costs. This is a scenario, not measured performance.</p>' : ""}
+ ${columns.some(([, x]) => x.quant_test) ? quantScope() : ""}
  ${published([...new Set(columns.map(([r]) => r.model))])}
  ${columns.some(([r]) => kl(r.id) != null) ? '<p class="note">Reported mean KL compares Qwen3.8 27B token probabilities with BF16 at 512 tokens. Lower is closer. No task grade or hash verification.</p>' : ""}`,
   )
@@ -715,11 +795,11 @@ function depthStudy(r) {
     .filter((n) => n + q.reply_tokens <= r.context)
     .sort((a, b) => a - b)
   if (points.length < 2) return ""
-  const fixed = r.size_gib + extras(r)
+  const fixed = weights(rows.get(r.id)) + extras(r)
   const kv = (n) => (r.kv_bytes_per_token * (n + q.reply_tokens) * q.agents) / 2 ** 30
   const ceiling = fixed + kv(points.at(-1))
   return `<details><summary>Memory at different depths</summary>
- <p class="note">Minimum total across devices · ${countLabel(q.agents, "agent")}. ${fmt(q.reply_tokens)} tokens reserved per reply. Fixed files and known buffers in green. Cache in gold. Actual allocation may be higher.</p>
+ <p class="note">Memory estimate excluding separate disk mappings · ${countLabel(q.agents, "agent")}. ${fmt(q.reply_tokens)} tokens reserved per reply. Fixed files and known buffers in green. Cache in gold. Actual allocation may be higher.</p>
  <table><thead><tr><th>Input each</th><th>Minimum total</th><th>GiB</th></tr></thead><tbody>${points.map((n) => `<tr><td><button class="subtle" data-depth="${n}">${fmt(n)}${q.context === n ? " ✓" : ""}</button></td><td class="timing barcol"><div class="track"><span class="weights" style="width:${(fixed * 100) / ceiling}%"></span><span class="kvbar" style="width:${(kv(n) * 100) / ceiling}%"></span></div></td><td>${fmt(fixed + kv(n), 2)}</td></tr>`).join("")}</tbody></table>
  <p class="note">Choose a depth to recalculate the board.</p></details>`
 }
@@ -738,12 +818,17 @@ function showRecipe(id) {
     r.model,
     `<p>${esc(variant(r))} · ${esc(r.backend)}</p>
  <div class="controls">${pin(id)}<button class="box" data-baseline="${r.id}">${q.current === id ? "Clear baseline" : "Set as baseline"}</button>${source(r.source, "Repository ↗")}</div>
+ <p class="note">${r.base_repo ? source("https://huggingface.co/" + r.base_repo, "Base model ↗") + " · Hub repository created " + esc(r.base_created) : ""}</p>
  <h4>${esc(row.fit)} · ${esc(row.evidence)}</h4>
+ ${row.trial_reason ? `<p class="compact">${esc(row.trial_reason)}</p>` : ""}
+ ${row.model_comparison.ahead_of.length ? `<p class="note">Higher model scores against ${esc(row.model_comparison.ahead_of.join(", "))} in shared tests. See the study settings below.</p>` : ""}
  <ul class="compact">${row.reasons.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
  ${metrics([
    ["File total", download(r)],
    ["Placement", row.placement],
-   ["Weights", fmt(r.size_gib, 2) + " GiB"],
+   ["Model comparisons", qualityLabel(row)],
+   ["Weight files", fmt(r.size_gib, 2) + " GiB"],
+   ...(hostLabel(row) ? [["Host mapping", hostLabel(row)]] : []),
    ["Effective bits / weight", fmt(r.bpw, 3)],
    [
      "KV at " + fmt(answer.window) + " × " + q.agents,
@@ -772,6 +857,7 @@ function showRecipe(id) {
  ${cpuProjector}${depthStudy(r)}
  ${b?.tok_s != null ? `<h4>Memory traffic scenario</h4><p class="compact">${fmt(b.read_gib, 2)} GiB per token${b.tok_s != null ? " · " + fmt(b.tok_s) + " tok/s at " + fmt(b.gbs) + " GB/s" : ""}${b.min_gbs ? " · " + fmt(b.min_gbs) + " GB/s for your speed floor" : ""}. ${esc(b.note)}</p>` : ""}
  ${trafficDetails(row)}
+ ${row.quant_test ? `<h4>Terminal-Bench 2.1 · quant reference</h4><p>${esc(quantLabel(row.quant_test))}</p>${quantScope()}` : ""}
  ${published([r.model])}
  <h4>Exact files</h4>
  <p class="file">${esc(r.repo)} @ ${esc(r.revision)}</p>
@@ -893,6 +979,53 @@ function related(r) {
 }
 let feedRequest,
   reportOffset = 0
+let discovery
+function showReleases() {
+  const search = $("release-search").value.toLowerCase()
+  const groups = new Map()
+  for (const r of [...recipes.values()].sort((a, b) =>
+    (b.base_created || "").localeCompare(a.base_created || ""),
+  )) {
+    if (!r.key.includes(search)) continue
+    if (!groups.has(r.model)) groups.set(r.model, [])
+    groups.get(r.model).push(r)
+  }
+  $("reviewed").innerHTML = groups.size
+    ? `<table><thead><tr><th>Model</th><th>Hub date</th><th>Builds</th></tr></thead><tbody>
+ ${[...groups].map(([name, records]) => `<tr><td><button class="name" data-builds="${esc(name)}">${esc(name)}</button></td><td>${esc(records[0].base_created)}</td><td>${records.length}</td></tr>`).join("")}</tbody></table>`
+    : empty("No matching models", "Search the catalog by model or publisher.")
+  if (!discovery) return
+  const items = discovery.items.filter((r) => r.repo.toLowerCase().includes(search))
+  $("last-check").textContent = discovery.checked_at
+    ? "Hub checked " +
+      new Date(discovery.checked_at).toLocaleString() +
+      " · " +
+      items.length +
+      " repositories · " +
+      discovery.errors.length +
+      " errors. Discovery only. Files and compatibility require review."
+    : "No Hub check yet. Run lct board refresh."
+  $("incoming-list").innerHTML = items
+    .map(
+      (
+        r,
+      ) => `<details><summary>${esc(r.repo)} <span class="minor">${r.kind === "new" ? "Outside catalog" : "Weights changed"} · ${esc(r.updated_at?.slice(0, 10))}</span></summary>${source(r.source, "Inspect Hub revision ↗")}
+ ${r.files.map((file, i) => `<p class="file">${esc(file)} · ${fmt(r.sizes[i] / 2 ** 30, 2)} GiB</p>`).join("")}
+ ${r.removed.map((file) => `<p class="file">Removed · ${esc(file)}</p>`).join("")}</details>`,
+    )
+    .join("")
+}
+async function releases() {
+  showReleases()
+  if (isStatic) return
+  $("incoming").hidden = false
+  try {
+    discovery = await request("releases", { cache: "no-store" })
+    showReleases()
+  } catch (e) {
+    $("last-check").textContent = "Could not check for updates. " + e.message
+  }
+}
 function showFeed(total) {
   const term = $("post-search").value || $("report-status").value
   const reports = feed
@@ -1035,7 +1168,7 @@ function restore() {
   $("sort").value = s.sort
   if (s.axis === "32k") axis = s.axis
   if (s.work === "prose") work = s.work
-  if (["boards", "guide", "runs", "community"].includes(s.screen)) screen = s.screen
+  if (["boards", "guide", "runs", "community", "releases"].includes(s.screen)) screen = s.screen
 }
 function reset() {
   q = defaults()
@@ -1065,6 +1198,17 @@ function bind() {
     if (!b) return
     const d = b.dataset
     if (d.nav) navigate(d.nav)
+    if (d.builds) {
+      $("search").value = d.builds
+      filter = {}
+      full = true
+      page = 0
+      expanded.clear()
+      navigate("boards")
+      controls()
+      table()
+      $("total").scrollIntoView()
+    }
     if (d.related) {
       $("search").value = d.related
       filter = {}
@@ -1180,6 +1324,9 @@ function bind() {
   $("theme").onclick = () => {
     document.documentElement.classList.toggle("dark")
   }
+  $("study").onchange = showStudy
+  $("release-search").oninput = showReleases
+  $("check-release").onclick = releases
   $("run-search").oninput = archive
   let timer
   $("post-search").oninput = $("report-status").onchange = () => {

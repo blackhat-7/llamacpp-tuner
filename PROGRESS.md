@@ -1,7 +1,8 @@
 # Handoff
 
-- The leaderboard release passed 567 tests, lint, format and types on Linux with Python 3.11. The previous 308-test baseline also passed on 3.13. The cgroup test requires user systemd. macOS coverage is simulated. Native Windows lacks POSIX process controls.
-- Run `lct board --mine`, press 3 in `lct tui` or run `uv run --extra boards lct board web`. [Board guide](docs/boards.md). The initial catalog contains 102 builds and 51 observations. No independently reproduced winner. Rules v2 uses occupied input plus 4,096 reply tokens by default. Download fresh snapshots for the new ranking rules.
+- The leaderboard release passed 623 tests, lint, format and types on Linux with Python 3.11. The previous 308-test baseline also passed on 3.13. The cgroup test requires user systemd. macOS coverage is simulated. Native Windows lacks POSIX process controls.
+- Run `lct board --mine`, press 3 in `lct tui` or run `uv run --extra boards lct board web`. [Board guide](docs/boards.md). Rules v3 covers 161 builds and 34 models with 51 observations, 23 studies and 36 OpenEvals label matches. No independently reproduced winner. Reserve 4,096 reply tokens by default. Download fresh snapshots for the new ranking rules.
+- Run `lct board refresh` to check for changed files and refresh quant references. `lct board releases` lists discoveries for review. A new repository cannot install itself or confer a verified grade.
 - [Live validation](llamacpp_tuner/boards/site/board-validation.txt) includes two 200K code requests. They queued and only one passed. Preserve both outcomes and measure concurrent generation before claiming two-agent performance.
 - Verified CPU chat and embeddings, an installed wheel and a custom HTTP server. Installer failures and Loom used fixtures.
 - The next Nano target is 210 tokens/s at temperature 1. Protect 60 tokens/s per generating agent at 200K+ context. Keep one slot, 20 GiB parked and FP16 KV. [Dense INT8 was slower](docs/nano-int8-research.md).

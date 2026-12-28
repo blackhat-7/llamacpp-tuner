@@ -27,10 +27,10 @@ _DEFAULTS = {
     "min_tps": 0,
 }
 _METHOD = (
-    "Only repeated measurements can earn a recommendation. Trial builds match the job "
-    "and leave room for a reply. We select distinct models for matched speed estimates, "
-    "specialization, comparable publisher tests or contrasting memory needs. Q4 is a starting point. "
-    "Publisher scores describe base models only. They never verify a local build."
+    "Verified matches come first. For trials, we count how many fitting peers a model "
+    "beat minus how many it lost to in shared studies. Each peer counts once. Conflicting "
+    "results stay mixed. We use recent models to break ties and explore gaps. "
+    "These tests cannot establish local quality or speed."
 )
 
 
@@ -248,6 +248,14 @@ def _layout(recipe: dict, q: dict) -> dict:
             reasons.append("Offload RAM is unknown.")
     else:
         gpu = cards[0] if cards else None
+        # Dedicated GPUs leave some input tables on the host. Unified and CPU
+        # budgets above already include those bytes as part of the full file.
+        if gpu and (host_weights := recipe.get("host_weights_gib")):
+            total -= host_weights
+            reasons.append(
+                f"{host_weights:.2f} GiB of lookup weights are memory-mapped on the host. "
+                "Disk space is required. Resident RAM varies with paging. Test latency under load."
+            )
         if automatic and gpu and total > gpu["vram"]:
             # Estimate a feasible *minimum* host allocation, never pool GPU VRAM.
             mode = "offload"
@@ -258,7 +266,7 @@ def _layout(recipe: dict, q: dict) -> dict:
             if cards and len(cards) > 1:
                 reasons.append("No measured split for these cards.")
             else:
-                budget("RAM", total - gpu["vram"], ram)
+                host = (host or 0) + total - gpu["vram"]
             budget(gpu["name"], gpu["vram"], gpu["vram"])
         else:
             budget(
@@ -732,94 +740,187 @@ def _speed_hint(row: dict, minimum: float) -> str | None:
     return None
 
 
+def _comparisons(models: set[str], studies: list[dict]) -> dict[str, dict]:
+    """Only compare within a shared test. Count a peer once even after repeat publications."""
+    records = {}
+    for model in models:
+        peers: dict[str, set[int]] = defaultdict(set)
+        tests = 0
+        for study in studies:
+            scores = study["scores"]
+            if model not in scores:
+                continue
+            tests += 1
+            for other in models.intersection(scores) - {model}:
+                diff = scores[model] - scores[other]
+                if study.get("lower_is_better"):
+                    diff = -diff
+                peers[other].add((diff > 0) - (diff < 0))
+        ahead_of = sorted(
+            other for other, signs in peers.items() if 1 in signs and -1 not in signs
+        )
+        leads = len(ahead_of)
+        trails = sum(-1 in signs and 1 not in signs for signs in peers.values())
+        records[model] = {
+            "tests": tests,
+            "peers": len(peers),
+            "leads": leads,
+            "ahead_of": ahead_of,
+            "trails": trails,
+            "mixed": len(peers) - leads - trails,
+        }
+    return records
+
+
 def _order(row: dict, recipe: dict, q: dict) -> tuple:
-    """Hardware feasibility and measurements first. Remaining rows are experiments."""
+    """Verified decisions depend on measurements. References order experiments only."""
     task = q["task"]
-    bits = recipe.get("bits")
+    measured = row["eligible"]
+    quality = row["model_comparison"]
+    # Equal weight per shared peer. Never compare raw scores across suites.
+    balance = quality["leads"] - quality["trails"]
+    bits = recipe.get("bits") or 0
     return (
         {"fits": 0, "likely": 1, "unknown": 2, "excluded": 3}[row["fit"]],
         -(row["quality"] or 0),
         (row["first_s"] or math.inf)
         if task == "chat"
         else -(row["tasks_per_hour"] or 0),
-        {"above": 0, "overlap": 1, None: 2, "below": 3}[row["speed_hint"]],
+        row["speed_hint"] == "below",
+        not measured and bits < 3 and row["quant_test"] is None,
+        not measured and not (quality["peers"] or row["quant_test"]),
+        not measured and not quality["tests"],
+        0 if measured else -balance,
         not row["estimate"],
         recipe.get("focus") != task,
         row["placement"] == "offload",
-        bits != 4,
-        (bits or 0) < 4,
+        -int((recipe.get("base_created") or "0").replace("-", "")),
         recipe["model"],
+        # Keep low-bit variants visible but don't assume model-level scores survive.
+        row["quant_risk"],
+        bits < 4,
+        row["quant_test"] is None,
         abs(bits - 4) if bits else math.inf,
+        row["fidelity"] if row["fidelity"] is not None else math.inf,
         recipe.get("size_gib") or math.inf,
         recipe["id"],
     )
 
 
-def _trials(
-    rows: list[dict], recipes: dict, q: dict, model_tests: list[dict]
-) -> list[str]:
-    """Choose tests, never mix publisher scores into graded or speed results."""
-    choices: dict[str, dict] = {}
+def _prioritize(
+    layouts: dict, recipes: dict, studies: list[dict], reports: dict, q: dict
+) -> tuple[list[dict], list[str]]:
+    """Separate task quality from hardware and from the choice of quantization."""
+    feasible = [
+        r
+        for r in layouts.values()
+        if (
+            r["fit"] in ("likely", "fits")
+            or ("gpus" not in q and r["fit"] != "excluded")
+        )
+        and r["speed_hint"] != "below"
+    ]
+    peers = {recipes[r["id"]]["model"] for r in feasible}
+    records = _comparisons(peers, studies)
+    best_lower: dict[tuple, float] = {}
+    for row in feasible:
+        report = reports.get(row["id"])
+        if report:
+            key = (recipes[row["id"]]["model"], report["effort"])
+            best_lower[key] = max(best_lower.get(key, 0), report["low"])
+    for row in layouts.values():
+        recipe = recipes[row["id"]]
+        model = recipe["model"]
+        row["model_comparison"] = records.get(model) or {
+            "tests": sum(model in t["scores"] for t in studies),
+            "peers": 0,
+            "leads": 0,
+            "ahead_of": [],
+            "trails": 0,
+            "mixed": 0,
+        }
+        report = reports.get(row["id"])
+        row["quant_test"] = report
+        row["quant_risk"] = bool(
+            report and report["high"] < best_lower.get((model, report["effort"]), 0)
+        )
+        if row["quant_risk"]:
+            row["reasons"].append(
+                "A comparable quant of this model had a higher non-overlapping reported score interval."
+            )
+    rows = sorted(layouts.values(), key=lambda r: _order(r, recipes[r["id"]], q))
+    if "gpus" not in q:
+        return rows, []
+    choices = {}
     for row in rows:
         if row["fit"] in ("likely", "fits") and row["speed_hint"] != "below":
             choices.setdefault(recipes[row["id"]]["model"], row)
-    selected = []
+    selected = list(choices.values())[:3]
 
-    def add(model: str, reason: str) -> None:
-        if len(selected) < 3 and model in choices:
-            row = choices.pop(model)
-            row["trial_reason"] = reason
-            selected.append(row["id"])
+    def created(row: dict) -> str:
+        return recipes[row["id"]].get("base_created") or ""
 
-    for model, row in list(choices.items()):
+    # A larger study may give an older model more opponents. Reserve the
+    # last trial for a newer direct challenger before exploring untested releases.
+    challenger = None
+    if len(choices) > 3 and not selected[-1]["eligible"]:
+        last = selected[-1]
+        incumbent = recipes[last["id"]]["model"]
+        newest = max(map(created, selected))
+        for candidate in list(choices.values())[3:]:
+            if candidate["quant_risk"] or (
+                recipes[candidate["id"]].get("bits", 0) < 3
+                and not candidate["quant_test"]
+            ):
+                continue
+            record = candidate["model_comparison"]
+            if created(candidate) > created(last) and incumbent in record["ahead_of"]:
+                selected[-1] = candidate
+                challenger = incumbent
+                break
+            if not record["peers"] and created(candidate) > newest:
+                selected[-1] = candidate
+                newest = created(candidate)
+    for row in selected:
+        recipe = recipes[row["id"]]
+        record = row["model_comparison"]
         if row["eligible"]:
-            add(model, "Repeated measurements on matching hardware.")
+            reason = "Repeated measurements on matching hardware."
+        elif challenger and row is selected[-1]:
+            reason = f"Newer model ahead of {challenger} in shared tests."
+        elif record["peers"]:
+            reason = f"Model vs {record['peers']} peers · {record['leads']} ahead, {record['mixed']} mixed, {record['trails']} behind."
+        elif row["quant_test"]:
+            reason = "Published test for this quant label. File hash unconfirmed."
         elif row["estimate"]:
-            add(model, "Speed estimated from comparable runs.")
-        elif row["speed_hint"] == "above":
-            add(model, "Within the bandwidth scenario. Test actual speed.")
-        elif recipes[row["id"]].get("focus") == q["task"]:
-            add(model, f"Specialized for {q['task']}.")
-
-    # A common test is a reason to compare two models. Its units and harness
-    # belong only to this one source, never to other reports or exact files.
-    comparable = []
-    for study in model_tests:
-        scores = study["scores"]
-        peers = [name for name in choices if name in scores]
-        if len(peers) >= 2:
-            peers.sort(
-                key=lambda model: scores[model],
-                reverse=not study.get("lower_is_better"),
-            )
-            comparable.append(peers)
-    for position in (0, 1):
-        for peers in comparable:
-            model = peers[position]
-            add(model, "Compare published model tests.")
-    # With no comparable test data, sample a spread of feasible footprints
-    # rather than equating model size or nominal precision with task quality.
-    if len(choices) == 1:
-        add(next(iter(choices)), "Fits the estimated memory budget.")
-    elif choices and len(selected) < 3:
-        by_size = sorted(
-            choices,
-            key=lambda m: recipes[choices[m]["id"]]["size_gib"] + choices[m]["kv_gib"],
-        )
-        add(by_size[len(by_size) // 2], "Middle memory budget.")
-        add(by_size[0], "Lower memory budget.")
-        add(by_size[-1], "Upper memory budget.")
-    return selected
+            reason = "Estimated speed from paired controls."
+        elif record["tests"]:
+            reason = "Published task test. No fitting peer in the same study."
+        elif recipe.get("focus") == q["task"]:
+            reason = f"Specialized for {q['task']}. No comparable task grade."
+        else:
+            reason = "No task comparison. Test locally."
+        row["trial_reason"] = reason
+    return rows, [r["id"] for r in selected]
 
 
-def _smaller_input(recipes: dict, q: dict) -> int | None:
+def _smaller_input(recipes: dict, q: dict, bandwidth: dict) -> int | None:
     """Offer a shorter input only when the same workload has a plausible memory fit."""
     best = 0
     for r in recipes.values():
         room = (r.get("context") or 0) - q["reply_tokens"]
+        if not best < room < q["context"]:
+            continue
+        shorter = dict(q, context=room)
+        row = _layout(r, shorter)
+        if row["fit"] != "likely":
+            continue
+        row["bandwidth_scenario"] = _bandwidth(r, row, shorter)
+        traffic = _traffic(row, r, shorter, bandwidth)
         if (
-            best < room < q["context"]
-            and _layout(r, dict(q, context=room))["fit"] == "likely"
+            not traffic
+            or traffic["limit"] is None
+            or traffic["gbs"] <= traffic["limit"]
         ):
             best = room
     return best or None
@@ -872,9 +973,18 @@ def recommend(catalog: dict, query: dict) -> dict:
         row["bandwidth_scenario"] = _bandwidth(recipe, row, q)
         row["target"] = _target(row, q)
         row["trial_reason"] = None
+        # KL is a fidelity diagnostic for variants of this same model, never a task grade.
+        row["fidelity"] = next(
+            (
+                r["mean_kl"]
+                for r in history[identifier]
+                if r["id"].startswith("kl-") and "mean_kl" in r
+            ),
+            None,
+        )
         if not row["eligible"] and row["fit"] == "likely":
             row["reasons"].append(
-                "Trial order reflects the task and available memory. Quality is unverified."
+                "Trial order uses task comparisons where available. Local quality is unverified."
             )
             if row["observed_min_tps"] is None:
                 transfer = (
@@ -898,12 +1008,17 @@ def recommend(catalog: dict, query: dict) -> dict:
             row["reasons"].insert(
                 0, risk + " Test actual speed before relying on this setup."
             )
-    rows = sorted(layouts.values(), key=lambda row: _order(row, recipes[row["id"]], q))
-    eligible = [r for r in rows if r["eligible"]]
     references = [
-        test for test in catalog.get("model_tests", []) if test["task"] == q["task"]
+        test
+        for test in catalog.get("model_tests", [])
+        if test["task"] == q["task"]
+        and ("requires_tag" not in test or test["requires_tag"] in q["tags"])
     ]
-    shortlist = _trials(rows, recipes, q, references)
+    quant_study = catalog.get("quant_tests", {}) if q["task"] == "coding" else {}
+    rows, shortlist = _prioritize(
+        layouts, recipes, references, quant_study.get("scores", {}), q
+    )
+    eligible = [r for r in rows if r["eligible"]]
     trial_order = {name: i for i, name in enumerate(shortlist)}
     rows.sort(key=lambda r: (not r["eligible"], trial_order.get(r["id"], 3)))
     alternative = None
@@ -926,6 +1041,7 @@ def recommend(catalog: dict, query: dict) -> dict:
         "query": q,
         "method": _METHOD,
         "model_tests": references,
+        "quant_source": quant_study.get("source"),
         "window": q["context"] + q["reply_tokens"],
         "suggested_context": None,
         "rows": rows,
@@ -951,7 +1067,9 @@ def recommend(catalog: dict, query: dict) -> dict:
         window = result["window"]
         limit = max((r.get("context") or 0 for r in recipes.values()), default=0)
         if limit and window > limit:
-            result["suggested_context"] = _smaller_input(recipes, q)
+            result["suggested_context"] = _smaller_input(
+                recipes, q, catalog.get("bandwidth", {})
+            )
             return dict(
                 result,
                 verdict="insufficient",

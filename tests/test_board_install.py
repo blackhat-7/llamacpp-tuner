@@ -173,3 +173,32 @@ def test_concurrent_profile_creation_wins(downloads, monkeypatch):
     monkeypatch.setattr("huggingface_hub.hf_hub_download", raced_download)
     r = CliRunner().invoke(install.install, ["example", "--save", "trial", "--yes"])
     assert r.exit_code == 1 and load_profiles() == {"trial": "concurrent"}
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_qwen4_shared_table_is_linked_as_verified_shard_two(downloads, conflict):
+    recipe, calls = downloads
+    remote = "ngram/Qwen4-35B-A3B-ngram-BF16.gguf"
+    root = board_revision(recipe["repo"], recipe["revision"])
+    second = root / recipe["files"][1]
+    recipe["shared_ngram"] = True
+    recipe["files"][1] = remote
+    recipe["sha256"][1] = digest(remote)
+    if conflict:
+        second.parent.mkdir(parents=True)
+        second.write_text("unrelated")
+    runner = CliRunner()
+    result = runner.invoke(install.install, ["example", "--yes", "--save", "local"])
+    assert calls[-1][-1] == remote
+    if conflict:
+        assert result.exit_code == 1 and "mismatch" in result.output
+        assert second.read_text() == "unrelated" and "local" not in load_profiles()
+    else:
+        assert result.exit_code == 0
+        assert second.samefile(root / remote)
+        assert (
+            Path(parse_profile(load_profiles()["local"])["model"])
+            == root / recipe["files"][0]
+        )
+        assert runner.invoke(install.install, ["example", "--yes"]).exit_code == 0
+        assert len(calls) == 2

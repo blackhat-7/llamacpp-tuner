@@ -8,11 +8,14 @@ import platform
 import subprocess
 from datetime import date
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from ..cache import board_quant_tests
+from . import quant_tests
 from .catalog import load_catalog, validate_catalog
 from .ranking import recommend as rank
 
-RULES = "2"
+RULES = "3"
 TASKS = {
     "coding": "Coding agents",
     "chat": "Chat",
@@ -43,6 +46,16 @@ def snapshot(path: Path | None = None) -> dict:
     """Load bundled measurements or a trusted export from /v1/catalog."""
     if path is None:
         data = load_catalog()
+        cache = board_quant_tests()
+        if cache.is_file():
+            try:
+                refreshed = json.loads(cache.read_bytes())
+                quant_tests.validate(refreshed, data["recipes"])
+                if refreshed["scores"]:
+                    data["quant_tests"] = refreshed
+            except (OSError, ValueError):
+                # An incomplete or obsolete cache cannot replace bundled evidence.
+                pass
     else:
         data = json.loads(path.read_bytes())
         if not isinstance(data, dict) or data.get("rules") != RULES:
@@ -121,3 +134,19 @@ def results(
         offset=offset,
         rows=rows[offset : None if limit is None else offset + limit],
     )
+
+
+def refresh_quant_tests(catalog: dict) -> int:
+    """Refresh only advisory quant scores. Catalog identities stay under review."""
+    report = quant_tests.collect(catalog["recipes"])
+    if not report["scores"]:
+        raise ValueError("No matched quant tests. Keeping previous scores.")
+    path = board_quant_tests()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as staging:
+        pending = Path(staging) / path.name
+        pending.write_text(
+            json.dumps(report, sort_keys=True, allow_nan=False), encoding="utf8"
+        )
+        pending.replace(path)
+    return len(report["scores"])

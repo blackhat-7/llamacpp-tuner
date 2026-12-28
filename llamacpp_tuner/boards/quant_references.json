@@ -1,0 +1,258 @@
+{
+  "revision": "ec486f0aec40b1ff632dc4b00f91396fe0aeb243",
+  "scores": {
+    "flint-v1-1-unsloth-q8-0": {
+      "effort": "default",
+      "high": 54.9,
+      "low": 33.7,
+      "provisional": false,
+      "score": 44.3
+    },
+    "flint-v1-1-unsloth-ud-iq1-m": {
+      "effort": "default",
+      "high": 52.6,
+      "low": 31.5,
+      "provisional": false,
+      "score": 42.0
+    },
+    "flint-v1-1-unsloth-ud-q2-k-xl": {
+      "effort": "default",
+      "high": 57.2,
+      "low": 36.0,
+      "provisional": false,
+      "score": 46.6
+    },
+    "flint-v1-1-unsloth-ud-q4-k-xl": {
+      "effort": "default",
+      "high": 60.7,
+      "low": 39.3,
+      "provisional": false,
+      "score": 50.0
+    },
+    "inkling-2-mini-unsloth-ud-iq1-s": {
+      "effort": "high",
+      "high": 58.4,
+      "low": 37.1,
+      "provisional": true,
+      "score": 47.7
+    },
+    "inkling-2-mini-unsloth-ud-q2-k-xl": {
+      "effort": "high",
+      "high": 59.5,
+      "low": 38.2,
+      "provisional": true,
+      "score": 48.9
+    },
+    "inkling-2-mini-unsloth-ud-q4-k-xl": {
+      "effort": "high",
+      "high": 62.9,
+      "low": 41.6,
+      "provisional": true,
+      "score": 52.3
+    },
+    "inkling-2-mini-unsloth-ud-q8-k-xl": {
+      "effort": "high",
+      "high": 56.1,
+      "low": 34.8,
+      "provisional": true,
+      "score": 45.5
+    },
+    "lfm3-1-7b-liquidai-q8-0": {
+      "effort": "default",
+      "high": 18.1,
+      "low": 4.6,
+      "provisional": false,
+      "score": 11.4
+    },
+    "muse-glimmer-1-5-30b-ista-daslab-gsq-rco-iq2-s": {
+      "effort": "xhigh",
+      "high": 86.2,
+      "low": 68.3,
+      "provisional": false,
+      "score": 77.3
+    },
+    "muse-glimmer-1-5-30b-ista-daslab-gsq-rco-iq3-s": {
+      "effort": "xhigh",
+      "high": 85.2,
+      "low": 67.1,
+      "provisional": false,
+      "score": 76.1
+    },
+    "muse-glimmer-1-5-30b-unsloth-q8-0": {
+      "effort": "xhigh",
+      "high": 89.1,
+      "low": 72.3,
+      "provisional": false,
+      "score": 80.7
+    },
+    "muse-glimmer-1-5-30b-unsloth-ud-q5-k-m": {
+      "effort": "xhigh",
+      "high": 87.2,
+      "low": 69.6,
+      "provisional": false,
+      "score": 78.4
+    },
+    "muse-glimmer-1-5-30b-unsloth-ud-q5-k-xl": {
+      "effort": "xhigh",
+      "high": 86.2,
+      "low": 68.3,
+      "provisional": false,
+      "score": 77.3
+    },
+    "nanbeige4-3-3b-nanbeige-q4-k-m": {
+      "effort": "default",
+      "high": 53.7,
+      "low": 32.6,
+      "provisional": false,
+      "score": 43.2
+    },
+    "nemochonk-nano-95b-a7b-ista-daslab-gsq-rco-iq2-s": {
+      "effort": "high",
+      "high": 88.1,
+      "low": 70.9,
+      "provisional": true,
+      "score": 79.5
+    },
+    "nemochonk-nano-95b-a7b-ista-daslab-gsq-rco-iq2-xxs": {
+      "effort": "high",
+      "high": 90.0,
+      "low": 73.6,
+      "provisional": true,
+      "score": 81.8
+    },
+    "nemochonk-nano-95b-a7b-ista-daslab-gsq-rco-iq3-s": {
+      "effort": "high",
+      "high": 93.7,
+      "low": 79.1,
+      "provisional": true,
+      "score": 86.4
+    },
+    "nemochonk-nano-95b-a7b-ista-daslab-gsq-rco-iq3-xxs": {
+      "effort": "high",
+      "high": 90.0,
+      "low": 73.6,
+      "provisional": true,
+      "score": 81.8
+    },
+    "nemochonk-nano-95b-a7b-unsloth-ud-q4-k-xl": {
+      "effort": "max",
+      "high": 94.5,
+      "low": 80.5,
+      "provisional": false,
+      "score": 87.5
+    },
+    "nemochonk-nano-95b-a7b-unsloth-ud-q8-k-xl": {
+      "effort": "max",
+      "high": 94.5,
+      "low": 80.5,
+      "provisional": false,
+      "score": 87.5
+    },
+    "qwen3-8-flash-next-unsloth-ud-iq1-s": {
+      "effort": "xhigh",
+      "high": 75.0,
+      "low": 54.6,
+      "provisional": false,
+      "score": 64.8
+    },
+    "qwen3-8-flash-next-unsloth-ud-q2-k-xl": {
+      "effort": "xhigh",
+      "high": 81.2,
+      "low": 62.0,
+      "provisional": false,
+      "score": 71.6
+    },
+    "qwen3-8-flash-next-unsloth-ud-q4-k-xl": {
+      "effort": "xhigh",
+      "high": 85.2,
+      "low": 67.1,
+      "provisional": false,
+      "score": 76.1
+    },
+    "qwen4-35b-a3b-ista-daslab-gsq-rco-iq2-s": {
+      "effort": "high",
+      "high": 65.2,
+      "low": 43.9,
+      "provisional": true,
+      "score": 54.5
+    },
+    "qwen4-35b-a3b-ista-daslab-gsq-rco-iq3-s": {
+      "effort": "high",
+      "high": 76.0,
+      "low": 55.8,
+      "provisional": true,
+      "score": 65.9
+    },
+    "qwen4-35b-a3b-ista-daslab-gsq-rco-iq3-xxs": {
+      "effort": "high",
+      "high": 73.9,
+      "low": 53.4,
+      "provisional": true,
+      "score": 63.6
+    },
+    "qwen4-35b-a3b-ista-daslab-gsq-rco-q2-k-xl": {
+      "effort": "high",
+      "high": 71.7,
+      "low": 51.0,
+      "provisional": true,
+      "score": 61.4
+    },
+    "qwen4-35b-a3b-ista-daslab-gsq-rco-q3-k": {
+      "effort": "high",
+      "high": 79.1,
+      "low": 59.5,
+      "provisional": true,
+      "score": 69.3
+    },
+    "qwen4-35b-a3b-ista-daslab-gsq-rco-q3-k-xl": {
+      "effort": "high",
+      "high": 73.9,
+      "low": 53.4,
+      "provisional": true,
+      "score": 63.6
+    },
+    "qwen4-35b-a3b-ista-daslab-gsq-rco-q3-k-xxs": {
+      "effort": "high",
+      "high": 62.9,
+      "low": 41.6,
+      "provisional": true,
+      "score": 52.3
+    },
+    "qwen4-35b-a3b-ista-daslab-gsq-rco-q4-k-s": {
+      "effort": "high",
+      "high": 71.7,
+      "low": 51.0,
+      "provisional": true,
+      "score": 61.4
+    },
+    "qwen4-35b-a3b-unsloth-q8-0": {
+      "effort": "high",
+      "high": 72.8,
+      "low": 52.2,
+      "provisional": true,
+      "score": 62.5
+    },
+    "qwen4-35b-a3b-unsloth-ud-iq1-s": {
+      "effort": "high",
+      "high": 59.5,
+      "low": 38.2,
+      "provisional": true,
+      "score": 48.9
+    },
+    "qwen4-35b-a3b-unsloth-ud-q2-k-xl": {
+      "effort": "high",
+      "high": 77.1,
+      "low": 57.0,
+      "provisional": true,
+      "score": 67.0
+    },
+    "qwen4-35b-a3b-unsloth-ud-q4-k-xl": {
+      "effort": "high",
+      "high": 72.8,
+      "low": 52.2,
+      "provisional": true,
+      "score": 62.5
+    }
+  },
+  "source": "https://huggingface.co/spaces/OpenEvals/local-llm-leaderboard/raw/ec486f0aec40b1ff632dc4b00f91396fe0aeb243/tb21.json"
+}

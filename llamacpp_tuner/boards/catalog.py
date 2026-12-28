@@ -2,7 +2,8 @@
 
 weights.json groups reviewed files by repository. Sizes and digests are Hub
 LFS metadata, not estimates based on nominal bits. Cache rates cover full
-attention layers only: FP16 K and V × head size × KV heads × full layers.
+attention layers: FP16 K and V × head size × KV heads × full layers,
+plus indexer keys where documented. Looped models count each pass.
 The remaining state and workspace depend on the backend and are not assumed.
 """
 
@@ -13,6 +14,8 @@ import re
 from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
+
+from . import quant_tests
 
 _ROOT = Path(__file__).parent
 _GIB = 2**30
@@ -30,11 +33,15 @@ def _recipes(repo: str, group: dict, quant: str, files: list[dict]) -> list[dict
         method = "Unsloth Dynamic"
     elif "GSQ-RCO" in repo:
         method = "GSQ-RCO"
+    elif quant.startswith("QAD-"):
+        method = "QAD"
     variant = f"{method}-{quant}" if method == "GSQ-RCO" else quant
     slug = re.sub(r"[^a-z0-9]+", "-", f"{model}-{owner}-{variant}".lower())
     recipe = {
         "id": slug,
         "model": model,
+        "base_repo": group["base_repo"],
+        "base_created": group["base_created"],
         "params_b": round(params / 1e9, 3),
         "method": method,
         "quant": quant,
@@ -60,9 +67,41 @@ def _recipes(repo: str, group: dict, quant: str, files: list[dict]) -> list[dict
     for key in ("focus", "family", "bandwidth_model"):
         if key in group:
             recipe[key] = group[key]
+    if group.get("ngram_shard"):
+        # llama.cpp maps the PLE lookup table as an input tensor on the host.
+        # It ships alone in the last shard of these specific pinned builds.
+        recipe["host_weights_gib"] = files[-1]["bytes"] / _GIB
+        if group.get("shared_ngram"):
+            recipe["shared_ngram"] = True
     if "draft" not in group:
         return [recipe]
     draft = group["draft"]
+    if "projector" in group:
+        # The hardware-specific Strata build only exists for this target.
+        portable = dict(recipe, tags=[t for t in recipe["tags"] if t != "vision"])
+        if quant != "UD-Q6_K_XL":
+            return [portable]
+        recipe.pop("host_weights_gib", None)
+        return [
+            portable,
+            dict(
+                recipe,
+                id="qwen4-strata",
+                engine="Strata",
+                build="0.2.26 + lct",
+                backend="HIP + CUDA",
+                draft=draft,
+                draft_gib=draft["bytes"] / _GIB,
+                projector=group["projector"],
+                context=262144,
+                kv_bytes_per_token=20480,
+                placement="split",
+                devices=[_XTX, "RTX 4070"],
+                experimental=True,
+                max_active=2,
+                notes="Requires Strata pack conversion, a separate draft and CPU vision projector. Expert placement depends on available memory.",
+            ),
+        ]
     recipe.update(
         draft=draft,
         draft_gib=draft["bytes"] / _GIB,
@@ -70,21 +109,6 @@ def _recipes(repo: str, group: dict, quant: str, files: list[dict]) -> list[dict
         devices=[_XTX],
         max_active=1,
     )
-    if "projector" in group:
-        return [
-            dict(
-                recipe,
-                id="qwen4-strata",
-                engine="Strata",
-                build="0.2.26 + lct",
-                backend="HIP + CUDA",
-                projector=group["projector"],
-                placement="split",
-                devices=[_XTX, "RTX 4070"],
-                experimental=True,
-                max_active=2,
-            )
-        ]
     if quant == "MXFP4_MOE":
         return [
             dict(
@@ -152,6 +176,9 @@ def load_catalog() -> dict:
         "version": _SCHEMA,
         "date": "2026-12-29",
         "bandwidth": json.loads((_ROOT / "bandwidth.json").read_text(encoding="utf-8")),
+        "quant_tests": json.loads(
+            (_ROOT / "quant_references.json").read_text(encoding="utf-8")
+        ),
         "model_tests": json.loads(
             (_ROOT / "model_tests.json").read_text(encoding="utf-8")
         ),
@@ -218,6 +245,8 @@ def validate_catalog(data: dict) -> None:
             else:
                 _validate_run(row, recipes)
     _require(bool(recipes), "no recipes")
+    if "quant_tests" in data:
+        quant_tests.validate(data["quant_tests"], data["recipes"])
     bandwidth = data.get("bandwidth", {})
     _require(isinstance(bandwidth, dict), "bad bandwidth table")
     for key, device in bandwidth.items():
@@ -238,6 +267,8 @@ def validate_catalog(data: dict) -> None:
             "bad model test",
         )
         _source(test)
+        if "requires_tag" in test:
+            _require(_text(test["requires_tag"]), "invalid test capability")
         _require(
             type(test.get("lower_is_better", False)) is bool, "invalid test direction"
         )
@@ -279,6 +310,16 @@ def _artifact(meta: dict, files: list, hashes: list) -> None:
         and all(re.fullmatch(r"[a-f0-9]{64}", h) for h in hashes),
         "bad file hashes",
     )
+    if meta.get("shared_ngram"):
+        _require(
+            len(files) == 2
+            and files[0].endswith("-00001-of-00002.gguf")
+            and files[1] == "ngram/Qwen4-35B-A3B-ngram-BF16.gguf"
+            and meta["repo"] == "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+            and _positive(meta.get("host_weights_gib")),
+            "invalid shared n-gram shard",
+        )
+        return
     split = re.fullmatch(r"(.+)-00001-of-(\d{5})\.gguf", files[0])
     if split or len(files) > 1 or re.search(r"-\d{5}-of-\d{5}\.gguf$", files[0]):
         _require(
@@ -296,6 +337,16 @@ def _validate_recipe(row: dict) -> None:
     for key in ("model", "method", "engine", "backend", "quant", "notes"):
         _require(_text(row.get(key)), f"bad {key}")
     _require(_list(row.get("tags")), "missing tags")
+    if "base_repo" in row or "base_created" in row:
+        _require(
+            _text(row.get("base_repo"))
+            and re.fullmatch(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*", row["base_repo"])
+            is not None
+            and ".." not in row["base_repo"],
+            "bad upstream repository",
+        )
+        _require(_text(row.get("base_created")), "bad upstream creation date")
+        date.fromisoformat(row["base_created"])
     _artifact(row, row.get("files", []), row.get("sha256", []))
     for key in ("draft", "projector"):
         if key in row:
@@ -324,7 +375,14 @@ def _validate_recipe(row: dict) -> None:
     for key in ("family", "focus", "kv", "license", "build"):
         if row.get(key) is not None:
             _require(_text(row[key]), f"bad {key}")
-    for key in ("pruned", "bandwidth_model", "experimental"):
+    if "host_weights_gib" in row:
+        _require(
+            _positive(row["host_weights_gib"])
+            and row["host_weights_gib"] < row["size_gib"]
+            and len(row["files"]) >= 2,
+            "bad host weights",
+        )
+    for key in ("pruned", "bandwidth_model", "experimental", "shared_ngram"):
         if key in row:
             _require(type(row[key]) is bool, f"bad {key}")
     if "max_active" in row:

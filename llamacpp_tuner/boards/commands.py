@@ -96,6 +96,15 @@ def _display(answer: dict) -> None:
         recipe = row["recipe"]
         console.print("Build · " + row["id"])
         console.print(*row["reasons"], sep="\n")
+        if recipe.get("base_created"):
+            console.print(
+                "Base repository created", recipe["base_created"], recipe["base_repo"]
+            )
+        if score := row["quant_test"]:
+            console.print(
+                f"OpenEvals TB 2.1 · {score['score']:g}% ({score['low']:g}–{score['high']:g}%), {score['effort']} effort{' (provisional)' if score['provisional'] else ''}. Label only. Hash unconfirmed.",
+                answer["quant_source"],
+            )
         if traffic := row["traffic"]:
             scope = (
                 "weights and KV"
@@ -330,3 +339,57 @@ def watch(
         )
     except (RuntimeError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
+
+
+@board.command()
+def refresh() -> None:
+    """Check Hub releases and refresh advisory quant scores. Never download weights."""
+    from ..cache import board_discovery
+    from . import client, discovery
+
+    data = client.snapshot()
+    failures = []
+    try:
+        count = client.refresh_quant_tests(data)
+        click.echo(f"Matched {count} OpenEvals quant labels.")
+    except (OSError, ValueError, RuntimeError) as exc:
+        failures.append(str(exc))
+    try:
+        report = discovery.refresh(board_discovery(), data)
+        click.echo(
+            f"{len(report['items'])} repositories to review. See lct board releases."
+        )
+        failures.extend(report["errors"])
+    except (OSError, ValueError, RuntimeError) as exc:
+        failures.append(str(exc))
+    if failures:
+        raise click.ClickException("\n".join(failures))
+
+
+@board.command()
+@click.option("--json", "as_json", is_flag=True)
+def releases(as_json: bool) -> None:
+    """Show the last Hub metadata check, including unreviewed files."""
+    from ..cache import board_discovery
+    from .discovery import read
+
+    try:
+        report = read(board_discovery())
+    except ValueError as exc:
+        raise click.ClickException(
+            "Invalid release report. Run lct board refresh."
+        ) from exc
+    if as_json:
+        click.echo(json.dumps(report))
+        return
+    if not report["checked_at"]:
+        click.echo("No release check yet. Run lct board refresh.")
+        return
+    click.echo(f"Checked {report['checked_at']} · discovery only, no verified builds")
+    for item in report["items"]:
+        label = "Unreviewed" if item["kind"] == "new" else "Changed"
+        click.echo(
+            f"{label} · {item['repo']} · {len(item['files'])} files\n{item['source']}"
+        )
+    for error in report["errors"]:
+        click.echo(error, err=True)

@@ -1,6 +1,127 @@
 [
   {
     "task": "coding",
+    "benchmark": "Aider Polyglot · 225",
+    "source": "https://github.com/ccarokh/AI-Model-Benchmark-Runs/blob/24264371c12401ff9cf8abb7fae5dd647fca4c6f/use-cases/coding.md#part-1--aider-polyglot",
+    "scope": "ccarokh, CC BY 4.0, selected 32K-slot rows. Pass percent after two attempts with diff edits and default thinking. Window limits affected 23 Qwen4 tasks.",
+    "scores": {"Qwen3.8 27B": 68.9, "Qwen3 Coder Next": 65.8, "Qwen3.6 35B A3B": 62.7, "Qwen4 35B A3B": 59.1, "Qwen3 Coder 30B A3B": 32.0}
+  },
+  {
+    "task": "coding",
+    "benchmark": "Agent-eval · repository fixes",
+    "source": "https://github.com/kr4ckhe4d/local-llm-benchmarks/blob/29f188c8d262d5a3c0a9ec8e2977048ea52572b7/agent-eval.md",
+    "scope": "Hidden-test pass percent on 21 tasks repeated three times. Single worker, layer split, Q6, 128K window, temperature 1 and thinking off. Cache precision and server builds differed.",
+    "scores": {"Qwen4 35B A3B": 79.37, "Qwen3.8 27B": 66.67}
+  },
+  {
+    "task": "coding",
+    "benchmark": "Aider Polyglot · MoMoE 50",
+    "source": "https://github.com/aflin/momoe/blob/a76763a948b7bc1ee934d6868477179315d839b3/docs/CODING_BENCHMARK.md#results",
+    "scope": "MoMoE server. Two attempts on a separate 50-exercise subset with 128K context. Mixed GGUF builds and sampling defaults. Qwen4 and Nano used UD-Q4_K_XL with high effort.",
+    "scores": {"Qwen3.8 Flash Next": 82, "NemoChonk Nano 95B A7B": 68, "Qwen3.6 35B A3B": 60, "Qwen4 35B A3B": 58, "Gemma 4 26B-A4B": 48, "Inkling 2 Mini": 42}
+  },
+  {
+    "task": "coding",
+    "benchmark": "LLM Quality Grader · bug fixes",
+    "source": "https://github.com/ifight4theusername/llmQualityGrader/blob/d45bf5c140e0abb6bc4aefa5594827a7757895ed/comparisons/leaderboard_20261224-183638.md#score-by-category",
+    "scope": "Section D, 12 bug tasks with hidden tests. Default effort, 65,536 output limit. Mixed conversions, including Strata Ultra for Nano and Radiance IQ4R for Qwen. One to three runs per model.",
+    "scores": {"NemoChonk Nano 95B A7B": 100, "Muse Glimmer 1.5 30B": 100, "Inkling 2 Mini": 95.4, "Qwen4 35B A3B": 84.1, "Qwen3.8 Flash Next": 79.6, "Qwen3.8 27B": 86.3}
+  },
+  {
+    "task": "coding",
+    "benchmark": "DeepSWE v1.1 · mini-swe-agent",
+    "source": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/README.md",
+    "scope": "Thinking Machines report. mini-swe-agent 2.4.6. Repository tasks with a different harness from the local lct checks.",
+    "scores": {"Inkling 2 Mini": 48.2, "Gemma 4 31B": 0.3, "Qwen3.8 27B": 42.2}
+  },
+  {
+    "task": "coding",
+    "benchmark": "SWE-bench Verified · OpenCode",
+    "source": "https://huggingface.co/LiquidAI/LFM3-1.7B/blob/f72dfe953f534820b0cbbbff63b003fd2d43ced5/README.md",
+    "scope": "Liquid AI report. BF16 via vLLM, temperature 0.6, up to 250 turns. Native context windows vary. Keep separate from other SWE-bench harnesses.",
+    "scores": {"LFM3 1.7B": 43.4, "Gemma 4 E4B": 0.5, "Qwen3.5 4B": 41.2, "Qwen3.5 9B": 51.2}
+  },
+  {
+    "task": "coding",
+    "benchmark": "NL2Repo · small models",
+    "source": "https://huggingface.co/Nanbeige/Nanbeige4.3-3B/blob/1839e48bbb22c1991b1b7ff53122a26d981fc82d/README.md",
+    "scope": "Nanbeige report. Repository generation. Nanbeige preserved prior reasoning. Other runtime settings are not fully specified.",
+    "scores": {"Nanbeige4.3 3B": 39.11, "LFM3 1.7B": 9.66, "Qwen3.5 9B": 19.7}
+  },
+  {
+    "task": "chat",
+    "benchmark": "SMAB · native tools",
+    "requires_tag": "tools",
+    "source": "https://github.com/CacinieP/SMAB/blob/472e4bdb771b6d5c20f3e26d173c3d361375a73e/README.md",
+    "scope": "AI Ping hosted models, 28 tool-use episodes with native function calls. Overall score from one greedy run in August 2026. No evidence for generated text quality or speed.",
+    "scores": {"Qwen3.5 27B": 100, "Qwen3.8 27B": 98.3, "Qwen3 Coder 30B A3B": 95.1, "Qwen3.5 9B": 90.5, "Qwen3 8B": 90.2, "Qwen3 14B": 87.8, "Qwen3.5 4B": 85.1}
+  },
+  {
+    "task": "chat",
+    "benchmark": "BFCL v3 · function calls",
+    "requires_tag": "tools",
+    "source": "https://github.com/mkyt/qjet/blob/516d0f6d1fb08aead2aed1e87cc9ebe5aef24217/docs/benchmarks.md#muse-glimmer-quality",
+    "scope": "QJet, 1,000 short tool-call checks, greedy decoding with thinking off. Different weight formats. Only a tool-use diagnostic. No latency or conversation grade.",
+    "scores": {"Muse Glimmer 1.5 30B": 93.6, "Qwen3.8 27B": 90.1, "Qwen4 35B A3B": 81.5}
+  },
+  {
+    "task": "chat",
+    "benchmark": "LLM Quality Grader · rule following",
+    "source": "https://github.com/ifight4theusername/llmQualityGrader/blob/d45bf5c140e0abb6bc4aefa5594827a7757895ed/comparisons/leaderboard_20261224-183638.md#score-by-category",
+    "scope": "Section G, eight rule and abstention checks at default effort. One to three runs with model-specific conversions and a 65,536-token output cap.",
+    "scores": {"NemoChonk Nano 95B A7B": 100, "Muse Glimmer 1.5 30B": 100, "Inkling 2 Mini": 87.5, "Qwen4 35B A3B": 87.3, "Qwen3.8 Flash Next": 87.5, "Qwen3.8 27B": 87.5}
+  },
+  {
+    "task": "chat",
+    "benchmark": "Multi-IF · small models",
+    "source": "https://huggingface.co/LiquidAI/LFM3-1.7B/blob/f72dfe953f534820b0cbbbff63b003fd2d43ced5/README.md",
+    "scope": "Liquid AI report. Multilingual, multi-turn instruction following. BF16 via vLLM, temperature 0.6. Native context windows vary.",
+    "scores": {"LFM3 1.7B": 89.1, "Gemma 4 E4B": 81.03, "Qwen3.5 4B": 80.32, "Qwen3.5 9B": 84.44}
+  },
+  {
+    "task": "chat",
+    "benchmark": "IFEval · direct answers",
+    "source": "https://huggingface.co/Qwen/Qwen3.5-2B/blob/15852e8c16360a2fea060d615a32b45270f8a8fc/README.md",
+    "scope": "Qwen report. Instruction compliance with thinking disabled. Single-turn tasks.",
+    "scores": {"Qwen3 4B Instruct 2507": 83.4, "Qwen3.5 2B": 61.2, "Qwen3.5 0.8B": 52.1}
+  },
+  {
+    "task": "documents",
+    "benchmark": "LongBench v2 · compact Qwen",
+    "source": "https://huggingface.co/Qwen/Qwen3.5-2B/blob/15852e8c16360a2fea060d615a32b45270f8a8fc/README.md",
+    "scope": "Qwen report. Long-input reasoning in thinking mode for the two smallest Qwen3.5 models.",
+    "scores": {"Qwen3.5 2B": 38.7, "Qwen3.5 0.8B": 26.1}
+  },
+  {
+    "task": "documents",
+    "benchmark": "LongBench v2 · Inkling study",
+    "source": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/README.md",
+    "scope": "Thinking Machines report. Reasoning over long inputs. Native model results, independent of the earlier Qwen table.",
+    "scores": {"Inkling 2 Mini": 66.9, "Gemma 4 31B": 52.9, "Qwen3.8 27B": 52.3}
+  },
+  {
+    "task": "documents",
+    "benchmark": "Archive reconciliation · full input",
+    "source": "https://github.com/ccarokh/AI-Model-Benchmark-Runs/blob/24264371c12401ff9cf8abb7fae5dd647fca4c6f/use-cases/document-reconciliation.md",
+    "scope": "ccarokh, CC BY 4.0, converted to percentages. All 25 reconciliation questions with thinking off. Qwen used 41K input with FP16 cache, Gemma used 57.7K with Q8 cache.",
+    "scores": {"Qwen3.8 27B": 92, "Gemma 4 31B": 32}
+  },
+  {
+    "task": "documents",
+    "benchmark": "RULER at 128K · small models",
+    "source": "https://huggingface.co/LiquidAI/LFM3-1.7B/blob/f72dfe953f534820b0cbbbff63b003fd2d43ced5/README.md",
+    "scope": "Liquid AI report. 128K synthetic long-context evaluation. BF16 via vLLM at temperature 0.6. No evidence at deeper inputs.",
+    "scores": {"LFM3 1.7B": 65.56, "Gemma 4 E4B": 18.82, "Qwen3.5 4B": 84.63, "Qwen3.5 9B": 87.11}
+  },
+  {
+    "task": "writing",
+    "benchmark": "LLM Quality Grader · technical writing",
+    "source": "https://github.com/ifight4theusername/llmQualityGrader/blob/d45bf5c140e0abb6bc4aefa5594827a7757895ed/comparisons/leaderboard_20261224-183638.md#score-by-category",
+    "scope": "Section F, nine formatting and constraint checks at default effort. One to three runs with mixed conversions. Creative style was ungraded.",
+    "scores": {"NemoChonk Nano 95B A7B": 88.9, "Muse Glimmer 1.5 30B": 92.6, "Inkling 2 Mini": 88.9, "Qwen4 35B A3B": 87.5, "Qwen3.8 Flash Next": 88.9, "Qwen3.8 27B": 88.9}
+  },
+  {
+    "task": "coding",
     "benchmark": "Terminal-Bench 2.0",
     "source": "https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/345d467b117d1fd5eda9b879a5988de9ae5f47a7/README.md",
     "scope": "Qwen report. Harbor with Terminus-2, five trials, 256K window. Actual occupied input varies.",
