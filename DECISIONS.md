@@ -386,3 +386,7 @@ Keep full target scoring, FP16 KV and temperature 1. The 4090 uses different pre
 ## 2026-12-27 — Keep INT8 activation experiments outside the live Nano build
 Dense INT8 inputs cut sampled decode by 4% and prompt throughput by 19% at 208K. All modes passed the seven checks. Use `experiments/benchmarks/agent.py` and compare at fixed task weights.
 Keep the deployed precision and exact draft checks. The short logit sample cannot establish equal quality. See `docs/nano-int8-research.md`.
+
+## 2026-12-28 — Separate GPU monitoring from the video memory check
+Serve and Live use native text and show each AMD and NVIDIA card separately. Poll devices off the UI thread and sample before first paint so rows stay under the pointer.
+Keep `servers.system()` on the first AMD card for the video memory check. Adding free memory across cards would overstate what fits.

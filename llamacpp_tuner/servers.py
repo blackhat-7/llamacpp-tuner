@@ -9,6 +9,9 @@ import shutil
 import signal
 import subprocess
 import sys
+from collections.abc import Iterator
+from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -17,6 +20,7 @@ from llamacpp_tuner.cache import get_servers_dir
 
 LCT = [sys.executable, "-m", "llamacpp_tuner.cli"]
 DRM = Path("/sys/class/drm")
+AMDGPU_IDS = Path("/usr/share/libdrm/amdgpu.ids")
 
 
 def log_path(name: str) -> Path:
@@ -204,9 +208,96 @@ def keep_awake() -> int:
     return count.value
 
 
-def system() -> dict[str, int]:
-    """Whole-machine CPU ticks, RAM and temperature and, for the first GPU that
-    reports VRAM, its VRAM, load and hotspot temperature."""
+@dataclass(frozen=True)
+class GPU:
+    """One GPU's load (%), temperature (°C), and VRAM counters (bytes)."""
+
+    name: str
+    busy: int | None
+    temp: int | None
+    used: int
+    total: int
+
+
+@cache
+def _amd_name(device: Path) -> str:
+    # Several Radeon models share a PCI ID. libdrm distinguishes them by revision.
+    with contextlib.suppress(OSError, ValueError):
+        chip = int((device / "device").read_text(), 16)
+        revision = int((device / "revision").read_text(), 16)
+        prefix = f"{chip:04X},\t{revision:02X},\t"
+        for line in AMDGPU_IDS.read_text().splitlines():
+            if line.startswith(prefix):
+                return line[len(prefix) :].strip().removeprefix("AMD Radeon ")
+    return f"AMD {device.parent.name}"
+
+
+def _amd_gpus() -> Iterator[GPU]:
+    for device in sorted(DRM.glob("card[0-9]*/device")):
+        try:
+            used = int((device / "mem_info_vram_used").read_text())
+            total = int((device / "mem_info_vram_total").read_text())
+        except (OSError, ValueError):
+            continue
+        if total <= 0:
+            continue
+        # A runtime-suspended GPU refuses these reads (EBUSY); asleep means idle.
+        busy, temp = 0, None
+        with contextlib.suppress(OSError, ValueError):
+            busy = int((device / "gpu_busy_percent").read_text())
+            # The hotspot (junction) is what throttles, not the edge sensor.
+            for hwmon in device.glob("hwmon/hwmon*"):
+                if (temp := _temperature(hwmon, "junction")) is not None:
+                    break
+        yield GPU(_amd_name(device), busy, temp, used, total)
+
+
+def _nvidia_sensor(value: str) -> int | None:
+    # New drivers report fractional degrees. Unsupported sensors return N/A.
+    try:
+        return round(float(value))
+    except (ValueError, OverflowError):
+        return None
+
+
+def gpus() -> list[GPU]:
+    """Sample AMD and NVIDIA cards with dedicated memory."""
+    cards = list(_amd_gpus())
+    try:
+        output = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return cards
+    for row in output.splitlines():
+        try:
+            model, busy, temp, used, total = row.rsplit(",", 4)
+            used_bytes, total_bytes = int(used) << 20, int(total) << 20
+        except ValueError:
+            continue
+        if total_bytes > 0:
+            name = model.strip().removeprefix("NVIDIA ").removeprefix("GeForce ")
+            cards.append(
+                GPU(
+                    name,
+                    _nvidia_sensor(busy),
+                    _nvidia_sensor(temp),
+                    used_bytes,
+                    total_bytes,
+                )
+            )
+    return cards
+
+
+def system(*, include_gpu: bool = True) -> dict[str, int]:
+    """CPU ticks, RAM and temperature, plus the first AMD GPU for video checks."""
     cpu = Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]
     meminfo = {
         line.split(":")[0]: int(line.split()[1]) * 1024
@@ -220,22 +311,11 @@ def system() -> dict[str, int]:
         "ram_used": meminfo["MemTotal"] - meminfo["MemAvailable"],
         "ram_total": meminfo["MemTotal"],
     }
-    for device in sorted(DRM.glob("card[0-9]*/device")):
-        try:
-            used = int((device / "mem_info_vram_used").read_text())
-            total = int((device / "mem_info_vram_total").read_text())
-        except (OSError, ValueError):
-            continue
-        found["vram_used"], found["vram_total"] = used, total
-        # A runtime-suspended GPU refuses these reads (EBUSY); asleep means idle.
-        found["gpu_busy"] = 0
-        with contextlib.suppress(OSError, ValueError):
-            found["gpu_busy"] = int((device / "gpu_busy_percent").read_text())
-            # The hotspot (junction) is what throttles, not the edge sensor.
-            for hwmon in device.glob("hwmon/hwmon*"):
-                if (celsius := _temperature(hwmon, "junction")) is not None:
-                    found["gpu_temp"] = celsius
-        break
+    if include_gpu and (card := next(_amd_gpus(), None)):
+        found["vram_used"], found["vram_total"] = card.used, card.total
+        found["gpu_busy"] = card.busy or 0
+        if card.temp is not None:
+            found["gpu_temp"] = card.temp
     for hwmon in Path("/sys/class/hwmon").glob("hwmon*"):
         with contextlib.suppress(OSError):
             is_cpu = (hwmon / "name").read_text().strip() == "coretemp"

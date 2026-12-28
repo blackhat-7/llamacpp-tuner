@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Redesign the TUI for scanning and mixed GPUs.** Verified both host GPUs, exact search and layouts from 40×24 to 142×48.
+
 - [x] **Benchmark sampled agent workloads and test INT8 activations.** All four modes passed 7/7 at 208K. Keep the original engine. Dense INT8 decode fell 4%, prefill fell 19%. See `docs/nano-int8-research.md`.
 
 - [ ] **Close the remaining Nano gap to 210 tokens/s.** At temperature 1 measure time per pass and tokens per pass on the same conversation and prose. Keep full precision and exact verification.

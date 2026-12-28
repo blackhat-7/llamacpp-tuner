@@ -15,6 +15,7 @@ from textual.widgets import Input, OptionList, Static, Tab
 
 from llamacpp_tuner.live import Live, Pool
 from llamacpp_tuner.profiles import load_profiles, write_profiles
+from llamacpp_tuner.servers import GPU
 from llamacpp_tuner.tui import THEME, LctApp, profile
 from llamacpp_tuner.tui_live import pool_view, recent_view, tiles, tools_view
 
@@ -40,6 +41,14 @@ def text(app: LctApp, selector: str) -> str:
     console = Console(width=200, record=True, file=io.StringIO())
     console.print(app.query_one(selector, Static).content)
     return console.export_text()
+
+
+def rendered(app: LctApp, selector: str) -> str:
+    """Read the visible rows after Textual wraps and clips the widget."""
+    widget = app.query_one(selector)
+    assert widget.display
+    lines = widget.render_lines(widget.outer_size.region)
+    return "\n".join(line.text for line in lines)
 
 
 def row(app: LctApp, selector: str, option_id: str) -> str:
@@ -120,6 +129,28 @@ def test_renders_every_page_at_common_widths(width, workspace):
             assert app.page == "serve"
             assert app.query_one("#catalog").display
             assert "model missing" in row(app, "#profiles", "gone")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("size", [(80, 24), (140, 45)])
+def test_both_pages_show_both_gpus(size, monkeypatch, workspace):
+    cards = [
+        GPU("RX 7900 XTX", 87, 69, 19 << 30, 24 << 30),
+        GPU("RTX 4070", 43, 56, 8 << 30, 12 << 30),
+    ]
+    monkeypatch.setattr("llamacpp_tuner.servers.gpus", lambda: cards)
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test(size=size) as pilot:
+            await until(pilot, lambda: app.gpus == cards)
+            for key in ("1", "2"):
+                await pilot.press(key)
+                meters = rendered(app, "#meters")
+                assert "RX 7900 XTX" in meters and "87%" in meters and "69°C" in meters
+                assert "RTX 4070" in meters and "43%" in meters and "56°C" in meters
+                assert "19.0 / 24.0 GiB" in meters and "8.0 / 12.0 GiB" in meters
 
     asyncio.run(run())
 
@@ -213,6 +244,45 @@ def test_compact_navigation_and_filter(workspace):
             assert [o.id for o in profiles.options if o.id] == ["alpha", "q2"]
             await pilot.press("2")
             assert app.page == "live"
+
+    asyncio.run(run())
+
+
+def test_exact_search_prefers_profile_and_stack_names_over_partial_matches(workspace):
+    write_profiles({"Nano": str(workspace), "embed": str(workspace)})
+    path = workspace.parent / "aliases.toml"
+    path.write_text(
+        path.read_text()
+        + '[stacks]\nlocal-chat = ["Nano", "embed"]\nlocal = ["embed"]\n'
+    )
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test() as pilot:
+            assert app.selected_profile() == "stack:local-chat"
+            await pilot.press("slash", *"nano", "enter", "w")
+            assert app.selected_profile() == "Nano"
+            assert app.clipboard == "lct up Nano"
+            await pilot.press("up")
+            assert app.selected_profile() == "stack:local-chat"
+            await pilot.press("escape", "slash", *"local", "enter")
+            assert app.selected_profile() == "stack:local"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("width", [40, 80])
+def test_compact_preview_shows_the_port_conflict(width, workspace):
+    write_profiles(
+        {"mistral-nano-pyroclast": str(workspace), "muse-glimmer15": str(workspace)}
+    )
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test(size=(width, 24)) as pilot:
+            app.servers["mistral-nano-pyroclast"] = os.getpid()
+            await pilot.press("down")
+            assert "Same port as mistral-nano-pyroclast" in rendered(app, "#preview")
 
     asyncio.run(run())
 

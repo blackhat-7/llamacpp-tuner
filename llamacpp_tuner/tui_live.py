@@ -4,9 +4,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 
-from rich.color import Color, blend_rgb
 from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
-from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 from textual.containers import Horizontal, VerticalScroll
@@ -21,26 +19,16 @@ NUMBER, MEDIA, WARN, BAD = "#d9a385", "#c8aac0", "#efba74", "#e68a7d"
 
 LIVE_CSS = """
 #tiles, #live-bottom { height: auto; }
-.tile {
-    width: 1fr; height: 3; padding: 0 1;
-    margin-right: 1; border-left: thick $edge;
-}
-#tile-decode { border-left: thick $success; }
-#tile-flight { border-left: thick $media; }
-#tile-prompt { border-left: thick $number; }
-#tile-hit { border-left: thick $warning; margin-right: 0; }
+.tile { width: 1fr; height: 3; padding: 0 1; }
 #live-page .section {
-    height: auto; padding: 0 1;
-    border-top: solid $edge; border-title-color: $accent;
-    border-title-style: bold; margin-top: 1;
+    height: auto; padding: 0 1; margin-top: 1;
+    border-top: blank $edge; border-title-color: $accent; border-title-style: bold;
 }
 #recent { width: 3fr; }
 #tools { width: 1fr; margin-left: 1; }
 #live-page.-narrow #live-bottom { layout: vertical; }
 #live-page.-narrow #recent, #live-page.-narrow #tools { width: 100%; margin-left: 0; }
-#live-page.-narrow .tile { border-left: none; }
 #live-page.-compact .tile { height: 2; }
-#live-page.-large .tile { height: 5; }
 #live-page.-slim #tiles { layout: vertical; }
 #live-page.-slim .tile { width: 100%; height: 1; margin: 0; }
 #live-page.-compact .section { padding-bottom: 0; margin-top: 0; }
@@ -79,8 +67,6 @@ def live_page() -> VerticalScroll:
 def draw_live(page: VerticalScroll, live: Live) -> None:
     now = time.monotonic()
     slim = page.size.width < 58
-    large = page.app.size.width >= 120 and page.app.size.height >= 32
-    page.set_class(large, "-large")
     compact_layout = page.size.height < 24 or slim
     waiting = not live.serving and not live.pools
     page.set_class(slim, "-slim")
@@ -96,7 +82,6 @@ def draw_live(page: VerticalScroll, live: Live) -> None:
     if waiting:
         return
     for key, tile in tiles(live, now).items():
-        tile.large = large
         page.query_one(f"#tile-{key}", Static).update(tile.line() if slim else tile)
     page.query_one("#pulse", Static).update(Pulse(live, 3 if compact_layout else 5))
     page.query_one("#recent", Static).update(recent_view(live, 12, slim))
@@ -120,49 +105,18 @@ PHASES = {  # phase: colour, word
 }
 
 
-def shade(colour: str, toward: str, amount: float) -> Style:
-    """colour moved part of the way toward another, for fading tails and gradients."""
-    rgb = blend_rgb(
-        Color.parse(colour).get_truecolor(), Color.parse(toward).get_truecolor(), amount
-    )
-    return Style(color=Color.from_triplet(rgb))
-
-
-# Six half-rows keep five characters legible in a 19-column tile.
-DIGITS = {
-    "0": ("█▀█", "█ █", "█▄█"),
-    "1": ("▄█ ", " █ ", "▄█▄"),
-    "2": ("▀▀█", "█▀▀", "█▄▄"),
-    "3": ("▀▀█", "▀▀█", "▄▄█"),
-    "4": ("█ █", "▀▀█", "  █"),
-    "5": ("█▀▀", "▀▀█", "▄▄█"),
-    "6": ("█▀▀", "█▀█", "█▄█"),
-    "7": ("▀▀█", "  █", "  █"),
-    "8": ("█▀█", "█▀█", "█▄█"),
-    "9": ("█▀█", "▀▀█", "▄▄█"),
-    ".": (" ", " ", "▄"),
-    "/": ("  █", " █ ", "█  "),
-    "%": ("▄ ▄", " ▞ ", "▀ ▀"),
-    "k": ("█  ", "█▄▀", "█ █"),
-    "M": ("█▄█", "█▀█", "█ █"),
-    "B": ("█▀▄", "█▀▄", "█▄▀"),
-    "-": ("   ", "━━━", "   "),
-}
-
-
 @dataclass
 class Tile:
     title: str
     value: str
     colour: str
     note: str
-    large: bool = False
 
     def line(self) -> Text:
         return Text.assemble(
-            (self.title.upper().ljust(13), MUTED),
-            (self.value.ljust(7), f"bold {self.colour}"),
-            (self.note.partition(" · ")[0], MUTED),
+            (self.title.ljust(13), ACCENT),
+            (self.value.rjust(7), f"bold {self.colour}"),
+            ("   " + self.note.partition(" · ")[0], MUTED),
             no_wrap=True,
             overflow="ellipsis",
         )
@@ -175,17 +129,8 @@ class Tile:
             if len(self.title) <= options.max_width
             else self.title.replace("tok/s · last", "last t/s")
         )
-        yield Text(
-            title.upper(), style=f"bold {SOFT}", no_wrap=True, overflow="ellipsis"
-        )
-        if self.large and all(c in DIGITS for c in self.value):
-            for row in range(3):
-                line = " ".join(DIGITS[c][row] for c in self.value)
-                if len(line) > options.max_width:
-                    line = self.value if row == 1 else ""
-                yield Text(line, style=shade(self.colour, EDGE, row * 0.10))
-        else:
-            yield Text(self.value, style=f"bold {self.colour}", no_wrap=True)
+        yield Text(title, style=ACCENT, no_wrap=True, overflow="ellipsis")
+        yield Text(self.value, style=f"bold {self.colour}", no_wrap=True)
         note = (
             self.note
             if len(self.note) <= options.max_width
@@ -195,60 +140,20 @@ class Tile:
 
 
 def steps(request: Request) -> Text:
-    """'read › think › bash › answer' in each phase's colour."""
     text = Text(no_wrap=True, overflow="ellipsis")
     for index, (phase, tool) in enumerate(request.steps):
         if index:
-            text.append(" › ", style=EDGE)
-        colour, word = PHASES[phase]
-        text.append(
-            tool or word.removesuffix("ing") if phase != "prompt" else "read",
-            style=colour,
-        )
+            text.append(" › ", style=MUTED)
+        word = "read" if phase == "prompt" else PHASES[phase][1].removesuffix("ing")
+        text.append(tool or word, style=ACCENT if tool else SOFT)
     return text
-
-
-class Stream:
-    """A lane's bar: prompt progress while reading, else a comet as fast as the tokens."""
-
-    def __init__(self, request: Request | None, now: float) -> None:
-        self.request, self.now = request, now
-
-    def __rich_console__(
-        self, console: Console, options: ConsoleOptions
-    ) -> RenderResult:
-        width, request = max(options.max_width, 4), self.request
-        if request is None:
-            yield Text("╌" * width, style=EDGE)
-            return
-        colour = PHASES[request.phase][0]
-        if request.phase == "prompt" and request.prompt:
-            done = round(width * min(request.read / request.prompt, 1.0))
-            yield Text.assemble(
-                ("━" * done, colour), (("╺" + "─" * width)[: width - done], EDGE)
-            )
-            return
-        # The comet runs at a speed set by the request's tokens per second.
-        tail = min(12, width // 2)
-        head = int(self.now * max(request.rate, 15) / 4) % (width + tail)
-        bar = Text(no_wrap=True)
-        for x in range(width):
-            back = head - x
-            if 0 <= back < tail:
-                bar.append(
-                    "●" if back == 0 else "━", style=shade(colour, EDGE, back / tail)
-                )
-            else:
-                bar.append("─", style=EDGE)
-        yield bar
 
 
 def lanes_view(live: Live, now: float, width: int) -> RenderableType:
     monitors = live.serving
     if not monitors:
         return Text.assemble(
-            ("╶────  ◇  ────╴", ACCENT),
-            ("\n\nWaiting for server activity\n", f"bold {SOFT}"),
+            ("Waiting for server activity\n", f"bold {ACCENT}"),
             ("Press ", MUTED),
             ("1", f"bold {ACCENT}"),
             (" to choose a profile, then ", MUTED),
@@ -268,23 +173,26 @@ def lanes_view(live: Live, now: float, width: int) -> RenderableType:
     for monitor in monitors:
         for lane, request in sorted(monitor.active.items()):
             name = Text.assemble((f"#{lane}  ", MUTED), (monitor.name, SOFT))
-            colour, word = PHASES[request.phase]
-            pulse = "●" if int(now * 2) % 2 else "◉"
             state = Text.assemble(
-                (f"{pulse} ", colour), (request.tool or word, f"bold {colour}")
+                ("● ", GOOD), (request.tool or PHASES[request.phase][1], SOFT)
+            )
+            progress = (
+                Bar(request.read / request.prompt, ACCENT, EDGE)
+                if request.phase == "prompt" and request.prompt
+                else ""
             )
             elapsed = f"{monitor.elapsed(request, now):.0f} s"
             if request.phase == "prompt":
                 numbers = Text.assemble(
-                    (f"{compact(request.read)}/{compact(request.prompt)}", NUMBER),
+                    (f"{compact(request.read)}/{compact(request.prompt)}", SOFT),
                     (" tok  ", MUTED),
                     elapsed,
                 )
             elif request.rate:
                 numbers = Text.assemble(
-                    (f"{request.tokens:,}", NUMBER),
+                    (f"{request.tokens:,}", SOFT),
                     (" tok  ", MUTED),
-                    (f"{request.rate:.1f}", NUMBER),
+                    (f"{request.rate:.1f}", GOOD),
                     (" t/s  ", MUTED),
                     elapsed,
                 )
@@ -294,7 +202,7 @@ def lanes_view(live: Live, now: float, width: int) -> RenderableType:
                 table.add_row(Text.assemble(state, "  ", name))
                 table.add_row(numbers)
             else:
-                table.add_row(name, state, Stream(request, now), numbers)
+                table.add_row(name, state, progress, numbers)
         idle = monitor.lanes - len(monitor.active)
         if idle > 0 and slim:
             table.add_row(Text.assemble((f"○ {idle} idle  ", MUTED), monitor.name))
@@ -302,14 +210,47 @@ def lanes_view(live: Live, now: float, width: int) -> RenderableType:
             table.add_row(
                 Text(monitor.name, style=SOFT),
                 Text(f"○ {idle} idle", style=MUTED),
-                Stream(None, now),
+                "",
                 Text(monitor.backend, style=MUTED),
             )
     return table
 
 
+# Distinct strokes keep the slot timeline readable without relying on colour.
+PHASE_MARKS = {
+    "prompt": ("┄", ACCENT),
+    "thinking": ("─", SOFT),
+    "tool": ("═", ACCENT),
+    "answering": ("━", GOOD),
+    "busy": ("┈", MUTED),
+}
+
+
+def trace(rates: list[float], top: float, height: int) -> list[str]:
+    """One second per cell, with four vertical samples per row using Braille dots."""
+    rows = [[" "] * len(rates) for _ in range(height)]
+    # Left and right dot masks from top to bottom in a Braille cell.
+    left, right = (1, 2, 4, 64), (8, 16, 32, 128)
+    previous = None
+    for x, rate in enumerate(rates):
+        if not rate:
+            previous = None
+            continue
+        y = round((1 - rate / top) * (4 * height - 1))
+        start = previous if previous is not None else y
+        first, last = min(start, y), max(start, y)
+        for row in range(first // 4, last // 4 + 1):
+            dots = right[y % 4] if row == y // 4 else 0
+            for i, mask in enumerate(left):
+                if first <= row * 4 + i <= last:
+                    dots |= mask
+            rows[row][x] = chr(0x2800 + dots)
+        previous = y
+    return ["".join(row) for row in rows]
+
+
 class Pulse:
-    """Generation speed over time, coloured by what was running, above each lane's history."""
+    """Aggregate generation speed and each slot's activity on a shared time axis."""
 
     def __init__(self, live: Live, height: int) -> None:
         self.live = live
@@ -320,8 +261,8 @@ class Pulse:
     ) -> RenderResult:
         label = 12
         width = max(options.max_width - label, 10)
-        speed = list(self.live.speed)[-width:]
-        top = max((rate for rate, _ in speed), default=0)
+        speed = [rate for rate, _ in list(self.live.speed)[-width:]]
+        top = max(speed, default=0)
         if not top:
             if any(r.phase == "prompt" for r in self.live.active):
                 yield Text(
@@ -333,34 +274,28 @@ class Pulse:
                 return
             else:
                 yield Text("Waiting for a generation speed sample.", style=MUTED)
-        speed = [(0.0, "")] * (width - len(speed)) + speed
-        for row in range(self.height if top else 0, 0, -1):
-            line = Text(no_wrap=True)
-            axis = f"{top:.0f} t/s" if row == self.height else "0" if row == 1 else ""
-            line.append(
-                axis.rjust(label - 2) + " ┤" if axis else " " * (label - 1) + "│",
-                style=MUTED if axis else EDGE,
-            )
-            for value, phase in speed:
-                eighths = round(value / top * self.height * 8) - (row - 1) * 8
-                colour = PHASES.get(phase, (MUTED, ""))[0]
-                if eighths >= 8:
-                    line.append(
-                        "█",
-                        style=shade(colour, EDGE, 0.45 * (1 - row / self.height)),
-                    )
-                elif eighths > 0:
-                    line.append(" ▁▂▃▄▅▆▇"[eighths], style=colour)
-                else:
-                    line.append("·" if row == 1 else " ", style=EDGE)
-            yield line
-        has_trail = False
+        else:
+            for row, dots in enumerate(trace(speed, top, self.height)):
+                axis = (
+                    f"{top:.0f} t/s"
+                    if row == 0
+                    else "0"
+                    if row == self.height - 1
+                    else ""
+                )
+                yield Text.assemble(
+                    (axis.rjust(label - 2), MUTED),
+                    (" ┤" if axis else " │", EDGE),
+                    (dots.rjust(width), GOOD),
+                    no_wrap=True,
+                )
+        seen = set()
         for monitor in self.live.serving:
             for lane in range(monitor.lanes):
                 trail = list(monitor.trail.get(lane, ()))[-width:]
                 if not any(trail):
                     continue
-                has_trail = True
+                seen.update(phase for phase in trail if phase)
                 trail = [""] * (width - len(trail)) + trail
                 line = Text(
                     (
@@ -373,23 +308,25 @@ class Pulse:
                     no_wrap=True,
                 )
                 for phase in trail:
-                    line.append(*(("▆", PHASES[phase][0]) if phase else ("▁", EDGE)))
+                    line.append(*PHASE_MARKS.get(phase, ("·", EDGE)))
                 yield line
-        if not top and not has_trail:
+        if not top and not seen:
             return
         axis = Text(" " * label + " " * width, style=MUTED, no_wrap=True)
-        for minute in range(1, (width - 1) // 60 + 1):
-            mark = f"-{minute}m"
-            x = label + width - 1 - minute * 60
+        step = 60 if width >= 120 else 30 if width >= 60 else 10
+        for seconds in range(step, width, step):
+            mark = f"-{seconds // 60}m" if seconds % 60 == 0 else f"-{seconds}s"
+            x = label + width - 1 - seconds
             axis = axis[:x] + Text("╵" + mark, style=MUTED) + axis[x + len(mark) + 1 :]
         yield axis[: label + width - 3] + Text("now", style=MUTED)
-        legend = Text(" " * label if width >= 54 else "")
-        for phase in ("prompt", "thinking", "tool", "answering", "busy"):
-            colour, word = PHASES[phase]
-            legend.append("▆ ", style=colour).append(f"{word}   ", style=MUTED)
-            if phase == "tool" and options.max_width < 54:
-                legend.append("\n")
-        yield legend
+        if seen:
+            legend = Text(" " * label if width >= 54 else "")
+            for phase, (mark, colour) in PHASE_MARKS.items():
+                if phase in seen:
+                    legend.append(mark * 2, style=colour).append(
+                        f" {PHASES[phase][1]}   ", style=MUTED
+                    )
+            yield legend
 
 
 def recent_view(live: Live, limit: int, slim: bool = False) -> RenderableType:
@@ -397,30 +334,24 @@ def recent_view(live: Live, limit: int, slim: bool = False) -> RenderableType:
     if not done:
         return Text("Finished requests appear here.", style=MUTED)
     several = len(live.serving) > 1
-    fastest = max((r.rate for r in done), default=1.0) or 1.0
     table = Table(
         box=None,
         expand=True,
         padding=(0, 1),
-        header_style=f"bold {MUTED}",
+        header_style=MUTED,
         show_edge=False,
     )
     if several:
         table.add_column("server", style=SOFT, no_wrap=True, max_width=10)
     table.add_column("flow", ratio=1, no_wrap=True)
     if not slim:
-        table.add_column("in", justify="right", style=NUMBER)
-        table.add_column("out", justify="right", style=NUMBER)
+        table.add_column("in", justify="right", style=SOFT)
+        table.add_column("out", justify="right", style=SOFT)
         table.add_column("time", justify="right", style=SOFT)
-    table.add_column("tok/s", no_wrap=True)
+    table.add_column("tok/s", no_wrap=True, justify="right", style=GOOD)
     table.add_column("hit", justify="right", style=SOFT)
     for request in done:
-        filled = round(request.rate / fastest * 4)
-        speed = Text.assemble(
-            (f"{request.rate:5.1f} ", NUMBER),
-            ("▮" * filled, GOOD),
-            ("▯" * (4 - filled), EDGE),
-        )
+        speed = f"{request.rate:.1f}" if request.rate else "—"
         cut = request.end not in ("", "stop", "tool_calls")
         flow = steps(request)
         if cut:
@@ -450,16 +381,14 @@ def tools_view(live: Live) -> RenderableType:
     table = Table.grid(padding=(0, 1), expand=True)
     table.add_column(no_wrap=True, style=SOFT, max_width=14)
     table.add_column(ratio=1)
-    table.add_column(justify="right", style=NUMBER)
+    table.add_column(justify="right", style=SOFT)
     most = max(tools.values(), default=1)
-    for index, (tool, calls) in enumerate(tools.most_common(8)):
-        table.add_row(
-            tool, Bar(calls / most, shade(WARN, MEDIA, index / 8)), str(calls)
-        )
+    for tool, calls in tools.most_common(8):
+        table.add_row(tool, Bar(calls / most, MUTED), str(calls))
     ending = Text("\n" if tools else "")
     for end, times in ends.most_common():
         ending.append(f"{end} ", style=MUTED).append(
-            f"{times}   ", style=GOOD if end in ("stop", "tool_calls") else BAD
+            f"{times}   ", style=SOFT if end in ("stop", "tool_calls") else BAD
         )
     return Group(table, ending)
 
@@ -467,7 +396,7 @@ def tools_view(live: Live) -> RenderableType:
 class Bar:
     """A thin bar with an optional track."""
 
-    def __init__(self, share: float, style: Style | str, track: str = "") -> None:
+    def __init__(self, share: float, style: str, track: str = "") -> None:
         self.share, self.style, self.track = min(share, 1.0), style, track
 
     def __rich_console__(
@@ -493,7 +422,7 @@ def pool_view(live: Live) -> RenderableType:
     table.add_column(no_wrap=True, style=SOFT)  # server
     table.add_column(no_wrap=True, style=MUTED)  # part
     table.add_column(ratio=1)  # how full
-    table.add_column(no_wrap=True, justify="right", style=NUMBER)  # numbers
+    table.add_column(no_wrap=True, justify="right", style=SOFT)  # numbers
     for name, pool in live.pools.items():
         rows = [
             (
@@ -517,7 +446,7 @@ def pool_view(live: Live) -> RenderableType:
             for where, used, cap, chats in kept
         ]
         for index, (part, share, numbers) in enumerate(rows):
-            colour = GOOD if share < 0.6 else WARN if share < 0.85 else BAD
+            colour = MUTED if share < 0.6 else WARN if share < 0.85 else BAD
             table.add_row(
                 name if index == 0 else "", part, Bar(share, colour, EDGE), numbers
             )
@@ -586,13 +515,13 @@ def tiles(live: Live, now: float) -> dict[str, Tile]:
         "prompt": Tile(
             "prompt",
             compact(latest.prompt) if latest else "-",
-            NUMBER if latest in active else MUTED,
+            SOFT if latest else MUTED,
             f"max {compact(largest)}" if largest else "input tokens",
         ),
         "flight": Tile(
             "in flight",
             f"{len(active)}/{lanes}",
-            (WARN if len(active) == lanes else MEDIA) if active else MUTED,
+            SOFT if active else MUTED,
             f"busy {busy:.0f}% · {len(live.busy)}s",
         ),
         "served": Tile(
@@ -604,7 +533,7 @@ def tiles(live: Live, now: float) -> dict[str, Tile]:
         "hit": Tile(
             hit_title if hit else "hit rate",
             f"{hit.hit:.0f}%" if hit and hit.hit is not None else "-",
-            WARN if hit else MUTED,
+            SOFT if hit else MUTED,
             hit_kind if hit else "no data",
         ),
     }
@@ -615,17 +544,16 @@ def serve_activity(
     urls: dict[str, str],
     servers: dict[str, int],
     width: int,
-    profiles: dict[str, dict],
+    expanded: bool,
 ) -> Text:
     """Show the busiest server first and the combined generation history below it."""
     if not servers:
         empty = Text("○  No servers running", MUTED)
-        if width >= 37:
+        if width >= 67:
             empty.append("    Enter", style=f"bold {ACCENT}").append(
                 " starts", style=SOFT
             )
-            if width >= 67:
-                empty.append(" the selected profile or stack", style=SOFT)
+            empty.append(" the selected profile or stack", style=SOFT)
         empty.truncate(max(width, 1), overflow="ellipsis")
         return empty
 
@@ -653,19 +581,13 @@ def serve_activity(
         if speed:
             status.append(f"  {speed:.1f} t/s", style=f"bold {GOOD}")
         elif not requests and last and last.rate:
-            status.append(f"  {last.rate:.1f} t/s last", style=NUMBER)
+            status.append(f"  {last.rate:.1f} t/s last", style=SOFT)
 
-        address = url if width >= 60 else url.removeprefix("http://")
+        address = (
+            url if len(name) + len(url) + 5 <= width else url.removeprefix("http://")
+        )
         heading = Text("●  ", GOOD) if url else Text("◌  ", WARN)
         heading.append(name, style=f"bold {SOFT}")
-        if not index and (profile := profiles.get(name)):
-            engine = profile["backend"]
-            context = profile["ctx"]
-            description = f"   ·   {engine}"
-            if context:
-                description += f"   ·   {int(context):,} context"
-            if heading.cell_len + len(description) + len(address) + 4 <= width:
-                heading.append(description, style=MUTED)
         if index:
             heading.truncate(
                 max(8, width - status.cell_len - len(address) - 4), overflow="ellipsis"
@@ -674,35 +596,44 @@ def serve_activity(
         heading.truncate(max(8, width - len(address) - 2), overflow="ellipsis")
         if address:
             heading.pad_right(max(2, width - heading.cell_len - len(address)))
-            heading.append(address, style=NUMBER)
+            heading.append(address, style=SOFT)
         rows.append(heading)
         if index:
             continue
 
         details = Text("   ").append_text(status)
+        if expanded:
+            if monitor and monitor.served:
+                details.append(f"   ·   {monitor.served:,} served", style=MUTED)
+            rows.append(details)
+            details = Text(" ")
         pool = live.pools.get(name)
         request = requests[0] if requests else last
         if pool and pool.sessions and pool.context:
             used = max(used for _, _, used in pool.sessions)
-            details.append(
-                f"  {compact(used)}/{compact(pool.context)} ctx", style=NUMBER
-            )
+            details.append(f"  {compact(used)}/{compact(pool.context)} ctx", style=SOFT)
         elif request and request.prompt and len(requests) <= 1:
             if requests and request.phase == "prompt":
                 details.append(
                     f"  {compact(request.read)}/{compact(request.prompt)} read",
-                    style=NUMBER,
+                    style=SOFT,
                 )
             else:
-                details.append(f"  {compact(request.prompt)} prompt", style=NUMBER)
+                details.append(f"  {compact(request.prompt)} prompt", style=SOFT)
         tokens = (
             sum(r.tokens for r in requests) if requests else last.tokens if last else 0
         )
         if tokens and details.cell_len + 12 <= width:
             details.append(f"   {compact(tokens)} out", style=SOFT)
-        if monitor and monitor.served and details.cell_len + 16 <= width:
+        if (
+            not expanded
+            and monitor
+            and monitor.served
+            and details.cell_len + 16 <= width
+        ):
             details.append(f"   {monitor.served:,} served", style=MUTED)
-        rows.append(details)
+        if details.plain.strip():
+            rows.append(details)
 
     if len(names) > len(shown):
         rows.append(Text(f"   +{len(names) - len(shown)} more servers", style=ACCENT))
@@ -710,9 +641,9 @@ def serve_activity(
     peak = max((rate for rate, _ in history), default=0)
     if peak:
         chart = Text(f"   {len(history)}s  ", style=MUTED)
-        for rate, phase in history:
+        for rate, _ in history:
             bar = "▁▂▃▄▅▆▇█"[round(7 * rate / peak)]
-            chart.append(bar, style=PHASES[phase][0] if rate else EDGE)
+            chart.append(bar, style=GOOD if rate else EDGE)
         chart.append(f"  peak {peak:.0f} t/s", style=MUTED)
         rows.append(chart)
     for row in rows:
