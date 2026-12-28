@@ -187,7 +187,7 @@ rounded generation rate. These are engine timings. Client latency and time to fi
 Check the finish reasons for length limits and disconnects.
 
 Both views show CPU, RAM and each supported GPU. AMD readings come from Linux sysfs. NVIDIA needs
-`nvidia-smi` on the host. Both views use Sumi colors with your terminal’s font and background.
+`nvidia-smi` on the host. Both views use the Noir palette with your terminal’s font and background.
 Serve shows server addresses. Check what is visible before sharing your screen.
 
 | On Serve | Keys |

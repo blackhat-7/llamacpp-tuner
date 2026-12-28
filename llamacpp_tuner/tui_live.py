@@ -13,17 +13,18 @@ from textual.widgets import Static
 
 from llamacpp_tuner.live import Live, Request
 
-# Sumi inks from Hopus. The terminal supplies the background.
-ACCENT, GOOD = "#e7c384", "#abc698"
-MUTED, SOFT, EDGE = "#bab4a5", "#e1daca", "#5b554d"
-NUMBER, MEDIA, WARN, BAD = "#d9a385", "#c8aac0", "#efba74", "#e68a7d"
+# Keep text neutral and distinguish telemetry from status on the terminal background.
+INFO = "#a4c3ed"
+ACCENT, GOOD = "#e4e8ef", "#80cfad"
+MUTED, SOFT, EDGE = "#9c9fa5", "#f1f1f3", "#48484b"
+NUMBER, MEDIA, WARN, BAD = "#d9a385", "#bbc3d2", "#efba74", "#e68a7d"
 
 LIVE_CSS = """
 #tiles, #live-bottom { height: auto; }
 .tile { width: 1fr; height: 3; padding: 0 1; }
 #live-page .section {
     height: auto; padding: 0 1; margin-top: 1;
-    border-top: blank $edge; border-title-color: $accent; border-title-style: bold;
+    border-top: blank $edge; border-title-color: $foreground; border-title-style: bold;
 }
 #recent { width: 3fr; }
 #latency { height: auto; padding: 0 1; margin-top: 1; }
@@ -142,7 +143,7 @@ class Tile:
             if len(self.title) <= options.max_width
             else self.title.replace("tok/s · last", "last t/s")
         )
-        yield Text(title, style=ACCENT, no_wrap=True, overflow="ellipsis")
+        yield Text(title, style=MUTED, no_wrap=True, overflow="ellipsis")
         yield Text(self.value, style=f"bold {self.colour}", no_wrap=True)
         note = (
             self.note
@@ -158,7 +159,7 @@ def steps(request: Request) -> Text:
         if index:
             text.append(" › ", style=MUTED)
         word = "read" if phase == "prompt" else PHASES[phase][1].removesuffix("ing")
-        text.append(tool or word, style=ACCENT if tool else SOFT)
+        text.append(tool or word, style=MEDIA if tool else SOFT)
     return text
 
 
@@ -316,7 +317,7 @@ class Pulse:
                 yield Text.assemble(
                     (axis.rjust(label - 2), MUTED),
                     (" ┤" if axis else " │", EDGE),
-                    (dots.rjust(width), GOOD),
+                    (dots.rjust(width), INFO),
                     no_wrap=True,
                 )
         seen = set()
@@ -431,7 +432,7 @@ def recent_view(live: Live, limit: int, slim: bool = False) -> RenderableType:
         table.add_column("in", justify="right", style=SOFT)
         table.add_column("out", justify="right", style=SOFT)
         table.add_column("time", justify="right", style=SOFT)
-    table.add_column("tok/s", no_wrap=True, justify="right", style=GOOD)
+    table.add_column("tok/s", no_wrap=True, justify="right", style=INFO)
     metrics = {live.monitors[r.server].backend for r in done if r.hit is not None}
     if metrics:
         header = "metric"
@@ -720,7 +721,7 @@ def serve_activity(
             if rate:
                 status.append(
                     f"  {rate:.1f} t/s" + ("" if requests else " last"),
-                    style=GOOD if requests else SOFT,
+                    style=INFO if requests else SOFT,
                 )
             if queue:
                 status.append(f"   {queue} queued", style=WARN)
@@ -807,7 +808,7 @@ def serve_activity(
                 axis = f"{peak:.0f} t/s" if i == 0 else "0" if i == 2 else ""
                 rows.append(
                     Text.assemble(
-                        (axis.rjust(9) + " │ ", MUTED), (dots.rjust(width - 12), GOOD)
+                        (axis.rjust(9) + " │ ", MUTED), (dots.rjust(width - 12), INFO)
                     )
                 )
             rows.append(

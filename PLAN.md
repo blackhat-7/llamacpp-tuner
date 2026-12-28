@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Refine TUI contrast.** Compared three palettes and verified terminal background handling in 256-color mode.
+
 - [x] **Prioritize running sessions and expose queue, prompt and completion metrics.** Verified host and simulated layouts, plus stats outages and recovery.
 
 - [x] **Redesign the TUI for scanning and mixed GPUs.** Verified both host GPUs, exact search and layouts from 40×24 to 142×48.

@@ -53,6 +53,7 @@ from llamacpp_tuner.tui_live import (
     BAD,
     EDGE,
     GOOD,
+    INFO,
     LIVE_CSS,
     MEDIA,
     MUTED,
@@ -65,7 +66,7 @@ from llamacpp_tuner.tui_live import (
     serve_activity,
 )
 
-CAP = "#2c2926"
+CAP = "#29292c"
 THEME = Theme(
     name="lct",
     primary=ACCENT,
@@ -83,7 +84,7 @@ THEME = Theme(
         "number": NUMBER,
         "media": MEDIA,
         "raised": CAP,
-        "selected": "#423c32",
+        "selected": "#33383f",
     },
     success=GOOD,
     warning=WARN,
@@ -102,7 +103,7 @@ Screen { padding: 0 1; }
 Tabs { height: 1; width: 25; }
 Tabs Underline { display: none; }
 Tabs Tab { padding: 0 2; color: $muted; }
-Tabs Tab.-active { background: transparent; color: $accent; text-style: bold underline; }
+Tabs Tab.-active { background: $accent; color: #181616; text-style: bold; }
 #meters { height: auto; padding: 0 1; margin-top: 1; text-wrap: nowrap; }
 .-wide { padding: 0 3; }
 .-wide #meters { padding: 1 1 0 1; border-top: solid $edge; }
@@ -116,13 +117,13 @@ ContentSwitcher { height: 1fr; }
 #history { display: none; height: auto; }
 .-wide #serve-page { layout: horizontal; }
 .-wide #catalog { width: 43; border: round $edge; border-title-color: $muted; }
-.-wide #catalog:focus-within { border: round $accent; border-title-color: $accent; border-title-style: bold; }
+.-wide #catalog:focus-within { border: round $edge; border-title-color: $foreground; border-title-style: bold; }
 .-wide.-details #catalog { display: block; }
 .-wide #inspector { width: 1fr; margin-left: 2; }
 .-wide #side { width: 1fr; height: 100%; margin-left: 2; }
-.-wide #activity { margin: 0; padding: 1 2; border: round $edge; border-title-color: $success; border-title-style: bold; }
+.-wide #activity { margin: 0; padding: 1 2; border: round $edge; border-title-color: $foreground; border-title-style: bold; }
 .-wide #activity:hover { border: round $success; }
-.-wide #preview, .-wide #history { margin-top: 1; border-top: blank $edge; border-title-color: $accent; border-title-style: bold; padding: 0 1; }
+.-wide #preview, .-wide #history { margin-top: 1; border-top: blank $edge; border-title-color: $foreground; border-title-style: bold; padding: 0 1; }
 .-wide #preview { max-height: 14; }
 .-wide #history.-available { display: block; }
 #library { height: 1; padding-left: 1; margin-bottom: 1; }
@@ -155,10 +156,10 @@ ContentSwitcher { height: 1fr; }
 .-short #resources { margin: 0 1; }
 #settings { text-wrap: wrap; }
 OptionList, OptionList:focus { border: none; background: transparent; padding: 0 1; height: 1fr; text-wrap: nowrap; text-overflow: ellipsis; background-tint: transparent; }
-OptionList > .option-list--option-highlighted { background: #2c2926; text-style: none; }
+OptionList > .option-list--option-highlighted { background: $raised; text-style: none; }
 OptionList:focus > .option-list--option-highlighted { background: $selected; color: $foreground; text-style: none; }
 OptionList > .option-list--separator { color: $edge; }
-OptionList > .option-list--option-hover { background: #2c2926; }
+OptionList > .option-list--option-hover { background: $raised; }
 Input, Input:focus { border: none; height: 1; padding: 0 1; background: $selected; width: 1fr; }
 #filter, #editor { display: none; }
 #filter.-open, #editor.-open { display: block; }
@@ -233,7 +234,7 @@ def hardware_meters(
             second.append("    ")
         status = Text(
             "—" if load is None else f"{load:.0f}%",
-            style=GOOD if load and load >= 1 else SOFT,
+            style=SOFT,
         )
         if temp is not None:
             status.append(
@@ -253,7 +254,7 @@ def hardware_meters(
         length = max(0, cell - (39 if inline else 7) - len(size))
         fill = min(length, round(length * used / total)) if total else 0
         second.append(f"{label:<6}", style=MUTED).append(
-            "━" * fill, style=ACCENT if used >= total * 0.9 else SOFT
+            "━" * fill, style=WARN if used >= total * 0.9 else INFO
         ).append("─" * (length - fill), style=EDGE).append(" " + size, style=MUTED)
     return Text("\n").join(rows)
 
@@ -1041,7 +1042,7 @@ class LctApp(App[None]):
                         )
                     )
         rows.append(
-            Text.assemble((self.selection_command(), ACCENT), ("    w copy", MUTED))
+            Text.assemble((self.selection_command(), INFO), ("    w copy", MUTED))
         )
         if not self.screen.has_class("-wide"):
             rows.append(

@@ -394,3 +394,6 @@ Keep `servers.system()` on the first AMD card for the video memory check. Adding
 ## 2026-12-28 — Show server load separately from the profile being browsed
 Serve keeps the busiest model visible and charts completed replies. Live charts seconds. A failed Pyroclast poll clears active counters until the next sample.
 Pyroclast's multi-slot read timer includes queue time. Only show read speed for single-slot summaries. Label derived request times with a tilde.
+
+## 2026-12-28 — Reserve color for readings and state
+The user disliked the Sumi rendering. Noir keeps the terminal background, uses neutral titles, and gives telemetry and server state different colors. The replacement palette is a design choice pending feedback.
