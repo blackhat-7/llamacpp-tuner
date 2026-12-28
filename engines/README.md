@@ -1,7 +1,7 @@
 # Engines
 
-Each folder rebuilds one engine with every change we adopted. The pattern and the rules are in
-`docs/architecture.md` ("Engines: the pattern"). Outputs go under `$LCT_HOME` (`tmp/` in a checkout), where
+Each folder rebuilds one engine with every change we adopted. See [Engine builds](../docs/architecture.md#engine-builds)
+for the workflow. Outputs go under `$LCT_HOME` (`tmp/` in a checkout), where
 [the example profiles](../examples/7900-xtx.toml) point with `${LCT_HOME}/...`.
 The examples target Linux with an RX 7900 XTX and, for some builds, an RTX 4070. Review files, disk needs, license terms and ports before use. Copy selected lines into the file shown by `lct profiles`. For Glimmer, check the CUDA library path.
 

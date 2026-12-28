@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Make the first run easy to follow.** Verified the short README, two terminal GIFs, usage and design guides, agent instructions, command examples and local links.
+
 - [x] **Review lct independently for users and agents.** Reproduced launch, setup, editing and streaming failures in isolated copies. Verified a clean wheel, two live CPU servers and all four checks.
 
 - [x] **Make lct portable for users and agents.** Separate machine recipes from private profiles, validate config, expose CLI discovery, support external engines and portable process tracking, refresh skills and docs. Verify a fresh wheel, local stack lifecycle, failure paths and all checks.

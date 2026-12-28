@@ -7,6 +7,8 @@ description: Set up lct, download exact GGUF files, run an inference server or a
 
 Use `lct` from the installed tool or `uv run lct` from a checkout. Keep the same invocation and environment throughout. Check `lct --help` and the relevant subcommand before assuming an older version supports a flag.
 
+For a fresh install on Linux or macOS, use Python 3.11+, Git and uv. Run `uv tool install git+https://github.com/blackhat-7/llamacpp-tuner` if lct is missing and you are working outside a clone. Run the checks below on the machine that will host the server.
+
 ## Inspect first
 
 ```bash

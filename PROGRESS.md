@@ -1,8 +1,9 @@
 # Progress
 
-## Independent portability review · 2026-12-28
+## Getting started · 2026-12-28
 
-- Start at `README.md` for a working chat or `skills/run-local-model/SKILL.md` for an agent.
+- Start with `README.md` for a working chat or `skills/run-local-model/SKILL.md` for an agent. Find commands and troubleshooting in `docs/usage.md` and design choices in `docs/architecture.md`.
+- Both GIFs live in `docs/assets/`. The dashboard shows the actual terminal UI with sample data. The stack replays CLI output from Qwen2.5 chat and Qwen3 embeddings on CPU.
 - Fresh clones have no active profiles. Use `lct save NAME MODEL ...` or set `LCT_PROFILES` to a trusted TOML file.
 - The checkout’s `profiles.toml` is private. Reviewed build recipes live in `examples/7900-xtx.toml`. Copy only the profiles you need.
 - Use `lct profiles --json`, `lct models --json` and `lct ps --json` for discovery. `lct up --timeout 60 NAME` leaves slow servers running.
@@ -10,7 +11,7 @@
 - `up` starts the arguments it validated. It detects changed arguments on servers started with this version. Check external configs separately. Press F5 to reload the terminal UI.
 - `--backend command` requires an observable TCP listener in the launched process tree. Check the API separately. See `docs/architecture.md` for built-in adapters.
 - The Loom Messages bridge reports interrupted streams and keeps interleaved tool arguments together. ComfyUI jobs check the managed data directory and server.
-- Linux checks passed with 308 tests, lint, format and types. Verified a wheel with real CPU embeddings and a separate HTTP server. Setup failures and Loom used local fixtures.
+- Linux checks passed with 308 tests, lint, format and types on Python 3.11 and 3.13. Verified an installed wheel, CPU chat and embeddings, a separate HTTP server and both GIFs. Setup failures and Loom used local fixtures.
 - macOS has simulated coverage only. Native Windows lacks the POSIX process and file controls. No GPU benchmark or video render in this review.
 
 ## Engine work

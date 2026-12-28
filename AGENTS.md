@@ -1,11 +1,14 @@
 # lct — agent guide
 
-**Every session, read these four files first, in order. They are short on purpose.**
-`AGENTS.md` (this file) · `PROGRESS.md` (where things stand) · `PLAN.md` (what to do next) · `DECISIONS.md` (why things are the way they are).
+## Using lct for someone
 
-For setup and serving requests, use `skills/run-local-model/SKILL.md`. The development routine below applies to repo changes.
+Start with [Run a local model](skills/run-local-model/SKILL.md). For other tasks, [choose a model](skills/select-local-model/SKILL.md), [tune an engine](skills/tune-local-model/SKILL.md) or [make a video](skills/make-video/SKILL.md).
+Use `lct` after installation or `uv run lct` in a clone. Inspect `profiles --json`, `models --json` and `ps --json` first.
+Preserve existing servers. Verify a real request and report the endpoint, model ID and stop command. See the [user guide](docs/usage.md).
 
-## What this is
+## Developing lct
+
+For repo changes read these in order first. `AGENTS.md` · `PROGRESS.md` · `PLAN.md` · `DECISIONS.md`. The development routine below applies only to repo changes.
 
 `lct` runs big open models fast on local hardware, mainly for coding agents. The repo holds the engine work behind it
 (patches, our kernels, model packs, drafters, run configs) and the research behind each change. The Python CLI does
@@ -18,7 +21,7 @@ six things:
 5. make and edit video clips with MiniMax H3 on ComfyUI (`lct video`; ComfyUI runs as the `video` profile)
 6. manage profiles and stacks and monitor live requests in a terminal UI (`lct tui`)
 
-The repo also rebuilds every engine change we serve. Layout and the optimization workflow: `docs/architecture.md`.
+See [how lct works](docs/architecture.md) for design decisions, backend hooks and the optimization workflow.
 
 - `profiles.toml`: ignored private config. `lct profiles --json` shows the active file. Track portable recipes in `examples/`.
 - `engines/<engine>/`: pin, patches or kernels, `build.sh`, README. `experiments/`: research tools, any method.
