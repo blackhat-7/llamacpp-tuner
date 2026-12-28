@@ -1,68 +1,34 @@
 ---
 name: select-local-model
-description: Compare and choose the best current local LLM or VLM for a user's workloads and system before a model is fixed. Use for model recommendations or comparisons involving chat, research, documents, coding, agents, tools, vision, multilingual, privacy, or uncensored use. Once a specific model is chosen, use tune-local-model for its artifact and runtime settings.
+description: Compare local language and vision models for a workload, machine and client. Use for model recommendations before the model is chosen, including local coding agents, chat, documents, tools and images.
 ---
 
-# Select a Local Model
+# Select a local model
 
-Give an evidence-backed shortlist, not a model dump. Releases change weekly: search current sources, never rely on memory. For this user's host, measured numbers and past verdicts are in `../tune-local-model/references/host-7900xtx.md`; read it first and start from its shortlist.
+Start from a real task that the current model fails or runs too slowly. Repeated compaction can come from the client's context budget. Slow first replies can come from a lost prefix cache. Fix those first when they explain the problem.
 
-## 1. Define "best"
+## Set requirements
 
-Ask only for what is missing:
+Inspect available hardware, installed engines and the client's configuration. Ask only for missing constraints that affect the choice.
 
-- weighted use cases with real example tasks (chat, agentic coding in a harness, long documents, vision)
-- hard limits: decode t/s floor, context floor, whole-model-in-VRAM or offload allowed, uncensored, license
-- accelerator, VRAM, RAM, CPU, OS, backend; other VRAM users (desktop, wallpaper, second server)
-- the harness: its system-prompt size (agent harnesses send 10–27k tokens every cold turn), whether it needs tool calls, images, parallel requests
+- Which tasks matter most? Include languages, tool calls, images, privacy, licensing and any restrictions on downloads.
+- How long are typical and worst-case inputs **after** adding the system prompt, history, images and tool schemas? How much room must remain for output?
+- How many users generate at once? Record acceptable queue delay, time to first visible text and the slowest acceptable rate per active reply.
+- Record OS, processor, RAM, free space and available memory on each accelerator. Include other workloads and whether CPU offload is acceptable.
 
-Separate hard requirements from preferences. Quality usually beats speed: users reject a faster model that is visibly dumber.
+## Verify candidates
 
-## 2. Build a current candidate set
+Check current official model cards, exact release files, engine support for the architecture and target device, and any license or access limits. When offline, date the available evidence and state what still needs checking. Distinguish the base model, fine-tune, quantization, projector, chat template and drafter. Similar names can hide different base models.
 
-Search model hosts, official cards and runtime release notes. For each candidate verify the exact release, instruct/reasoning mode, dense vs MoE (total params = memory, active params = compute), file sizes, context, modalities, chat template and license.
+Estimate each device's share of weights, attention cache at the requested depth, recurrent state, compute buffers, draft and projector. Expert models still store all experts. Active experts affect work per token. Offload speed depends on actual bytes crossing the memory buses. Verify fit after a real request, including an image for vision. An advertised context limit only sets an upper bound.
 
-- A quantizer's model card describes the quant. Read the base model's card for capabilities.
-- Confirm the runtime supports the architecture on the user's backend (mainline llama.cpp; Vulkan/HIP kernels exist). Unsupported arch = reject. Exception: a purpose-built engine the user already runs (Strata) made a 125B MoE usable that llama.cpp could not.
-- Names lie: a "Qwen3.8-9B-Distill" was a Qwen3.5-9B fine-tune; a rumored "Qwen3.8-35B-A3B" did not exist.
-- Do not transfer evidence from a nearby size or family member.
+For a comparable RX 7900 XTX system, the repo's `skills/tune-local-model/references/host-7900xtx.md` records Nano, Glimmer, Qwen4 and older trials. Use the hardware, task and sampling details when deciding which results transfer. Other machines need their own measurements.
 
-## 3. Check fit with arithmetic, then measure
+## Compare outcomes
 
-Memory = all weights + KV at target context + recurrent state + compute buffer (grows with context × ubatch) + projector (loads lazily on first image) + draft/MTP head + other users. Per-token KV cost comes from the attention-layer count, KV heads and head dim, not total layers: hybrid models (DeltaNet/SSM + few attention layers) are cheap per token.
+1. Prefer paired results on the user's tasks. Check a fresh prompt, an append-only follow-up and a realistic long chat. Include an actual tool result or image where relevant. Watch for loops, malformed calls and replies cut off during reasoning.
+2. Compare successful tasks per elapsed hour, time to first visible text, output tokens including reasoning, peak memory and per-user speed. Hold client limits, effort and sampling constant when supported. Respect each model's required template. Record any differences.
+3. Use relevant independent evaluations and issue reports to fill gaps. Label vendor results and estimates. Check the specific quant and fine-tune for quality regressions. A short benchmark or a different family size gives weak evidence for hard agent work.
+4. Test the real workload mix. A background title or classifier request can evict a chat. A CPU helper may handle titles quickly yet take minutes to read a long prompt.
 
-- Decode speed is bounded by bytes read per token. Fully on GPU: weight size / VRAM bandwidth. Experts in system RAM: dual-channel DDR5 gives ~55–60 GB/s effective, so a 30 t/s floor allows only ~1 GB of RAM reads per token (A3B-class at Q4). An A6B with most experts in RAM ran ~15–18 t/s however it was tuned.
-- Prefill cost scales with active params × prompt length. Cold turns in an agent harness are dominated by it.
-- Dense models slow with depth (27B: 40 → 36.7 t/s from 0 to 30k); extrapolate before promising a speed at 200k.
-- Treat advertised max context as a capability. Reject configs that only fit on paper.
-
-## 4. Compare on evidence the user trusts
-
-Lead with independent evidence, then label vendor numbers as vendor-reported:
-
-1. community reports: r/LocalLLaMA (RSS works with a browser User-Agent, e.g. `https://www.reddit.com/r/LocalLLaMA/search.rss?q=...`; slow down on 429), Hugging Face discussions, Hacker News
-2. third-party boards: Artificial Analysis, SWE-rebench, Terminal-Bench, KLD/perplexity studies by quantizers
-3. vendor tables last
-
-Report how divided the community is. Vendor tables have hidden looping, knowledge drops, broken MTP heads and tool-call failures ("benchmaxxed").
-
-- Agentic harness work needs tool-call validity and instruction following, not chat scores. Test in the real harness when in doubt.
-- Count thinking volume, not only t/s: a local 27B at xhigh wrote ~12.7k output tokens per agent task (Claude 2–5k). Evals with tight wall-clock or turn limits then rank GPU speed, not ability; give local models room or report both.
-- An MoE that is fast but weaker loses on hard agent tasks (A3B 7% vs 27B 43% on the user's hard set). The user picked quality for the daily driver and kept fast/long-context models for side roles.
-- For tiny utility models (cleanup, classification), prompt format can matter more than the model: inline examples in the system prompt and tagged input beat few-shot chat turns by a wide margin.
-- Fine-tunes: require provenance and retention evidence. Abliterated/"uncensored" builds cost a little (MMLU −0.2, ARC −1.2 in one case) and have no agentic evals; "fewer thinking tokens" tunes can condense too hard for long tasks, yet one (Swift 1.5 Flash-Next IQ3_XXS) beat the base model's larger quant on the user's own agent eval (65% vs 58%). Judge each on the harness, not the claim. Verify "uncensored" claims: some builds still refuse.
-- Quant quality: Q4_K_M ≈ BF16 on agent benchmarks for a 27B; Q2 drops clearly. Prefer KLD studies over perplexity.
-
-## 5. Recommend
-
-Return at most: **default**, **quality alternative** (only if worth its cost), **speed alternative** (only if meaningfully different). For each: exact repo and file, evidence with links, deployment class (full GPU / expert offload / CPU), expected speed marked measured or estimated, the main caveat, confidence. Say plainly when the current model remains best. Keep the answer short; lead with the verdict.
-
-When evidence cannot decide, propose 2–3 real tasks run on each model with the same harness, template, sampling and context. Never present an estimate as a measurement. Hand the choice to `tune-local-model`.
-
-## Rules learned the hard way
-
-- Check the user's real bottleneck first. "Too many compactions" was fixed by more context on the same model, not a new model.
-- Spare system RAM rarely makes a VRAM-bound dense model faster. It is best used for the prompt cache, a CPU side model for background jobs, embeddings, and fast model swaps.
-- One GPU server slot shared by chat and background jobs (titles, memory reviews, a safety classifier) evicts the chat's prompt cache; plan a second slot or a CPU side model.
-- A CPU side model suits only short prompts: CPU prefill is ~70–90 t/s for an A3B, so a 20k-token prompt takes minutes. A classifier on it was too slow (15–17 s per tool call); titles are fine.
-- A local model as a bulk LLM judge is usually too slow (27B ~16 t/s with thinking off on hundreds of cases); the user switched grading to Claude.
+Recommend one choice, including the current model if it wins. Add an alternative only when it offers a material tradeoff. Give exact artifacts, compatible engine, evidence links, fit, measured or estimated speed and the main uncertainty. If two choices remain close, name the smallest paired test that would distinguish them. For a chosen model, proceed to tuning if requested.

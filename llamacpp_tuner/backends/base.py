@@ -4,6 +4,7 @@ build script runner and the foreground process runner."""
 import os
 import signal
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -45,6 +46,10 @@ class ServeOptions:
 class Backend(Protocol):
     """What every module in BACKENDS provides; pyright checks each one."""
 
+    def validate(self, options: ServeOptions) -> object:
+        """Check backend options offline. Only the backend uses any parsed result."""
+        ...
+
     def serve(self, model: str, options: ServeOptions, env: dict[str, str]) -> None: ...
 
     def setup(
@@ -80,7 +85,10 @@ def build_engine(name: str, force: bool) -> str:
 
 
 def run_process(
-    command: list[str], env: dict[str, str] | None = None, cwd: Path | None = None
+    command: list[str],
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+    on_start: Callable[[subprocess.Popen[bytes]], None] | None = None,
 ) -> None:
     """Run a server in the foreground until it exits or lct is stopped."""
     with subprocess.Popen(
@@ -91,11 +99,21 @@ def run_process(
         def shutdown(signum: int, frame: object) -> None:
             server.terminate()
 
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            signal.signal(sig, shutdown)
-        code = server.wait()
+        previous = {
+            sig: signal.signal(sig, shutdown) for sig in (signal.SIGINT, signal.SIGTERM)
+        }
+        try:
+            if on_start:
+                on_start(server)
+            code = server.wait()
+        finally:
+            for sig, handler in previous.items():
+                if handler is not None:
+                    signal.signal(sig, handler)
 
-    # A negative code means the server was stopped by a signal, which is how
-    # a requested shutdown ends.
+    if code < 0 and -code not in (signal.SIGINT, signal.SIGTERM):
+        raise RuntimeError(
+            f"Server stopped by signal {-code} ({signal.strsignal(-code)})."
+        )
     if code > 0:
         raise subprocess.CalledProcessError(code, command)

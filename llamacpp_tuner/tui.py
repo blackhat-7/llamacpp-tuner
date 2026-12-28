@@ -6,7 +6,9 @@ import json
 import os
 import re
 import shlex
+import shutil
 import time
+from collections import Counter
 from collections.abc import Callable
 from itertools import pairwise
 from pathlib import Path
@@ -33,8 +35,8 @@ from textual.widgets.option_list import Option
 from llamacpp_tuner import servers
 from llamacpp_tuner.backends import pyroclast, strata
 from llamacpp_tuner.backends.llama import pick_projector
-from llamacpp_tuner.cache import get_profiles_path
-from llamacpp_tuner.cli import serve
+from llamacpp_tuner.cache import get_models_dir, get_profiles_path
+from llamacpp_tuner.cli import parse_profile
 from llamacpp_tuner.downloader import (
     list_downloaded_models,
     resolve_model,
@@ -43,9 +45,9 @@ from llamacpp_tuner.downloader import (
 from llamacpp_tuner.live import Live, Pool
 from llamacpp_tuner.profiles import (
     ProfileError,
-    load_profiles,
+    edit_profiles,
+    load_config,
     load_stacks,
-    write_profiles,
 )
 from llamacpp_tuner.servers import interrupt
 from llamacpp_tuner.tui_live import (
@@ -196,6 +198,13 @@ SETTINGS = {
     "port": "Port",
     "extra": "Extra args",
 }
+# These engines take a native path or identifier instead of a GGUF selection.
+NATIVE_INPUTS = {
+    "command": "Executable",
+    "strata": "Config",
+    "loom": "Package",
+    "jeeves": "Directory",
+}
 DEFAULTS = {"ctx": "model default", "host": "127.0.0.1", "port": "8080"}
 
 
@@ -267,25 +276,15 @@ def setting_row(label: str, value: Text | str) -> Text:
     return Text.assemble((label.ljust(12), MUTED), value)
 
 
-def typed(tokens: list[str], flag: str) -> str | None:
-    """The last value given for FLAG, as Click would take it."""
-    value = None
-    for i, token in enumerate(tokens):
-        if token == flag and i + 1 < len(tokens):
-            value = tokens[i + 1]
-        elif token.startswith(flag + "="):
-            value = token.split("=", 1)[1]
-    return value
-
-
-def profile(args: str) -> dict:
+def profile(args: str, name: str = "", labels: dict[Path, str] | None = None) -> dict:
     """Parse a saved profile into setting values plus the tokens behind them."""
-    tokens = shlex.split(args)
-    # A copy: Click consumes the list it parses.
-    ctx = serve.make_context("serve", list(tokens), resilient_parsing=True)
-    p = ctx.params
+    p = parse_profile(args, name)
     try:
-        if p["backend"] == "jeeves":
+        if p["backend"] == "command":
+            env = dict(item.split("=", 1) for item in p["env"])
+            program = shutil.which(os.path.expanduser(p["model"]), path=env.get("PATH"))
+            model, mmproj = (Path(program) if program else None), None
+        elif p["backend"] == "jeeves":
             model, mmproj = resolve_repository(p["model"]), None
         elif p["backend"] == "strata":
             model = Path(p["model"]).expanduser()
@@ -298,16 +297,23 @@ def profile(args: str) -> dict:
             mmproj = pick_projector(p["model"], p["mmproj"], p["no_mmproj"])
     except (FileNotFoundError, ValueError):
         model = mmproj = None
+    labels = labels or {}
+    settings = SETTINGS.copy()
+    if native := NATIVE_INPUTS.get(p["backend"]):
+        settings["model"] = native
+        del settings["mmproj"]
+        if p["backend"] != "jeeves":
+            del settings["ctx"]
     selector = p["filename"] or p["quant"]
     model_tokens = [p["model"]]
     model_tokens += ["--backend", p["backend"]] if p["backend"] != "llama" else []
+
+    server, projector = p["server"], p["mmproj"]
+    model_tokens += ["--server", str(server)] if server else []
+    model_options = model_tokens[1:]
     model_tokens += ["--file", p["filename"]] if p["filename"] else []
     model_tokens += ["--quant", p["quant"]] if p["quant"] else []
-    # Parsing turns a --server or --mmproj path that is missing here into None;
-    # saving must still keep it, e.g. before the build exists on a fresh clone.
-    server, projector = typed(tokens, "--server"), typed(tokens, "--mmproj")
-    model_tokens += ["--server", server] if server else []
-    mmproj_tokens = ["--mmproj", projector] if projector else []
+    mmproj_tokens = ["--mmproj", str(projector)] if projector else []
     mmproj_tokens += ["--no-mmproj"] if p["no_mmproj"] else []
     mmproj_tokens += ["--no-mmproj-offload"] if p["no_mmproj_offload"] else []
     # Kept as-is on every edit: the settings page does not show them.
@@ -320,17 +326,23 @@ def profile(args: str) -> dict:
     )
     return {
         "backend": p["backend"],
-        "missing": model is None,
-        "model": model.name
-        if model and model.is_file()
+        "settings": settings,
+        "missing": model is None
+        or any(path and not path.is_file() for path in (server, projector)),
+        "missing_label": "command missing"
+        if p["backend"] == "command"
+        else "model missing",
+        "model": labels.get(model, model.name)
+        if model and not native
         else f"{p['model']} {selector or ''}".strip(),
-        "mmproj": Path(mmproj).name if mmproj else "none",
+        "mmproj": labels.get(mmproj, mmproj.name) if mmproj else "none",
         "ctx": str(p["ctx"] or ""),
         "host": p["host"] or "",
         "port": str(p["port"] or ""),
         "extra": p["extra_args"] or "",
-        "slots": slots,
+        "slots": "" if p["backend"] == "command" else slots,
         "model_tokens": model_tokens,
+        "model_options": model_options,
         "mmproj_tokens": mmproj_tokens,
         "run_tokens": run_tokens,
     }
@@ -425,6 +437,7 @@ class LctApp(App[None]):
         self.scope = "all"
         self.compact_activity = False
         self.available_only = False
+        self.labels: dict[Path, str] = {}
         self.models: dict[str, Path] = {}
         self.projectors: dict[str, Path] = {}
         self.editing = ""
@@ -787,6 +800,11 @@ class LctApp(App[None]):
         self.query_one("#editor-label", Label).update(label)
         editor = self.query_one("#editor-input", Input)
         choices = {"model": self.models, "mmproj": self.projectors}.get(target)
+        if (
+            target == "model"
+            and self.profiles[self.editing]["backend"] in NATIVE_INPUTS
+        ):
+            choices = None
         suggestions = ["none", *choices] if choices is not None else []
         editor.suggester = SuggestFromList(suggestions, case_sensitive=False)
         editor.value = value
@@ -814,8 +832,16 @@ class LctApp(App[None]):
 
     def refresh_models(self) -> None:
         files = list_downloaded_models()
-        self.models = {p.name: p for p in files if "mmproj" not in p.name.lower()}
-        self.projectors = {p.name: p for p in files if "mmproj" in p.name.lower()}
+        counts = Counter(p.name for p in files)
+        self.labels = {
+            p: str(p.relative_to(get_models_dir())) if counts[p.name] > 1 else p.name
+            for p in files
+        }
+        self.models = {}
+        self.projectors = {}
+        for path, label in self.labels.items():
+            choices = self.projectors if "mmproj" in path.name.lower() else self.models
+            choices[label] = path
 
     def selected_profile(self) -> str:
         options = self.query_one("#profiles", OptionList)
@@ -825,15 +851,19 @@ class LctApp(App[None]):
 
     def refresh_profiles(self, select: str = "") -> None:
         try:
-            aliases, self.stacks = load_profiles(), load_stacks()
+            aliases, self.stacks = load_config()
         except ProfileError as error:
             self.fail(str(error))
             aliases, self.stacks = {}, {}
-        self.profiles = {
-            name: details
-            for name, args in aliases.items()
-            if (details := profile(args))["backend"] != "comfyui"
-        }
+        self.profiles = {}
+        for name, args in aliases.items():
+            try:
+                details = profile(args, name, self.labels)
+            except ProfileError as error:
+                self.fail(str(error))
+                continue
+            if details["backend"] != "comfyui":
+                self.profiles[name] = details
         self.stacks = {
             name: members
             for name, members in self.stacks.items()
@@ -980,7 +1010,7 @@ class LctApp(App[None]):
             elif name in self.servers:
                 label.append("Ready" if name in self.urls else "Starting", style=style)
             elif details["missing"]:
-                label.append("model missing", style=WARN)
+                label.append(details["missing_label"], style=WARN)
             else:
                 label.append(details["backend"], style=MUTED)
             return label
@@ -994,13 +1024,15 @@ class LctApp(App[None]):
             if name in self.usage and not self.screen.has_class("-narrow"):
                 label.append(f"  cpu {self.usage[name][0]:.0f}%", style=MUTED)
         elif details["missing"]:
-            label.append("model missing", style=WARN)
+            label.append(details["missing_label"], style=WARN)
+        elif details["backend"] == "command":
+            label.append(details["model"], style=MUTED)
         else:
             ctx = details["ctx"]
             label.append(
                 f"{tokens(int(ctx))} ctx" if ctx else "Default ctx", style=MUTED
             )
-        if details["slots"] != "1" and not self.screen.has_class("-narrow"):
+        if details["slots"] not in ("", "1") and not self.screen.has_class("-narrow"):
             label.append(f"  {details['slots']} slots", style=MUTED)
         return label
 
@@ -1025,7 +1057,12 @@ class LctApp(App[None]):
         ]
         rows = []
         if missing:
-            rows.append(Text("Missing model · " + ", ".join(missing), style=WARN))
+            kind = (
+                "model"
+                if all(self.profiles[n]["backend"] != "command" for n in missing)
+                else "files"
+            )
+            rows.append(Text(f"Missing {kind} · " + ", ".join(missing), style=WARN))
         elif peers:
             rows.append(Text("Same port as " + ", ".join(peers), style=WARN))
         if self.screen.has_class("-wide"):
@@ -1040,9 +1077,14 @@ class LctApp(App[None]):
                 parts = [
                     details["backend"],
                     "port " + (details["port"] or DEFAULTS["port"]),
-                    f"{ctx} context",
-                    f"{slots} slot" + ("s" if slots != "1" else ""),
                 ]
+                if slots:
+                    parts.extend(
+                        [
+                            f"{ctx} context",
+                            f"{slots} slot" + ("s" if slots != "1" else ""),
+                        ]
+                    )
                 if details["mmproj"] != "none":
                     parts.append("vision")
                 rows.append(Text("   ·   ".join(parts), style=MUTED))
@@ -1185,7 +1227,7 @@ class LctApp(App[None]):
         elif self.editing in self.servers:
             summary.update(Text("◌ Starting server…", style=WARN))
         elif details["missing"]:
-            summary.update(Text("Model missing", style=WARN))
+            summary.update(Text(details["missing_label"].capitalize(), style=WARN))
         else:
             summary.update(
                 Text(
@@ -1193,7 +1235,7 @@ class LctApp(App[None]):
                     style=MUTED,
                 )
             )
-        for key, label in SETTINGS.items():
+        for key, label in details["settings"].items():
             value = self.editing if key == "name" else details[key]
             if not value:
                 shown = Text(DEFAULTS.get(key, "none"), style=MUTED)
@@ -1218,14 +1260,18 @@ class LctApp(App[None]):
             return
         details = self.profiles[self.editing]
         value = self.editing if key == "name" else details[key]
-        self.open_editor(key, SETTINGS[key], value)
+        self.open_editor(key, details["settings"][key], value)
 
     def profile_args(self, details: dict, values: dict[str, str]) -> list[str]:
         """Build serve args, keeping an unchanged model or projector's tokens."""
         if values["model"] == details["model"]:
             args = list(details["model_tokens"])
+        elif details["backend"] in NATIVE_INPUTS:
+            if not values["model"]:
+                raise ValueError("Enter a path or identifier.")
+            args = [values["model"], *details["model_options"]]
         elif values["model"] in self.models:
-            args = [str(self.models[values["model"]])]
+            args = [str(self.models[values["model"]]), *details["model_options"]]
         else:
             raise ValueError(f"{values['model']} is not a downloaded model.")
         if values["mmproj"] == details["mmproj"]:
@@ -1247,32 +1293,28 @@ class LctApp(App[None]):
         values = {k: (old if k == "name" else details[k]) for k in SETTINGS}
         values[key] = value
         name = values["name"]
-        aliases = load_profiles()
         try:
             if not name:
                 raise ValueError("A profile needs a name.")
-            if name != old and any(
-                old in members for members in load_stacks().values()
-            ):
-                raise ValueError(
-                    f"Rename this profile and its stack entries in {get_profiles_path().name}."
-                )
             if name != old and old in self.servers:
                 raise ValueError("Stop the server before renaming its profile.")
-            if name != old and name in aliases:
-                raise ValueError(f"A profile named {name} already exists.")
-            if key in ("ctx", "port") and value and not value.isdigit():
-                raise ValueError(f"{SETTINGS[key]} must be a number.")
             args = shlex.join(self.profile_args(details, values))
-        except ValueError as error:
+            parse_profile(args, name)
+            with edit_profiles() as aliases:
+                if old not in aliases:
+                    raise ValueError(f"Profile {old} no longer exists.")
+                if name != old:
+                    if name in aliases:
+                        raise ValueError(f"A profile named {name} already exists.")
+                    if any(old in members for members in load_stacks().values()):
+                        raise ValueError(
+                            f"Rename this profile and its stack entries in {get_profiles_path().name}."
+                        )
+                    del aliases[old]
+                aliases[name] = args
+        except (ValueError, ProfileError) as error:
             self.fail(str(error))
             return False
-        write_profiles(
-            {
-                (name if k == old else k): (args if k == old else v)
-                for k, v in aliases.items()
-            }
-        )
         self.clear_filter()
         self.refresh_profiles(select=name)
         note = " · Restart to apply" if name in self.servers else ""
@@ -1282,16 +1324,24 @@ class LctApp(App[None]):
     def action_new(self) -> None:
         if self.page != "serve" or self.edit_target:
             return
-        aliases = load_profiles()
-        base = aliases.get(self.editing)
-        if base is None and not self.models:
-            self.fail("Download a model first.")
+        try:
+            with edit_profiles() as aliases:
+                base = aliases.get(self.editing)
+                if base is None and not self.models:
+                    self.fail("Download a model first.")
+                    return
+                taken = aliases.keys() | load_stacks().keys()
+                name = next(
+                    f"profile-{i}"
+                    for i in range(1, len(taken) + 2)
+                    if f"profile-{i}" not in taken
+                )
+                aliases[name] = base or shlex.quote(
+                    str(next(iter(self.models.values())))
+                )
+        except ProfileError as error:
+            self.fail(str(error))
             return
-        name = next(
-            f"profile-{i}" for i in range(1, 1000) if f"profile-{i}" not in aliases
-        )
-        first_model = shlex.quote(str(next(iter(self.models.values()), "")))
-        write_profiles({**aliases, name: base or first_model})
         self.clear_filter()
         self.refresh_profiles(select=name)
         self.open_editor("name", SETTINGS["name"], name)
@@ -1302,7 +1352,7 @@ class LctApp(App[None]):
             if name in self.servers:
                 self.fail("Stop the server before deleting its profile.")
                 return
-            if any(name in members for members in load_stacks().values()):
+            if any(name in members for members in self.stacks.values()):
                 self.fail(
                     f"Remove {name} from its stacks in {get_profiles_path().name} first."
                 )
@@ -1311,7 +1361,12 @@ class LctApp(App[None]):
             self.ask(question, lambda: self.delete_profile(name))
 
     def delete_profile(self, name: str) -> None:
-        write_profiles({k: v for k, v in load_profiles().items() if k != name})
+        try:
+            with edit_profiles() as aliases:
+                aliases.pop(name, None)
+        except ProfileError as error:
+            self.fail(str(error))
+            return
         self.refresh_profiles()
         self.notify(f"Deleted {name}", timeout=2)
 
@@ -1353,6 +1408,7 @@ class LctApp(App[None]):
         self.update_state()
         log = self.query_one("#log", RichLog)
         with servers.log_path(name).open(errors="replace") as file:
+            ready = servers.Readiness()
             partial = ""
             last_yield = time.monotonic()
             while True:
@@ -1368,9 +1424,7 @@ class LctApp(App[None]):
                     # Progress bars redraw with \r; show only their latest state.
                     line = partial.rstrip().rsplit("\r", 1)[-1]
                     line, partial = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line), ""
-                    if (found := servers.address(line)) and found != self.urls.get(
-                        name
-                    ):
+                    if (found := ready.feed(line)) and found != self.urls.get(name):
                         self.urls[name] = found
                         self.render_profiles()
                         self.update_state()

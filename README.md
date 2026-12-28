@@ -1,120 +1,90 @@
 # lct
 
-lct runs large open models fast on your own hardware, mainly for coding agents. It sets up the engines, downloads
-exact model files and serves them, several at once. The repo also holds the engine work behind the speed: our
-patches and GPU kernels, model packs and drafters, and the measurements behind each change.
+Run local model servers from a terminal or a coding agent. Download an exact GGUF, save a launch command, start several servers together and watch requests in a terminal UI. Use a built-in backend or bring an executable you already have.
 
-**Quality rule:** a speedup must give the same tokens, or differ only by rounding. Speeds are measured at
-temperature 1, the setting clients use. (Loom's 8-bit KV cache is older than this rule; see `DECISIONS.md`.)
+**For agents** read [Run a local model](skills/run-local-model/SKILL.md). For engine developers, see [how to add a backend](docs/architecture.md#backends-python). Hardware-specific builds and [measurements](skills/tune-local-model/references/host-7900xtx.md) are optional.
 
-## Highlights
+## First chat
 
-- **Strata with 33 patches of ours:** faster decode kernels for RX 7900 GPUs (gfx1100), a CUDA plugin that lets an
-  NVIDIA card run experts beside the AMD one, and a disk tier that restores a 200K-token chat in 3.9 s, not 70 s.
-- **Strata for Qwen4:** upstream v0.2.26 with three patches of ours: the RTX 4070 as expert helper, lean drafter
-  files (1 GiB more expert cache) and `high` thinking kept at `xhigh`. Lossless: a lossy gfx11 default (8-bit
-  hyper-connection weights) and a token-0 bug are switched off.
-- **Loom (AMD's engine), tuned:** 8-bit KV cache, a faster attention kernel, a 4,096-token drafter window and
-  exact top-k sampling (+29-48% at temperature 1).
-- **Several agents on one GPU:** lct parks each finished Loom chat in RAM (a 189K-token chat is back in 3.7 s,
-  not 96 s) and adds Anthropic's Messages API for Claude Code.
-- **Model parts:** mixed-precision expert packs, expert profiles from routing traces, and a self-distilled MTP
-  drafter (published on Hugging Face).
-- **Fixes and research:** a fix for a ROCm runtime crash (about 1 in 90 Strata requests), measured write-ups in
-  [`docs/`](docs/), GPQA Diamond runs and agent replays.
-
-## Sample speeds
-
-Measured on one desktop: Radeon RX 7900 XTX 24 GB, GeForce RTX 4070 12 GB, Core i5-13600K, 96 GB DDR5-4800.
-One chat, temperature 1, tokens per second:
-
-| Model | Engine and GPUs | Code / prose | Context |
-|---|---|---|---|
-| Qwen4-35B-A3B UD-Q6_K_XL | Strata v0.2.26 with our patches, both GPUs | 139-170 / 107-110 | 4 chats x 256K, or 1M |
-| Qwen4-35B-A3B UD-Q6_K_XL | llama.cpp b12974 Vulkan, both GPUs | 79-82 / 71 | 64K |
-| Inkling-2-Mini UD-Q4_K_XL | Loom with our changes, 7900 XTX alone | 171 / 132 | 204,800 |
-
-- Qwen4 on Strata with four chats writing at once (the older PR #7774 build, XTX alone): 44-53 / 38-46 each.
-- Qwen3.8-Flash-Next 125B-A6B (Strata with our patches, both GPUs, 262K) is left out until it is measured again
-  at temperature 1.
-
-## Install
-
-You need [uv](https://docs.astral.sh/uv/), `git` and your GPU driver. No compiler, no CUDA toolkit.
+Use Linux or macOS with Python 3.11+, [uv](https://docs.astral.sh/uv/) and Git. On Windows use a Linux environment. The process manager needs POSIX signals and file locks. Check disk space before downloading models and review their terms.
 
 ```bash
 uv tool install git+https://github.com/blackhat-7/llamacpp-tuner
 lct setup
+lct pull Qwen/Qwen2.5-0.5B-Instruct-GGUF --quant Q4_K_M --no-mmproj
+lct save chat Qwen/Qwen2.5-0.5B-Instruct-GGUF --quant Q4_K_M --no-mmproj --host 127.0.0.1 --port 8080
+lct up --timeout 120 chat
+curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Name a moon of Mars in one word."}],"max_tokens":64}'
+lct down chat
 ```
 
-From a clone, put `uv run` before each command (`uv run lct setup`). Data goes in `~/.cache/lct`, or in `tmp/`
-in a clone; `LCT_HOME` moves it.
+From a clone, use `uv run lct` in place of `lct` throughout. The example uses a small text model. If you already have a GGUF, use `lct serve /absolute/path/model.gguf --host 127.0.0.1 --port 8080` and stop it with Ctrl+C.
 
-`lct setup` uses `llama-server` from `PATH`, or downloads the newest prebuilt llama.cpp for your GPU:
+`lct setup` looks for `llama-server` on PATH and then in its cache. If neither exists, it looks for a llama.cpp release for the platform. NVIDIA uses CUDA on x86-64 when `nvidia-smi` is present. Other Linux machines use Vulkan. macOS uses Metal. A release must exist for the OS and architecture.
 
-| GPU | Build | Needs |
-|---|---|---|
-| NVIDIA | CUDA 12, runtime included (~765 MB) | driver 570 or newer |
-| AMD, Intel | Vulkan (~32 MB) | Vulkan driver: Arch `vulkan-radeon`/`vulkan-intel`, Ubuntu `mesa-vulkan-drivers` |
-| Apple silicon | Metal (~12 MB) | nothing |
+- Check the devices listed by setup. With no GPU available, try CPU inference with `--extra-args '-dev none'` on a compatible build.
+- To choose a binary, pass `--server /path/to/llama-server`. For a source build, install CMake, a compiler and the backend's development tools. Example for Vulkan, `lct setup --force --cmake-arg=-DGGML_VULKAN=ON`.
+- `lct pull` verifies the requested quantization and fetches every shard. Use `--file exact/name.gguf` instead of `--quant` to disambiguate. For vision, omit `--no-mmproj` on both commands. Pick a projector with `--mmproj-file` when pulling and `--mmproj PATH` when serving.
+- `lct serve` resolves files offline. Set environment variables with repeated `--env NAME=VALUE`. Use `--no-keep-awake` to skip keeping idle AMD devices powered.
 
-It lists the GPUs llama.cpp can use. `(none)` means a missing driver: install it, then run `lct setup --force`.
-Run that again after you change GPU vendor.
+## Run another engine
 
-To build from source, pass CMake flags: `lct setup --cmake-arg=-DGGML_VULKAN=ON` (with `nvcc` installed, it
-builds CUDA). This needs a compiler and, for Vulkan, its headers:
+Use `command` with any installed server that runs in the foreground and listens on a local TCP port. No Python changes or `lct setup` required. Replace MODEL with the argument your engine expects.
 
 ```bash
-sudo pacman -S git cmake base-devel vulkan-headers shaderc spirv-headers        # Arch
-sudo apt install git cmake build-essential libvulkan-dev glslc spirv-headers    # Debian/Ubuntu
+lct save experiment vllm --backend command --port 8000 \
+  --extra-args 'serve MODEL --host {host} --port {port}'
+lct up --timeout 120 experiment
+lct ps --json
+lct down experiment
 ```
 
-## Use
+The executable is resolved on PATH or by its path. lct splits `--extra-args` into words using shell quoting, then replaces literal `{host}` and `{port}` inside each word. It never invokes a shell. Specify a local IP or `localhost` for `--host` (default `127.0.0.1`). The port is required. **Pass the bind options your engine needs.** lct only substitutes the placeholders you include. The engine controls its actual listeners, authentication and API.
 
-```bash
-lct pull owner/model-GGUF --quant Q6_K             # exact quant name: no allowlist, no fallback
-lct pull owner/model-GGUF --file model-Q6_K.gguf   # when a quant matches several files
-lct serve owner/model-GGUF --quant Q6_K --ctx 32768 --extra-args "-ngl all -fa on"
-lct serve /models/model.gguf --extra-args "-ngl all"
-lct models                                         # list downloaded files
-```
+A successful TCP check means the port accepts connections. Check the engine's own health endpoint and send a small request before using it. For built-in backends, lct reads the engine's ready message. Request metrics depend on the engine.
 
-- `serve` works offline. It passes only the options you give; the rest stay at llama.cpp's defaults.
-- A repository's vision projector downloads with the model (`--no-mmproj` skips it; `--mmproj PATH` sets one).
-- `--env NAME=VALUE` sets a variable for the server. `--server PATH` runs another llama-server build.
-- On AMD, a running server keeps the GPU awake (`--no-keep-awake` turns this off). An idle card with no display
-  powers down after ~5 s, which makes a Vulkan server 10-20% slower.
+## Profiles and stacks
 
-### Profiles and stacks
-
-Save `serve` arguments under a name: in `profiles.toml` in a clone, or `aliases.toml` in the cache directory.
-Write paths in the cache directory as `${LCT_HOME}/...`, so the file works on any machine. A `[stacks]` table
-groups profiles that run together.
+A profile stores the arguments after `lct serve`. Use `lct save --force NAME ...` to replace one. `lct profiles` shows the active file and all names. Edit that file to group profiles under `[stacks]` after the profile lines. Use separate ports. Check combined memory needs before starting the stack.
 
 ```toml
-qwen = "owner/model-GGUF --quant Q6_K --ctx 32768 --extra-args '-ngl all -fa on'"
-embed = "Qwen/Qwen3-Embedding-0.6B-GGUF --file Qwen3-Embedding-0.6B-Q8_0.gguf --server ${LCT_HOME}/llama.cpp-b12415-vk/llama-server --port 6870"
+chat = '"/models/my chat.gguf" --host 127.0.0.1 --port 8080'
+embed = '/models/embed.gguf --host 127.0.0.1 --port 8081 -e "--embedding --pooling last"'
 
 [stacks]
-local = ["qwen", "embed"]
+local = ["chat", "embed"]
 ```
 
-```bash
-lct serve qwen --ctx 65536   # options after the name replace the profile's (--extra-args as a whole)
-lct up local                 # start a stack in the background; waits until all servers listen
-lct ps                       # running servers: name, address, RAM
-lct down qwen                # stop one; `lct down` alone stops all
-```
+| Task | Command |
+|---|---|
+| Override a profile for one foreground run | `lct serve chat --ctx 8192` |
+| Start both servers and wait up to 120 seconds | `lct up --timeout 120 local` |
+| Monitor, edit or copy profiles | `lct tui` |
+| Stop just those servers | `lct down local` |
+| Read the file path, names and stack members | `lct profiles --json` |
+| Read downloaded file paths, sizes in bytes and projector flags | `lct models --json` |
+| Read managed PIDs, URLs and memory in bytes | `lct ps --json` |
 
-Servers keep running after `lct up` exits. Their logs are in `servers/<name>.log` in the cache directory. The
-repo's own profiles listen on `0.0.0.0` with no API key, for a private network. Elsewhere, use
-`--host 127.0.0.1` or an `--api-key` in `--extra-args`.
+`up` without a timeout waits until each server announces readiness or exits. A timeout leaves servers running. Check `lct ps` and `servers/NAME.log` in the data directory. A null JSON URL means the address is unknown. Foreground runs are outside `ps`. Bare `lct down` stops **all** managed servers in this data directory.
+
+| Location | Installed tool | Source checkout |
+|---|---|---|
+| Data (`LCT_HOME`) | `$XDG_CACHE_HOME/lct` or `~/.cache/lct` | `tmp/` |
+| Profiles (`LCT_PROFILES`) | `aliases.toml` inside the data directory | ignored `profiles.toml` at the repo root |
+
+Use `LCT_PROFILES` to choose a persistent file outside the cache. Changing only this file still shares running servers by name. Use separate `LCT_HOME` directories for independent deployments. Profile edits rewrite TOML and drop comments. For portable paths, write `${LCT_HOME}/...` when the data path needs no shell quoting. Otherwise use quoted absolute paths.
+
+Profiles can run arbitrary programs. Review imported files before starting them. Keep secrets out of profiles and logs. The [7900 XTX recipes](examples/7900-xtx.toml) require specific builds, models and devices. Copy only the entries you need. **Upgrading an old checkout?** Back up your tracked `profiles.toml` before pulling and restore it as your private file. Fresh clones start empty.
 
 ## Engines
 
 | Backend | Runs | Set up |
 |---|---|---|
-| llama.cpp (default) | any GGUF | `lct setup` |
+| `command` | an installed TCP server | install the engine separately |
+| `pyroclast` | Nano with native MXFP4 on Linux gfx1100 | [build and model requirements](engines/pyroclast/README.md) (clone) |
+| `llama` (default) | GGUF supported by your llama.cpp build | `lct setup` |
 | `strata` | big mixture-of-experts models: hot experts on the GPU, the rest on the CPU | `lct setup --backend strata` (clone) |
 | `loom` | AMD's engine, with our tuned Inkling-2-Mini package | `lct setup --backend loom` (clone) |
 | `jeeves` | PostHog's reasoning classifier, on PyTorch | `lct setup --backend jeeves` |
@@ -161,7 +131,7 @@ lct down video                                     # free the GPU
 - `--quality`: `draft` (~480p, a quick preview), `standard` (768p, H3's native size) or `high` (upscaled to 1080p).
 - H3 wants MiniMax's prompt format: `lct video guide` prints it. The [`make-video`](skills/make-video/SKILL.md)
   skill lets an agent plan, write, run and check whole videos.
-- The first job starts ComfyUI. A job does not start while another server holds the GPU.
+- The first job starts ComfyUI. Check available VRAM first. The built-in free-memory check covers the first AMD GPU on Linux.
 - Clips stay in `comfyui/data/output/video` in the cache directory. Commercial use of H3 output needs a licence
   from MiniMax.
 - On AMD, give the `video` profile `--extra-args '--disable-pinned-memory --disable-smart-memory'`. Without them,
@@ -211,6 +181,17 @@ Serve shows server addresses. Check what is visible before sharing your screen.
 
 Use `lct pull` for downloads, `llama-bench` for benchmarks and [`lct video`](#video) for clips.
 
+## Agent skills
+
+Open the matching guide in this repo, or copy its complete folder (including references) into your agent’s skills directory. The Git checkout contains the guides and benchmark scripts. The installed CLI works independently.
+
+| Guide | Use it to |
+|---|---|
+| [Select](skills/select-local-model/SKILL.md) | compare candidates for your workload and hardware |
+| [Run](skills/run-local-model/SKILL.md) | install, launch, verify and stop servers |
+| [Tune](skills/tune-local-model/SKILL.md) | measure real requests and compare engines at fixed quality |
+| [Make video](skills/make-video/SKILL.md) | plan and verify H3 clips |
+
 ## More
 
 - **LoRA adapters:** `lct import ./adapter --name house-style --quant Q4_K_M` turns a PEFT adapter into one
@@ -218,6 +199,4 @@ Use `lct pull` for downloads, `llama-bench` for benchmarks and [`lct video`](#vi
   another). It needs a llama.cpp source build, and the first run spends several minutes on a Python env.
 - **Agent logs:** `lct logs export > prompts.jsonl` prints your prompts and subagent briefs from the logs of
   Claude Code, Pi, opencode and Codex, one JSON row per message.
-- **Skills:** [`select-local-model`](skills/select-local-model/SKILL.md) and
-  [`tune-local-model`](skills/tune-local-model/SKILL.md) hold model choice and tuning advice for agents.
 - **Research:** write-ups in [`docs/`](docs/), tools in [`experiments/`](experiments/README.md).

@@ -1,7 +1,8 @@
-"""Detached llama-server processes, one per profile, shared by the CLI and the TUI."""
+"""Detached server processes, one per profile, shared by the CLI and the TUI."""
 
 import contextlib
 import ctypes
+import fcntl
 import json
 import os
 import shlex
@@ -9,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -16,8 +18,11 @@ from functools import cache
 from pathlib import Path
 from typing import NamedTuple
 
-from llamacpp_tuner.backends import BACKENDS
+import psutil
+
+from llamacpp_tuner.backends import BACKENDS, command
 from llamacpp_tuner.cache import get_servers_dir
+from llamacpp_tuner.profiles import validate_name
 
 LCT = [sys.executable, "-m", "llamacpp_tuner.cli"]
 DRM = Path("/sys/class/drm")
@@ -25,6 +30,7 @@ AMDGPU_IDS = Path("/usr/share/libdrm/amdgpu.ids")
 
 
 def log_path(name: str) -> Path:
+    validate_name(name)
     return get_servers_dir() / f"{name}.log"
 
 
@@ -40,17 +46,19 @@ def alive(pid: int) -> bool:
     # Reap a server this process started, or a finished one lingers as a zombie.
     with contextlib.suppress(ChildProcessError):
         os.waitpid(pid, os.WNOHANG)
-    # Only its parent can reap a zombie, and the TUI may not poll for a while; until
-    # then `lct up` from another process must not take the stopped server for running.
+    # A server started in another process can be a zombie until its parent polls.
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-    except FileNotFoundError:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.Error:
         return False
-    return stat.rsplit(")", 1)[1].split()[0] != "Z"
 
 
 def uptime(pid: int) -> int | None:
     """Whole seconds since launch, including suspend, or None if unavailable."""
+    if sys.platform != "linux":
+        with contextlib.suppress(psutil.Error):
+            return int(time.time() - psutil.Process(pid).create_time())
+        return None
     try:
         # Field 22 counts ticks since boot. The process name may contain ')'.
         fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
@@ -64,47 +72,94 @@ def uptime(pid: int) -> int | None:
 
 def interrupt(pid: int) -> None:
     """SIGINT the process group, like Ctrl-C; llama-server ignores a plain SIGTERM."""
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(pid, signal.SIGINT)
+    # A TUI can stay open across a server restart and PID reuse.
+    if pid in running().values():
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGINT)
 
 
 def running() -> dict[str, int]:
-    """Profile name to pid for every server still alive; stale state is removed."""
+    """Read without deleting state. Another client may be replacing a dead server."""
     found = {}
     for path in sorted(get_servers_dir().glob("*.json")):
-        pid = json.loads(path.read_text())["pid"]
-        if alive(pid):
+        try:
+            state = json.loads(path.read_text())
+            pid = state["pid"]
+            if (
+                type(pid) is not int
+                or pid <= 1
+                or not alive(pid)
+                or os.getpgid(pid) != pid
+            ):
+                continue
+            process = psutil.Process(pid)
+            # Older releases recorded only the PID. Verify the actual wrapper
+            # before adopting one, so an unrelated job never receives SIGINT.
+            if "created" in state:
+                if process.create_time() != state["created"]:
+                    continue
+            elif process.cmdline()[1:] != [*LCT[1:], "serve", path.stem]:
+                continue
             found[path.stem] = pid
-        else:
-            path.unlink(missing_ok=True)
+        except (OSError, psutil.Error, ValueError, KeyError, TypeError, OverflowError):
+            continue
     return found
+
+
+def _user_systemd() -> bool:
+    # Many containers have systemd-run installed but no user manager.
+    if not shutil.which("systemd-run"):
+        return False
+    try:
+        probe = subprocess.run(
+            ["systemctl", "--user", "show", "--property=Version"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
 
 
 def start(name: str) -> int:
     """Start `lct serve NAME` in its own session so it outlives the caller."""
-    if name in running():
-        raise RuntimeError(f"{name} is already running.")
-    cmd = [*LCT, "serve", name]
-    # In the caller's cgroup a server shares the caller's fate: restarting the caller's
-    # unit kills it, and when the kernel OOM-kills the server, a unit with OOMPolicy=stop
-    # (Paseo) stops every agent in it. A scope of its own keeps the two apart.
-    if shutil.which("systemd-run"):
+    logfile = log_path(name)
+    # Keep Python from importing another checkout from the caller's working directory.
+    cmd = [LCT[0], "-P", *LCT[1:], "serve", name]
+    # Isolate the server from shutdown and OOM kills in an agent's cgroup.
+    if _user_systemd():
         cmd = ["systemd-run", "--user", "--scope", "--collect", "--", *cmd]
-    with log_path(name).open("w") as log:
-        # A multiline argument must never look like a server readiness message.
-        command = shlex.join(cmd).replace("\n", r"\n")
-        log.write(f"$ {command}\n")
-        log.flush()
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env=child_env(),
-            start_new_session=True,
-        )
-    _state_path(name).write_text(json.dumps({"pid": proc.pid}))
-    return proc.pid
+    with (get_servers_dir() / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if name in running():
+            raise RuntimeError(f"{name} is already running.")
+        with logfile.open("w") as log:
+            # A multiline argument must never look like a server readiness message.
+            command = shlex.join(cmd).replace("\n", r"\n")
+            log.write(f"$ {command}\n")
+            log.flush()
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=child_env(),
+                start_new_session=True,
+            )
+        try:
+            created = psutil.Process(proc.pid).create_time()
+            with tempfile.TemporaryDirectory(dir=get_servers_dir()) as tmp:
+                state = Path(tmp) / "state"
+                state.write_text(json.dumps({"pid": proc.pid, "created": created}))
+                state.replace(_state_path(name))
+        except BaseException:
+            # A launch without a state file cannot be stopped with lct down.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            raise
+        return proc.pid
 
 
 def address(line: str) -> str:
@@ -117,14 +172,27 @@ def address(line: str) -> str:
     )
 
 
+class Readiness:
+    """An external command may print another engine's ready line before binding."""
+
+    def __init__(self) -> None:
+        self.external = False
+
+    def feed(self, line: str) -> str:
+        if line.rstrip() == command.STARTING:
+            self.external = True
+        return command.address(line) if self.external else address(line)
+
+
 def url(name: str) -> str:
     """The server's announced address, empty while loading."""
     with (
         contextlib.suppress(FileNotFoundError),
         log_path(name).open(errors="replace") as log,
     ):
+        ready = Readiness()
         for line in log:
-            if found := address(line):
+            if found := ready.feed(line):
                 return found
     return ""
 
@@ -136,33 +204,23 @@ class Usage(NamedTuple):
     vram: int
 
 
-def _tree(pid: int) -> list[int]:
-    """A server's process and its descendants (lct, then llama-server)."""
-    found, pending = [], [pid]
-    while pending:
-        current = pending.pop()
-        found.append(current)
-        with contextlib.suppress(OSError):
-            children = Path(f"/proc/{current}/task/{current}/children").read_text()
-            pending += [int(child) for child in children.split()]
-    return found
-
-
 def usage(pid: int) -> Usage:
     """CPU and GPU time used so far, resident RAM and VRAM of a server's processes."""
     cpu = gpu = ram = vram = 0.0
-    for current in _tree(pid):
-        with contextlib.suppress(OSError):
-            # Fields after the ')' that ends the command name; utime and stime are 12, 13.
-            stat = Path(f"/proc/{current}/stat").read_text().rsplit(")", 1)[1].split()
-            cpu += (int(stat[11]) + int(stat[12])) / os.sysconf("SC_CLK_TCK")
-            for line in Path(f"/proc/{current}/status").read_text().splitlines():
-                if line.startswith("VmRSS"):  # absent for zombies
-                    ram += int(line.split()[1]) * 1024
+    try:
+        root = psutil.Process(pid)
+        processes = [root, *root.children(recursive=True)]
+    except psutil.Error:
+        return Usage(0, 0, 0, 0)
+    for process in processes:
+        with contextlib.suppress(psutil.Error, OSError):
+            times = process.cpu_times()
+            cpu += times.user + times.system
+            ram += process.memory_info().rss
             # amdgpu reports each client's VRAM and busy time per engine (ns) in fdinfo;
             # several fds can share a client.
             clients: dict[str, tuple[int, int]] = {}
-            for fdinfo in Path(f"/proc/{current}/fdinfo").iterdir():
+            for fdinfo in Path(f"/proc/{process.pid}/fdinfo").iterdir():
                 with contextlib.suppress(OSError):
                     info = dict(
                         line.split(":", 1)
@@ -311,19 +369,16 @@ def gpus() -> list[GPU]:
 
 
 def system(*, include_gpu: bool = True) -> dict[str, int]:
-    """CPU ticks, RAM and temperature, plus the first AMD GPU for video checks."""
-    cpu = Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]
-    meminfo = {
-        line.split(":")[0]: int(line.split()[1]) * 1024
-        for line in Path("/proc/meminfo").read_text().splitlines()
-    }
+    """CPU milliseconds, RAM and temperature, plus the first AMD GPU for video checks."""
+    cpu = psutil.cpu_times()
+    # Linux already counts guest time in user and nice.
+    total = sum(cpu) - getattr(cpu, "guest", 0) - getattr(cpu, "guest_nice", 0)
+    mem = psutil.virtual_memory()
     found = {
-        "cpu_busy": sum(map(int, cpu))
-        - int(cpu[3])
-        - int(cpu[4]),  # minus idle, iowait
-        "cpu_total": sum(map(int, cpu)),
-        "ram_used": meminfo["MemTotal"] - meminfo["MemAvailable"],
-        "ram_total": meminfo["MemTotal"],
+        "cpu_busy": int((total - cpu.idle - getattr(cpu, "iowait", 0)) * 1000),
+        "cpu_total": int(total * 1000),
+        "ram_used": mem.total - mem.available,
+        "ram_total": mem.total,
     }
     if include_gpu and (card := next(_amd_gpus(), None)):
         found["vram_used"], found["vram_total"] = card.used, card.total

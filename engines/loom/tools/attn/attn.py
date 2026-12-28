@@ -48,8 +48,10 @@ def transform(text: str) -> str:
     )
     # A verify span takes the same kernel with one grid row per token: each finds its span through info.
     text, n = SWA_SPAN.subn(
-        lambda m: f"kernel.launch @g_ink_attn_split_swa_v2[%t](%t, %spans, {m.group(1)}, %metadata, %info, %origins, %q,"
-        f" %r_buf, {m.group(2)}, %arena, %pm, %pl, %po)" + SWA_TYPE,
+        lambda m: (
+            f"kernel.launch @g_ink_attn_split_swa_v2[%t](%t, %spans, {m.group(1)}, %metadata, %info, %origins, %q,"
+            f" %r_buf, {m.group(2)}, %arena, %pm, %pl, %po)" + SWA_TYPE
+        ),
         text,
     )
     assert n == 80, n

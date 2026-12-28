@@ -204,8 +204,8 @@ def test_setup_comfyui_adds_the_video_profile_and_downloads_models(
             "llamacpp_tuner.backends.comfyui.install_comfyui",
             return_value=Path("/venv/python"),
         ),
-        patch("llamacpp_tuner.cli.missing_files", return_value=["fl2va"]),
-        patch("llamacpp_tuner.cli.download_files") as download,
+        patch("llamacpp_tuner.video_cli.missing_files", return_value=["fl2va"]),
+        patch("llamacpp_tuner.video_cli.download_files") as download,
     ):
         first = CliRunner().invoke(main, ["setup", "--backend", "comfyui"])
         second = CliRunner().invoke(main, ["setup", "--backend", "comfyui"])
@@ -230,15 +230,15 @@ def make_with(args: list[str], tmp_path: Path) -> tuple:
     clip.write_bytes(b"video")
     graphs = []
     with (
-        patch("llamacpp_tuner.cli.video_server", return_value="http://h"),
-        patch("llamacpp_tuner.cli.missing_for", return_value=[]),
+        patch("llamacpp_tuner.video_cli.video_server", return_value="http://h"),
+        patch("llamacpp_tuner.video_cli.missing_for", return_value=[]),
         patch(
-            "llamacpp_tuner.cli.submit",
+            "llamacpp_tuner.video_cli.submit",
             side_effect=lambda url, graph: graphs.append(graph) or "p",
         ),
-        patch("llamacpp_tuner.cli.wait", return_value=clip),
-        patch("llamacpp_tuner.cli.probe", return_value=(1344, 768, 5.2)),
-        patch("llamacpp_tuner.cli.stage", side_effect=lambda path: path.name),
+        patch("llamacpp_tuner.video_cli.wait", return_value=clip),
+        patch("llamacpp_tuner.video_cli.probe", return_value=(1344, 768, 5.2)),
+        patch("llamacpp_tuner.video_cli.stage", side_effect=lambda path: path.name),
     ):
         result = CliRunner().invoke(main, ["video", "make", *args])
     return result, graphs
@@ -288,16 +288,17 @@ def test_make_needs_exactly_one_prompt(tmp_path):
 
 def test_video_refuses_a_busy_gpu(monkeypatch):
     with (
-        patch("llamacpp_tuner.cli.load_profiles", return_value={"video": "x"}),
-        patch("llamacpp_tuner.cli.missing_for", return_value=[]),
+        patch("llamacpp_tuner.video_cli.load_profiles", return_value={"video": "x"}),
+        patch("llamacpp_tuner.video_cli.missing_for", return_value=[]),
         patch(
-            "llamacpp_tuner.cli.servers.running", return_value={"strata-flash-next": 1}
+            "llamacpp_tuner.video_cli.servers.running",
+            return_value={"strata-flash-next": 1},
         ),
         patch(
-            "llamacpp_tuner.cli.servers.system",
+            "llamacpp_tuner.video_cli.servers.system",
             return_value={"vram_total": 24 * 2**30, "vram_used": 22 * 2**30},
         ),
-        patch("llamacpp_tuner.cli.servers.start") as start,
+        patch("llamacpp_tuner.video_cli.servers.start") as start,
     ):
         result = CliRunner().invoke(main, ["video", "make", "a cat"])
 
@@ -365,11 +366,11 @@ def test_a_job_needs_only_the_files_it_loads(monkeypatch, tmp_path):
 
 def test_a_crashed_server_is_named_not_a_timeout(tmp_path):
     with (
-        patch("llamacpp_tuner.cli.video_server", return_value="http://h"),
-        patch("llamacpp_tuner.cli.missing_for", return_value=[]),
-        patch("llamacpp_tuner.cli.submit", return_value="p"),
-        patch("llamacpp_tuner.cli.wait", side_effect=TimeoutError("timed out")),
-        patch("llamacpp_tuner.cli.servers.running", return_value={}),
+        patch("llamacpp_tuner.video_cli.video_server", return_value="http://h"),
+        patch("llamacpp_tuner.video_cli.missing_for", return_value=[]),
+        patch("llamacpp_tuner.video_cli.submit", return_value="p"),
+        patch("llamacpp_tuner.video_cli.wait", side_effect=TimeoutError("timed out")),
+        patch("llamacpp_tuner.video_cli.servers.running", return_value={}),
     ):
         result = CliRunner().invoke(main, ["video", "make", "a cat"])
 

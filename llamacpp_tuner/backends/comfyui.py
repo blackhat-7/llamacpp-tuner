@@ -129,12 +129,16 @@ def run_comfyui(
     )
 
 
-def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
-    """Run ComfyUI; MODEL is its base directory (models, input, output)."""
+def validate(options: ServeOptions) -> None:
     if options.picks_gguf:
         raise UnsupportedOptionError(
             "ComfyUI takes its base directory; models live in it."
         )
+
+
+def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
+    """Run ComfyUI; MODEL is its base directory (models, input, output)."""
+    validate(options)
     args = []
     for flag, value in (("--listen", options.host), ("--port", options.port)):
         if value is not None:

@@ -132,37 +132,47 @@ def download_release() -> Path:
     source_dir = get_llama_dir()
     bin_dir = source_dir / "build" / "bin"
     with tempfile.TemporaryDirectory(dir=source_dir) as scratch:
-        staged = Path(scratch) / "bin"
+        staged = Path(scratch) / "build" / "bin"
         for i, url in enumerate(urls):
             print(f"Downloading {url}", flush=True)
             archive = Path(scratch) / url.rsplit("/", 1)[-1]
             urllib.request.urlretrieve(url, archive)
             unpacked = Path(scratch) / str(i)
-            shutil.unpack_archive(archive, unpacked, filter="data")
+            if archive.suffix == ".zip":
+                shutil.unpack_archive(archive, unpacked)
+            else:
+                shutil.unpack_archive(archive, unpacked, filter="data")
             # Tarballs wrap everything in one folder; zips do not. The CUDA
             # runtime lands beside llama.cpp, which loads libraries from its
             # own folder.
             entries = list(unpacked.iterdir())
             root = entries[0] if len(entries) == 1 and entries[0].is_dir() else unpacked
             shutil.copytree(root, staged, symlinks=True, dirs_exist_ok=True)
-        # Swap only once everything downloaded, so a failure keeps the old install.
-        shutil.rmtree(bin_dir.parent, ignore_errors=True)
-        bin_dir.parent.mkdir(parents=True)
-        staged.rename(bin_dir)
-
-    binary = _managed_binary(source_dir)
-    if not binary:
-        raise RuntimeError(f"{urls[0]} has no llama-server.")
-    check = subprocess.run(
-        [str(binary), "--version"], capture_output=True, text=True, check=False
-    )
-    if check.returncode != 0:
-        raise RuntimeError(
-            f"The prebuilt llama-server does not run here:\n{check.stderr.strip()}\n"
-            "Install your GPU driver, or build from source: "
-            "lct setup --cmake-arg=-DGGML_VULKAN=ON"
+        binary = _managed_binary(Path(scratch))
+        if not binary:
+            raise RuntimeError(f"{urls[0]} has no llama-server.")
+        check = subprocess.run(
+            [str(binary), "--version"], capture_output=True, text=True, check=False
         )
-    return binary
+        if check.returncode != 0:
+            raise RuntimeError(
+                f"The prebuilt llama-server does not run here:\n{check.stderr.strip()}\n"
+                "Install your GPU driver, or build from source: "
+                "lct setup --cmake-arg=-DGGML_VULKAN=ON"
+            )
+
+        # Keep the previous install until the new binaries and libraries work together.
+        bin_dir.parent.mkdir(parents=True, exist_ok=True)
+        previous = Path(scratch) / "previous"
+        if bin_dir.exists():
+            bin_dir.rename(previous)
+        try:
+            staged.rename(bin_dir)
+        except OSError:
+            if previous.exists():
+                previous.rename(bin_dir)
+            raise
+        return bin_dir / binary.relative_to(staged)
 
 
 def list_devices(binary: Path) -> str:
@@ -202,8 +212,14 @@ def pick_projector(model: str, mmproj: Path | None, no_mmproj: bool) -> Path | N
     return get_mmproj_path(model)
 
 
+def validate(options: ServeOptions) -> None:
+    if options.no_mmproj and options.no_mmproj_offload:
+        raise UnsupportedOptionError("--no-mmproj-offload requires a projector.")
+
+
 def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
     """Run llama-server for a GGUF path or a downloaded repository."""
+    validate(options)
     model_path = resolve_model(model, quant=options.quant, filename=options.filename)
     mmproj = pick_projector(model, options.mmproj, options.no_mmproj)
     if options.no_mmproj_offload and not mmproj:

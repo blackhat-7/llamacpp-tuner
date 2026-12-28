@@ -54,12 +54,16 @@ def run_strata(
     )
 
 
-def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
-    """Run Strata for a run config; MODEL is the config's path."""
+def validate(options: ServeOptions) -> None:
     if options.picks_gguf:
         raise UnsupportedOptionError(
             "Strata's model, context and projector are set in its run config."
         )
+
+
+def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
+    """Run Strata for a run config; MODEL is the config's path."""
+    validate(options)
     args = []
     for flag, value in (("--host", options.host), ("--port", options.port)):
         if value is not None:

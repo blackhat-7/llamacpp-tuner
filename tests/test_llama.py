@@ -246,3 +246,16 @@ def test_run_server_reports_server_failure(monkeypatch):
 
     with pytest.raises(llama.subprocess.CalledProcessError):
         llama.run_server([])
+
+
+@pytest.mark.parametrize("files", [{SERVER: "exit 1"}, {"missing": "exit 0"}])
+def test_failed_upgrade_preserves_working_release(monkeypatch, tmp_path, files):
+    fake_release(monkeypatch, tmp_path, {VULKAN: files})
+    binary = tmp_path / "llama/build/bin/llama-server"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("working")
+
+    with pytest.raises(RuntimeError):
+        llama.install_llama(force=True)
+
+    assert binary.read_text() == "working"

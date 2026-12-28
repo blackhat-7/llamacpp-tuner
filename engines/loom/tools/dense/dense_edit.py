@@ -321,8 +321,10 @@ MVF = re.compile(
 
 def edit_mvf(body):
     return MVF.sub(
-        lambda m: f"kernel.launch @g_mvf_k{m[1]}_t4[{m[2]}, %t]({m[2]}, %t, %zero_i32, {m[2]}, {m[3]}, {m[4]}, {m[5]}) : "
-        f"[index, index](index, index, i32, index, buffer, {m[6]}, buffer)",
+        lambda m: (
+            f"kernel.launch @g_mvf_k{m[1]}_t4[{m[2]}, %t]({m[2]}, %t, %zero_i32, {m[2]}, {m[3]}, {m[4]}, {m[5]}) : "
+            f"[index, index](index, index, i32, index, buffer, {m[6]}, buffer)"
+        ),
         body,
     )
 

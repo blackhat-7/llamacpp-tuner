@@ -202,3 +202,15 @@ def test_repo_details_prefers_the_base_model_card(monkeypatch):
     assert downloader.repo_details("q/model-GGUF")[1] == "base card"
     cards_exist = False
     assert downloader.repo_details("q/model-GGUF")[1] == ""
+
+
+def test_offline_model_names_are_literal_and_keep_the_remote_extension(tmp_path):
+    repo = tmp_path / "models" / "org%2Fmodel"
+    repo.mkdir(parents=True)
+    model = repo / "v[1]-Q6_K.GGUF"
+    model.touch()
+    assert downloader.resolve_model(model.name) == model
+    assert downloader.resolve_model("org/model", quant="Q6_K") == model
+    assert downloader.resolve_model("org/model", filename=model.name) == model
+    with pytest.raises(FileNotFoundError):
+        downloader.resolve_model("*-Q6_K.GGUF")

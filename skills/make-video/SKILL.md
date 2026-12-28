@@ -1,86 +1,57 @@
 ---
 name: make-video
-description: Make or edit videos with sound on this machine's own GPU (MiniMax H3 through `lct video`, fully local, no cloud). Use whenever the user asks to make, generate, animate, film, edit, restyle, re-dub, extend, lengthen, upscale or join a video, clip, reel, short, ad or meme, including ones starring a person, product or place from their photos. It needs only a description, a quality and a length.
+description: Generate, edit, extend, upscale or join local videos with MiniMax H3 on ComfyUI via lct video. Use for local clips with sound, dialogue, reference photos or video inputs.
 ---
 
-# Make a video
+# Make a local video
 
-You turn a request into finished video files. H3 makes picture and sound in one pass:
-dialogue with lip sync, effects and music. Each clip is 4-15 s at 24 fps. Longer
-videos are built from clips. You do the planning and prompt writing; `lct video` does the rest.
+Use `lct` from an installed tool or `uv run lct` from a checkout. H3 generates video and audio together at 24 fps. For a trim or crop, use ffmpeg directly (section 7).
 
-Run lct from any folder as `uv run --project ~/Documents/projects/llamacpp-tuner lct …`;
-it is written `lct` below. Relative file paths are relative to your folder.
+## 1. Check readiness
 
-## 0. Rules
-
-- **One GPU, one job.** Video needs ~18 GiB of the 24 GiB card. If `lct video` says
-  the GPU is busy, an LLM server holds it: ask the user before running
-  `lct down <name>`. You may be running on that server yourself.
-- **Never raise the GPU power limit**; this machine's power supply has crashed under
-  heavy GPU load. Run one job at a time; don't queue dozens of clips without asking.
-- **Know the times**, and tell the user before a long job (read section 2).
-- **Real people:** fine for parody and memes. Say the result should be labelled as AI
-  when posted (YouTube, TikTok and Instagram require it). Commercial use of H3 output
-  needs a MiniMax licence; mention it if the user is making ads.
-- At most 3 tries per shot, then show the user what you have and ask.
-- When finished, run `lct down video` to free the GPU, unless more video work follows.
-
-## 1. Readiness
-
-`lct video status` must show ComfyUI installed, the `video` profile, all model files and
-enough free VRAM. If anything is missing, the fix is
-`lct setup --backend comfyui --torch-index https://download.pytorch.org/whl/rocm7.2`
-(about 80 GB of downloads the first time; ask first).
+- Run `lct video status` and `lct ps --json`. Check ComfyUI, the `video` profile and the model files. Verify ffmpeg and ffprobe separately. Note whether a server is already running. Video starts ComfyUI automatically. The terminal UI omits video profiles.
+- Check memory on the actual GPU. The RX 7900 XTX tests needed about 18 GiB free on a single card. Status may omit memory or show a different device on mixed systems. Run one job at a time. Leave power limits unchanged. Do not stop another workload without authorization.
+- If files or the profile are missing, `lct setup --backend comfyui` installs the environment and models. Check disk space and approval for about 80 GB of first-time downloads. Use a compatible PyTorch index for the device. The tested AMD setup used `--torch-index https://download.pytorch.org/whl/rocm7.2`. Check the result with `lct video status` again.
+- Use permitted reference media. Check the model's terms and the destination's rules before commercial or public use. Never publish as part of rendering.
+- Estimate runtime before long jobs. After the last clip, use `lct down video` only if this task started the server and no one else needs it.
 
 ## 2. Turn the request into a plan
 
-**Quality**: map the user's words to `--quality`.
+Use `--quality` to set the render size. Timings below come from one RX 7900 XTX.
 
-| Quality | Size (16:9) | Use for | Time per 5 s on this GPU |
+| Quality | Size (16:9) | Use for | Time per 5 s on RX 7900 XTX |
 |---|---|---|---|
 | `draft` | 832x480 | "quick", "test", "rough", trying ideas, picking a seed | about 2.5-4 min (measured: text 2m46s cold, photo 2m16s, extend 3m41s) |
 | `standard` | 1344x768 | normal requests, social posts | about 20+ min (about 2m45s per step, 8 steps) |
 | `high` | 1344x768, upscaled to 1080p | "HD", "1080p", "best", "final", YouTube | standard + about 16 min of upscaling per 5 s |
 
-On this GPU, when the user names no quality, make `draft` and offer a `standard` render of the keeper. `edit` takes about twice as long as `make` (the source video rides along: 7.5 min for a 5 s draft). Time grows faster than length: a 15 s clip takes well over 3x a 5 s one. For a final
-video, draft first to check the idea and wording, then make the keeper at the target
-quality with the same prompt (same seed for the same look).
+If quality is unspecified, start with a draft. A five-second draft edit took about 7.5 minutes in the same tests. Tripling clip length can more than triple render time. Keep the prompt and seed for a final pass, then check the result again.
 
-**Shape**: `--aspect 16:9` (landscape, default), `9:16` (reels, shorts, TikTok),
-`1:1`, `4:3`, `3:4`.
+Use `--aspect` with `16:9` (landscape, default), `9:16` (portrait), `1:1`, `4:3` or `3:4`.
 
-**Length**:
-- 4-15 s: one clip, `--seconds` = the requested length. One clip can still hold
-  several shots with cuts (section 3).
-- Over 15 s: write a shot list of 5-12 s parts. A continuous scene (same place,
-  action carries on): make the first part, then `lct video extend` it once per part.
-  Separate scenes: `lct video make` each part with the same `--photo` files for the same
-  people, then `lct video join`. For `high`, build everything at `standard`, join,
-  then `lct video upscale` the final file once.
-- Under 4 s: make 4 s and trim with ffmpeg (section 7).
+### Length
 
-**Mode**: pick by what the user gives you.
+- For 4–15 seconds, use one clip with `--seconds`. A clip can contain cuts.
+- For longer scenes, make the first clip and use `lct video extend` to continue it. For separate scenes, make each clip with the same references and combine them with `lct video join`. For high quality, render at standard, join and upscale once.
+- For under 4 seconds, render 4 seconds and trim with ffmpeg.
+
+### Choose the mode
 
 | The user has… | Command | Prompt format |
 |---|---|---|
 | only a description | `make` | base |
 | an image to start from / end on | `make --first-frame` / `--last-frame` | base, with its first line |
 | photos of who or what must appear | `make --photo …` | full-reference |
-| a voice or music to copy | add `--audio …` | full-reference |
+| an audio reference | add `--audio …` | full-reference |
 | a video to change (dialogue, person, outfit, style, setting) | `edit SOURCE` | full-reference, `[video editing]` |
-| a video to continue | `extend SOURCE` | base (full-reference with photos) |
+| a video to continue | `extend SOURCE` | base (full-reference with photos or audio) |
 | a video to sharpen or enlarge | `upscale SOURCE` | none |
 | clips to put together | `join A B … --out X` | none |
 | a trim, speed change, crop, overlay or music swap | ffmpeg | section 7 |
 
 ## 3. Write the prompt
 
-The prompt decides the result. MiniMax's hosted service rewrites every prompt into a fixed
-structure first, and the open model expects it, so **you** write that structure. Do not pass
-the user's sentence through as it is. Write it to a file and pass `--prompt-file`.
-For the full official rules run `lct video guide` (base) and `lct video guide --ref`
-(full-reference); complete worked examples are in `references/prompt-examples.md`.
+Write the structured prompt to a file and pass `--prompt-file`. Run `lct video guide` for the base format and `lct video guide --ref` for the full-reference format. See [worked examples](references/prompt-examples.md).
 
 ### Base format (text, first/last frame, extend)
 
@@ -173,25 +144,21 @@ N/A
 
 ## 4. Commands
 
+Pick the relevant command and replace the input paths and output names.
+
 ```bash
-lct video make --prompt-file p.txt --seconds 8 --quality standard [--aspect 9:16]
-               [--photo face.jpg …] [--audio voice.wav …] [--first-frame a.png] [--last-frame b.png]
-               [--seed 7] [--out result.mp4]
-lct video edit SOURCE.mp4 --prompt-file p.txt [--quality …] [--photo …] [--audio …] [--out …]
-lct video extend SOURCE.mp4 --prompt-file p.txt --seconds 6 [--photo …] [--out …]
-lct video upscale SOURCE.mp4 [--short-side 1080|2160] [--out …]
+lct video make --prompt-file p.txt --seconds 8 --quality standard --aspect 9:16 --seed 7 --out result.mp4
+lct video edit source.mp4 --prompt-file edit.txt --photo face.jpg --out edited.mp4
+lct video extend source.mp4 --prompt-file more.txt --seconds 6 --out longer.mp4
+lct video upscale source.mp4 --short-side 1080 --out large.mp4
 lct video join a.mp4 b.mp4 c.mp4 --out final.mp4
-lct video status | lct video guide [--ref] | lct down video
 ```
 
-- The first job starts ComfyUI, which takes a minute or two. Each job prints `step N/M`, then
-  `Saved: PATH (WxH, S s)`. Pass `--out` to get the file where you want it. Every
-  result also stays in the clip library.
-- Commands run until the clip is done (many minutes). Run them in the background or with a long
-  timeout, and check on them rather than starting them again.
-- `--seed` repeats a result exactly with the same inputs. Change it to get another take.
-- `edit` uses the first 15 s of the source. `extend` takes up to 14 s of new content
-  per call. `upscale` and `join` take any length.
+- Use `--photo` and `--audio` once per reference file on make, edit or extend. For make, use `--first-frame` and `--last-frame` to anchor the motion. Upscale accepts short sides of 256–2160 pixels.
+- Allow extra startup time for the first render. Watch progress until `Saved: PATH (WxH, S s)`. With `--out`, rendered clips also stay in the library. A join writes directly to `--out`.
+- Use a long timeout and check for active work before retrying. Stop after three unsuccessful attempts per shot and report the best result.
+- `--seed` helps reproduce a take with the same inputs and setup. Change it for another take.
+- `edit` uses the first 15 s of the source. `extend` adds 4–14 s per call.
 
 ## 5. Check every result yourself
 
@@ -209,19 +176,19 @@ described action happen? Are faces and hands clean, is text spelled right, is th
 framing right? If something is wrong, make the prompt more concrete about it, try another
 seed, or add better photos. Don't just retry the same prompt.
 
-## 6. Example plan: "Sam Altman as a shopkeeper selling RAM, funny, 20 s, good quality"
+## 6. Example plan for a 20-second comedy about a shopkeeper selling RAM
 
-1. Get 2-3 clear photos of him (ask the user, or use ones they gave you).
+1. Use two clear photos of the shopkeeper supplied by the user.
 2. Plan the shots: shot A (10 s) behind a cluttered counter, pitching RAM sticks to a customer,
    with dialogue. Shot B (10 s) continues the scene: the customer asks the price, a deadpan
    reply, a reaction.
 3. Write shot A in full-reference format (`<Subject 1>` from the photos, speaker S1, punchy
    dialogue of about 20 words). Run `lct video make --prompt-file a.txt --photo …
    --seconds 10 --quality draft` and check it.
-4. Run the same prompt at `--quality standard` and keep the seed if the draft looked right.
-   Write shot B in base format, describing only what happens next, and run
-   `lct video extend shotA.mp4 --prompt-file b.txt --seconds 10 --photo …`.
-5. Check it, `lct down video`, report the path and remind the user to label it as AI.
+4. Run the same prompt at `--quality standard --out shotA.mp4` and keep the seed if the draft looked right.
+   Write shot B in full-reference format, describing only what happens next, and run
+   `lct video extend shotA.mp4 --prompt-file b.txt --seconds 10 --quality standard --photo …`.
+5. Check the joined result, release the server if appropriate and report the path.
 
 ## 7. Edits without AI (ffmpeg)
 
@@ -238,10 +205,10 @@ ffmpeg -i in.mp4 -an -c:v copy out.mp4                                          
 
 | Message | Do |
 |---|---|
-| `The GPU has … GiB free … In use by: X` | Ask the user to free the GPU (`lct down X`), or wait |
+| `The GPU has … GiB free … In use by: X` | Check the actual GPU and other workloads. Wait if another job needs it. |
 | `Missing model files` / `No 'video' profile` | Run the setup in section 1 (ask first) |
-| `… out of memory` | Use a shorter clip, `draft`, or fewer photos; `lct down video` and retry once |
+| `… out of memory` | Check free memory. Try a shorter draft if the brief allows it. |
 | `ComfyUI refused the workflow` | A file or setting is wrong: run `lct video status`, then read the message |
-| `ComfyUI exited` / `ComfyUI crashed during the job` | Read `tmp/servers/video.log` under the lct folder. On this AMD machine the `video` profile needs `--extra-args '--disable-pinned-memory --disable-smart-memory'`; if it is missing, tell the user. Then retry once |
+| `ComfyUI exited` / `ComfyUI crashed during the job` | Read the log path in the error. For ROCm compare the `video` flags in `examples/7900-xtx.toml`. Retry after fixing the cause. |
 | Speech cut off or rushed | Fewer words, or a longer clip |
 | Wrong face | Clearer front photos, describe the face in `subject_definitions`, use `fully_preserved` |

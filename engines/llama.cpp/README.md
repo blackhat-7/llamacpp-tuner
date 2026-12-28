@@ -1,12 +1,12 @@
 # llama.cpp named builds
 
-`engines/llama.cpp/build.sh NAME [--force]` recreates one build at the path its profiles use. No patches of ours.
+`engines/llama.cpp/build.sh NAME [--force]` recreates one build at the path its profiles use. For the patched Glimmer build use [muse-turbo/build.sh next](muse-turbo/README.md).
 
 | NAME | Output | Pin | Why a profile needs it |
 |---|---|---|---|
 | `b12415-vk` | `$LCT_HOME/llama.cpp-b12415-vk/llama-server` | release b12415 Ubuntu Vulkan x64 (commit `4e5116f47`, asset sha256 checked) | `embed` (CPU only) and `ornith-vk`: a fixed Vulkan build while lct's own build is missing |
 | `b12974-vk` | `$LCT_HOME/llama.cpp-b12974-vk/llama-server` | release b12974 Ubuntu Vulkan x64 (commit `72a780e6a`, asset sha256 checked) | former `qwen4-vk`: Qwen4's `qwen4exp` model code (PR #33626, from b12969); Vulkan is the one backend that sees the XTX and the 4070 together |
-| `b13467-vk` | `$LCT_HOME/llama.cpp-b13467-vk/llama-server` | release b13467 Ubuntu Vulkan x64 (commit `ef5421c58`, asset sha256 checked) | `muse-glimmer15`: DFlash2 with rejection sampling |
+| `b13467-vk` | `$LCT_HOME/llama.cpp-b13467-vk/llama-server` | release b13467 Ubuntu Vulkan x64 (commit `ef5421c58`, asset sha256 checked) | Earlier Glimmer build with DFlash2 rejection sampling |
 | `h2o` | `$LCT_HOME/llama.cpp-h2o/build-hip/bin/llama-server` | `pseudotensor/llama.cpp` `6245df86208e` (PR #30361's branch merged with master), web UI b11713 | `h2o-lightning`: H2O-Lightning-4B needs the PR's model code |
 | `valinor/build.sh` | `$LCT_HOME/llama.cpp-valinor-67541f7/llama-server` | [chaples55/valinor-llm](https://github.com/chaples55/valinor-llm) `67541f749068469c1735872298947f6ac319a379` | `mistral-nano`: native HIP expert caching and DFlash2 on the XTX |
 | `hip` | `$LCT_HOME/llama.cpp/build-hip/bin/llama-server` | `ggml-org/llama.cpp` `17197474510622` | `ornith`: HIP on the XTX |

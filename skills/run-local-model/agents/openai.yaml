@@ -1,0 +1,3 @@
+interface:
+  display_name: "Run a local model"
+  short_description: "Set up, serve and check models with lct"

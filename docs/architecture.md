@@ -10,33 +10,39 @@ never the only copy of anything we rely on.
 |---|---|---|
 | `llamacpp_tuner/` | CLI (`cli.py`), terminal UI (`tui.py`, `tui_live.py`), library modules | yes |
 | `llamacpp_tuner/backends/` | one module per engine lct runs, and the registry `BACKENDS` | yes |
-| `profiles.toml` | the profiles and stacks lct serves; paths written as `${LCT_HOME}/...` | yes |
+| `profiles.toml` | private checkout profiles and stacks | no |
+| `examples/` | portable reference profiles for specific builds | yes |
 | `engines/<engine>/` | how to rebuild an engine with our changes: pin, changes, `build.sh`, `README.md` | yes |
 | `experiments/<study>/` | research tools and studies, any method | yes, small files only |
 | `bench/` | measurement tools reused across studies | yes |
 | `docs/` | research write-ups with the measured numbers; this file | yes |
-| `skills/` | agent skills: model choice, tuning method, video | yes |
+| `skills/` | agent skills: model choice, serving, tuning, video | yes |
 | `$LCT_HOME` | downloads, engine builds and outputs, server state and logs, scratch | no |
 
 `$LCT_HOME` defaults to `tmp/` in a checkout and to `~/.cache/lct` for an installed lct.
 
 ## Profiles
 
-- A profile is a name for `lct serve` arguments; a stack is a list of profiles (`[stacks]`).
-- In a checkout, lct reads and writes `profiles.toml` at the repo root. `LCT_HOME` moves only the cache dir, so a
-  worktree can share the main checkout's `tmp/` and serve its own branch's profiles. An installed lct uses
-  `aliases.toml` in its cache dir. The format is the same.
-- `${LCT_HOME}` in a profile becomes the cache dir when lct reads it. lct writes paths under the cache dir back as
-  `${LCT_HOME}/...` (TUI edits, `lct import`, `lct setup`), so the file stays portable.
-- The profiles in git are what this machine serves. Another machine edits them; a fork keeps its own.
+`cache.py` resolves all writable locations. `LCT_PROFILES` selects one file. Defaults are the checkout’s ignored `profiles.toml` and an installed tool’s `$LCT_HOME/aliases.toml`. A checkout can share a data directory while keeping separate profiles. The managed server namespace and logs belong to the data directory.
+
+- `profiles.py` reads TOML, validates names and stack members, and expands `${LCT_HOME}` in arguments. `edit_profiles()` locks the directory across each edit and replaces the file in one operation. This protects concurrent lct writers. A text editor does not take this lock. Rewrites drop comments.
+- `lct save`, `lct up` and the TUI use the same Click parser as `lct serve`. A profile need not have its models or binaries on disk until launch. Options typed after a profile override its saved values. Repeated `--env` entries accumulate and the last value for a key wins.
+- `servers.py` launches a new session for each profile. On Linux with a working user systemd manager it also creates a separate scope. The CLI and TUI share logs and check process identity before stopping a group. Saved commands are trusted code.
+- The tracked [hardware recipes](../examples/7900-xtx.toml) are opt-in. Keep paths portable and default to loopback. Document prerequisites in the engine folder. Never commit your active file.
 
 ## Backends (Python)
 
-- `llamacpp_tuner/backends/<name>.py` runs one engine: `serve(model, options, env)` in the foreground,
-  `setup(...)` to install it, `address(line)` to find the URL in its ready log line.
-- `backends/__init__.py` lists them in `BACKENDS`. The CLI's `--backend` choices, `lct serve`, `lct setup` and the
-  server address lookup all go through it. A new engine is one module plus one registry line.
-- `messages.py` (Anthropic Messages API over an OpenAI-style server) is shared by any backend that needs it.
+For a new executable, try [the command backend](../README.md#run-another-engine) first. It runs the given argv and checks the local TCP port. The TUI shows its log and resource usage. It has no knowledge of the engine’s requests or health API.
+
+For native option mapping, installation or readiness messages, use [Strata](../llamacpp_tuner/backends/strata.py) as a small example.
+
+1. Add `llamacpp_tuner/backends/<name>.py`. Follow the [Backend protocol](../llamacpp_tuner/backends/base.py). Keep engine-specific imports lightweight so other users can still open the CLI.
+2. Implement `validate(options)` without starting processes or reading model files. Raise `UnsupportedOptionError` for incompatible flags. Call it from `serve(model, options, env)` before mapping flags. Pass an argument list to `run_process`. Keep sampling and hardware choices explicit.
+3. Implement `setup(force, cmake_args, torch_index)` and `address(line)`. The latter sees logs from other engines too. Return a URL only for a distinctive ready message and an empty string otherwise. Use `build_engine` for repository recipes.
+4. Register the module in [BACKENDS](../llamacpp_tuner/backends/__init__.py). This supplies both CLI choices and the log parser. The TUI assumes GGUF by default. Adjust `tui.profile` if your model is a directory, config or executable. Add request counters only if the engine exposes them.
+5. Test option mapping, rejected options, missing files, noisy output, readiness and stop. [The command test](../tests/test_command.py) uses a real CPU-only child. Run `uv run pytest`, `uv run ruff check .`, `uv run ruff format --check .` and `uv run pyright`.
+
+`messages.py` supplies the Anthropic Messages bridge for OpenAI-style servers. `video_cli.py` owns the video commands and uses `video.py` for workflow construction and rendering.
 
 ## Engines: the pattern
 
@@ -56,9 +62,7 @@ engines/<engine>/
 - An artifact too big for git or too slow to remake gets a recipe and a stated source. If it has neither, the
   README says so.
 
-Engines now: `strata/` (33 patches on v0.2.9, HIP engine + CUDA helper, run configs, model packs), `loom/`
-(Inkling-2-Mini package: 8-bit KV, attention kernel v2, drafter window), `llama.cpp/` (named builds the profiles
-use), `rocr/` (ROCm runtime fix). Jeeves and ComfyUI install through `lct setup --backend NAME`.
+See the [build index](../engines/README.md) for pins and supported hardware. Jeeves and ComfyUI install through `lct setup --backend NAME`.
 
 ## Making an optimization
 
@@ -66,5 +70,5 @@ use), `rocr/` (ROCm runtime fix). Jeeves and ComfyUI install through `lct setup 
    configs, try a new engine. Keep scratch in `$LCT_HOME`. Scripts worth keeping go to `experiments/<study>/`.
 2. **Measure.** Use `bench/` or your own tools. Record numbers and the method in `docs/<topic>-research.md`.
 3. **Adopt by making it reproducible.** Put the change into `engines/<engine>/` (export patches, add the kernel or
-   build step), point the profile in `profiles.toml` at the new output, and add a `DECISIONS.md` line.
+   build step), point the reference profile in `examples/` at the new output, and add a `DECISIONS.md` line.
    A change that lives only in `tmp/` or in an unpushed branch is not adopted.

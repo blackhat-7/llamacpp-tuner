@@ -1,15 +1,12 @@
 """Command-line interface for lct."""
 
-import functools
 import json
-import random
 import shlex
-import shutil
 import signal
 import sqlite3
 import subprocess
 import time
-from collections.abc import Callable
+from dataclasses import fields
 from pathlib import Path
 
 import click
@@ -17,7 +14,6 @@ import click
 from llamacpp_tuner import __version__, servers
 from llamacpp_tuner.backends import BACKENDS
 from llamacpp_tuner.backends.base import ServeOptions, UnsupportedOptionError
-from llamacpp_tuner.backends.comfyui import data_dir
 from llamacpp_tuner.cache import get_models_dir, get_profiles_path
 from llamacpp_tuner.downloader import (
     download_mmproj,
@@ -30,47 +26,21 @@ from llamacpp_tuner.logs import SOURCES
 from llamacpp_tuner.lora import adapter_base, import_lora
 from llamacpp_tuner.profiles import (
     ProfileError,
+    edit_profiles,
     expand_names,
+    load_config,
     load_profiles,
-    write_profiles,
+    validate_name,
 )
-from llamacpp_tuner.video import (
-    ASPECTS,
-    FILES,
-    GUIDE_FRAMES,
-    MAX_SECONDS,
-    MIN_SECONDS,
-    QUALITIES,
-    STEPS,
-    UPSCALE_SHORT_SIDE,
-    cancel,
-    canvas,
-    download_files,
-    frame_count,
-    h3_graph,
-    has_audio,
-    join,
-    missing_files,
-    missing_for,
-    model_path,
-    output_dir,
-    probe,
-    stage,
-    stage_tail,
-    stage_video,
-    submit,
-    upscale_graph,
-    wait,
-)
+from llamacpp_tuner.video_cli import setup_video, video
 
 BACKEND = click.option(
     "--backend",
     type=click.Choice(list(BACKENDS)),
     default="llama",
-    help="llama.cpp, Jeeves's own PyTorch server, Strata, Loom, Pyroclast, or ComfyUI for video",
+    show_default=True,
+    help="Use command to run an executable you installed.",
 )
-# The profile the Video tab and 'lct video' start; 'lct setup --backend comfyui' adds it.
-VIDEO_PROFILE = "video"
 
 
 class _ProfileGroup(click.Group):
@@ -80,9 +50,10 @@ class _ProfileGroup(click.Group):
             if (
                 len(args) > 1
                 and args[0] == "serve"
+                and not args[1].startswith("-")
                 and (saved := load_profiles().get(args[1])) is not None
             ):
-                args = ["serve", *shlex.split(saved), *args[2:]]
+                args = ["serve", *_split_profile(saved, args[1]), *args[2:]]
         except ProfileError as error:
             raise click.ClickException(str(error)) from error
         return super().parse_args(ctx, args)
@@ -90,15 +61,14 @@ class _ProfileGroup(click.Group):
     def invoke(self, ctx: click.Context) -> object:
         try:
             return super().invoke(ctx)
-        except ProfileError as error:
+        except (ProfileError, OSError) as error:
             raise click.ClickException(str(error)) from error
 
 
 @click.group(cls=_ProfileGroup)
 @click.version_option(version=__version__)
 def main() -> None:
-    """Download models and serve them with llama.cpp, Strata, Loom, Jeeves or
-    ComfyUI."""
+    """Download models and run local servers."""
 
 
 @main.command()
@@ -118,21 +88,13 @@ def setup(
     backend: str, force: bool, cmake_arg: tuple[str, ...], torch_index: str | None
 ) -> None:
     """Find or download llama-server for this GPU (--cmake-arg builds it), build
-    Strata or Loom from engines/, or install Jeeves, or ComfyUI with a 'video'
-    profile."""
+    Strata, Pyroclast or Loom from engines/, or install Jeeves or ComfyUI."""
     try:
         click.echo(BACKENDS[backend].setup(force, cmake_arg, torch_index))
         if backend == "comfyui":
-            profiles = load_profiles()
-            if VIDEO_PROFILE not in profiles:
-                data_dir().mkdir(parents=True, exist_ok=True)
-                args = [str(data_dir()), "--backend", "comfyui", "--port", "8188"]
-                write_profiles({**profiles, VIDEO_PROFILE: shlex.join(args)})
-                click.echo(f"Added profile '{VIDEO_PROFILE}' to {get_profiles_path()}")
-            if missing := missing_files():
-                click.echo(f"Downloading {len(missing)} model files…")
-                download_files(missing)
-            click.echo("Ready: lct video make 'a description'")
+            setup_video()
+    except UnsupportedOptionError as error:
+        raise click.UsageError(str(error)) from error
     except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
         raise click.ClickException(str(error)) from error
 
@@ -202,12 +164,17 @@ def pull(
 @click.option("--port", "-p", type=click.IntRange(min=1, max=65535))
 @click.option(
     "--mmproj",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    type=click.Path(path_type=Path),
     help="Explicit multimodal projector for a local model",
 )
 @click.option("--no-mmproj", is_flag=True, help="Disable multimodal support")
 @click.option("--no-mmproj-offload", is_flag=True, help="Keep the projector off GPU")
-@click.option("--extra-args", "-e", default="", help="Arguments passed to llama-server")
+@click.option(
+    "--extra-args",
+    "-e",
+    default="",
+    help="Quoted server arguments, split without a shell",
+)
 @click.option(
     "--env",
     "env",
@@ -216,7 +183,7 @@ def pull(
 )
 @click.option(
     "--server",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    type=click.Path(path_type=Path),
     help="llama-server binary to run instead of the installed one",
 )
 @click.option(
@@ -242,7 +209,7 @@ def serve(
     keep_awake: bool,
     backend: str,
 ) -> None:
-    """Run llama-server, overriding only explicitly supplied settings.
+    """Run a server, overriding only explicitly supplied settings.
 
     MODEL is a GGUF path, a downloaded repository, or a profile name.
     With --backend jeeves, --ctx is Jeeves's --max-len and --extra-args go to
@@ -251,17 +218,29 @@ def serve(
     Loom model package directory; its preset (--extra-args '--preset=NAME') sets
     context and drafting. With --backend comfyui, MODEL is ComfyUI's base
     directory (models, input, output). Pyroclast takes a GGUF target and native server flags.
+
+    With --backend command, MODEL is an executable. Supply --port for the TCP
+    readiness check. Use {host} and {port} in --extra-args to pass the address
+    to the executable. The default host is 127.0.0.1.
+
+    lct serve python --backend command --port 8000 -e '-m http.server {port} --bind {host}'
     """
-    if quant and filename:
-        raise click.UsageError("--quant and --file cannot be combined.")
-    if mmproj and no_mmproj:
-        raise click.UsageError("--mmproj and --no-mmproj cannot be combined.")
-    if bad := [item for item in env if "=" not in item]:
-        raise click.UsageError(f"--env needs NAME=VALUE, got: {', '.join(bad)}")
-    if server and backend != "llama":
-        raise click.UsageError(
-            "--server picks a llama-server binary; use it with llama.cpp."
-        )
+    options = ServeOptions(
+        quant=quant,
+        filename=filename,
+        ctx=ctx,
+        host=host,
+        port=port,
+        mmproj=mmproj,
+        no_mmproj=no_mmproj,
+        no_mmproj_offload=no_mmproj_offload,
+        extra_args=extra_args,
+        server=server,
+    )
+    _check_options(backend, env, options)
+    for flag, path in (("--server", server), ("--mmproj", mmproj)):
+        if path and not path.is_file():
+            raise click.UsageError(f"{flag} needs an existing file: {path}")
 
     environment = dict(item.split("=", 1) for item in env)
     if keep_awake:
@@ -276,23 +255,11 @@ def serve(
         except RuntimeError as error:
             click.echo(f"Warning: {error}", err=True)
 
-    options = ServeOptions(
-        quant=quant,
-        filename=filename,
-        ctx=ctx,
-        host=host,
-        port=port,
-        mmproj=mmproj,
-        no_mmproj=no_mmproj,
-        no_mmproj_offload=no_mmproj_offload,
-        extra_args=extra_args,
-        server=server,
-    )
     try:
         BACKENDS[backend].serve(model, options, environment)
     except UnsupportedOptionError as error:
         raise click.UsageError(str(error)) from error
-    except (FileNotFoundError, ValueError, RuntimeError) as error:
+    except (OSError, ValueError, RuntimeError) as error:
         raise click.ClickException(str(error)) from error
     except subprocess.CalledProcessError as error:
         raise click.ClickException(
@@ -300,10 +267,105 @@ def serve(
         ) from error
 
 
+def _check_options(backend: str, env: tuple[str, ...], options: ServeOptions) -> None:
+    if options.quant and options.filename:
+        raise click.UsageError("--quant and --file cannot be combined.")
+    if options.mmproj and options.no_mmproj:
+        raise click.UsageError("--mmproj and --no-mmproj cannot be combined.")
+    if any("=" not in item or item.startswith("=") for item in env):
+        raise click.UsageError("--env needs NAME=VALUE.")
+    if options.server and backend != "llama":
+        raise click.UsageError(
+            "--server picks a llama-server binary; use it with llama.cpp."
+        )
+
+
+def _split_profile(args: str, name: str) -> list[str]:
+    try:
+        return shlex.split(args)
+    except ValueError as error:
+        raise ProfileError(f"Invalid profile {name!r}: {error}") from error
+
+
+def parse_profile(args: str, name: str = "") -> dict:
+    """Use the same options as serve, without running it or requiring local files."""
+    tokens = _split_profile(args, name)
+    try:
+        with serve.make_context("serve", tokens, help_option_names=[]) as ctx:
+            params = ctx.params
+            options = ServeOptions(
+                **{f.name: params[f.name] for f in fields(ServeOptions)}
+            )
+            _check_options(params["backend"], params["env"], options)
+            BACKENDS[params["backend"]].validate(options)
+            shlex.split(options.extra_args)
+            return params
+    except (click.UsageError, UnsupportedOptionError, ValueError) as error:
+        raise ProfileError(f"Invalid profile {name!r}: {error}") from error
+
+
+JSON_OUTPUT = click.option("--json", "as_json", is_flag=True, help="Print JSON.")
+
+
+@main.command(name="profiles")
+@JSON_OUTPUT
+def list_profiles(as_json: bool) -> None:
+    """Show the profile file, names and stacks without exposing server arguments."""
+    profiles, stacks = load_config()
+    path = get_profiles_path()
+    if as_json:
+        click.echo(
+            json.dumps(
+                {"path": str(path), "profiles": list(profiles), "stacks": stacks}
+            )
+        )
+        return
+    click.echo(f"Profiles in {path}")
+    if not profiles:
+        click.echo("No profiles. Use 'lct save --help' to create one.")
+    for name in profiles:
+        click.echo(f"  {name}")
+    for name, members in stacks.items():
+        click.echo(f"  {name} = {', '.join(members)}")
+
+
+@main.command(context_settings={"allow_interspersed_args": False})
+@click.option("--force", "-f", is_flag=True, help="Replace an existing profile")
+@click.argument("name")
+@click.argument("args", nargs=-1, required=True, type=click.UNPROCESSED)
+def save(name: str, args: tuple[str, ...], force: bool) -> None:
+    """Save MODEL and its 'lct serve' options as NAME without starting a server.
+
+    Example: lct save chat /models/chat.gguf --port 8080
+    """
+    validate_name(name)
+    value = shlex.join(args)
+    parse_profile(value, name)
+    with edit_profiles() as profiles:
+        if name in profiles and not force:
+            raise click.ClickException(
+                f"{name} already exists. Use 'lct save --force' to replace it."
+            )
+        profiles[name] = value
+    click.echo(f"Saved {name} in {get_profiles_path()}")
+
+
 @main.command(name="models")
-def list_models() -> None:
+@JSON_OUTPUT
+def list_models(as_json: bool) -> None:
     """List locally downloaded GGUF files."""
     models = list_downloaded_models()
+    if as_json:
+        rows = [
+            {
+                "path": str(model),
+                "size_bytes": model.stat().st_size,
+                "projector": "mmproj" in model.name.lower(),
+            }
+            for model in models
+        ]
+        click.echo(json.dumps(rows))
+        return
     if not models:
         click.echo("No downloaded models.")
         return
@@ -336,7 +398,12 @@ def import_adapter(
 
     The base model's Hugging Face weights must be local: lct pull REPO --all.
     """
-    profiles = load_profiles()
+    validate_name(name)
+    if not quant or "/" in quant or "\\" in quant:
+        raise click.UsageError("Give a quantization name without a path.")
+    profiles, stacks = load_config()
+    if name in stacks:
+        raise click.UsageError(f"{name} already names a stack.")
     out = get_models_dir() / "imported" / f"{name}-{quant}.gguf"
     if not force and (name in profiles or out.exists()):
         raise click.ClickException(f"{name} already exists; --force replaces it.")
@@ -349,36 +416,58 @@ def import_adapter(
         raise click.ClickException(
             f"Exit code {error.returncode} from: {shlex.join(error.cmd)}"
         ) from error
-    write_profiles({**profiles, name: shlex.join([str(model)])})
+    with edit_profiles() as profiles:
+        if name in profiles and not force:
+            raise click.ClickException(
+                f"Saved {model}, but profile {name} already exists."
+            )
+        profiles[name] = shlex.join([str(model)])
     click.echo(f"Model: {model}\nProfile: {name} (lct serve {name})")
 
 
 @main.command()
 @click.argument("names", nargs=-1, required=True)
-def up(names: tuple[str, ...]) -> None:
+@click.option(
+    "--timeout",
+    type=click.IntRange(min=1),
+    help="Seconds to wait. Leaves servers running.",
+)
+def up(names: tuple[str, ...], timeout: int | None) -> None:
     """Start profiles or stacks in the background and wait until they listen.
 
     Servers keep running after this exits; stop them with 'lct down'.
     """
+    selected = expand_names(names)
+    for name, args in selected.items():
+        parse_profile(args, name)
     pending = {}
-    for name in expand_names(names):
-        pid = servers.running().get(name) or servers.start(name)
-        pending[name] = pid
+    active = servers.running()
+    try:
+        for name in selected:
+            pending[name] = active.get(name) or servers.start(name)
+    except RuntimeError as error:
+        raise click.ClickException(str(error)) from error
+    deadline = time.monotonic() + timeout if timeout else None
     failed = []
     try:
         while pending:
             for name, pid in list(pending.items()):
-                if address := servers.url(name):
-                    click.echo(f"{name}: {address}")
-                elif not servers.alive(pid):
+                if not servers.alive(pid):
                     failed.append(name)
                     click.echo(
                         f"{name}: exited, see {servers.log_path(name)}", err=True
                     )
+                elif address := servers.url(name):
+                    click.echo(f"{name}: {address}")
                 else:
                     continue
                 del pending[name]
-            time.sleep(0.5)
+            if pending and deadline and time.monotonic() >= deadline:
+                raise click.ClickException(
+                    f"Timed out waiting for {', '.join(pending)}. Still running. Check 'lct ps' and server logs."
+                )
+            if pending:
+                time.sleep(0.5)
     except KeyboardInterrupt:
         click.echo(f"Still loading in the background: {', '.join(pending)}")
         return
@@ -391,7 +480,11 @@ def up(names: tuple[str, ...]) -> None:
 def down(names: tuple[str, ...]) -> None:
     """Stop running profiles or stacks; with no names, stop every server."""
     active = servers.running()
-    targets = [n for n in expand_names(names) if n in active] if names else list(active)
+    # A running profile can outlive its entry in the file.
+    if all(name in active for name in names):
+        targets = list(dict.fromkeys(names)) if names else list(active)
+    else:
+        targets = [n for n in expand_names(names) if n in active]
     for name in targets:
         servers.interrupt(active[name])
     deadline = time.monotonic() + 60
@@ -399,24 +492,42 @@ def down(names: tuple[str, ...]) -> None:
         any(servers.alive(active[n]) for n in targets) and time.monotonic() < deadline
     ):
         time.sleep(0.2)
+    waiting = [name for name in targets if servers.alive(active[name])]
     for name in targets:
-        state = "still stopping" if servers.alive(active[name]) else "stopped"
-        click.echo(f"{name}: {state}")
+        if name not in waiting:
+            click.echo(f"{name}: stopped")
+    if waiting:
+        raise click.ClickException(f"Still stopping: {', '.join(waiting)}")
 
 
 @main.command()
-def ps() -> None:
+@JSON_OUTPUT
+def ps(as_json: bool) -> None:
     """List running servers with their address, RAM and VRAM."""
     active = servers.running()
-    if not active:
+    if not active and not as_json:
         click.echo("No servers running.")
+    rows = []
     for name, pid in active.items():
-        address = servers.url(name) or "loading"
+        address = servers.url(name)
         used = servers.usage(pid)
-        click.echo(
-            f"{name:<20} {address:<28} {used.ram / 1024**3:5.1f} GiB RAM"
-            f" {used.vram / 1024**3:5.1f} GiB VRAM  pid {pid}"
-        )
+        if as_json:
+            rows.append(
+                {
+                    "name": name,
+                    "pid": pid,
+                    "url": address or None,
+                    "ram_bytes": used.ram,
+                    "vram_bytes": used.vram,
+                }
+            )
+        else:
+            click.echo(
+                f"{name:<20} {address or 'loading':<28} {used.ram / 1024**3:5.1f} GiB RAM"
+                f" {used.vram / 1024**3:5.1f} GiB VRAM  pid {pid}"
+            )
+    if as_json:
+        click.echo(json.dumps(rows))
 
 
 @main.group()
@@ -436,433 +547,7 @@ def export_logs() -> None:
             click.echo(f"Skipped the rest of {name}'s logs: {error}", err=True)
 
 
-# Video: MiniMax H3 on ComfyUI, which runs as the 'video' profile.
-
-# Free VRAM needed to start ComfyUI; its int8 model is 21 GB and partly offloads.
-VIDEO_VRAM = 18 * 1024**3
-INPUT_FILE = click.Path(exists=True, dir_okay=False, path_type=Path)
-PROMPT_FILE = click.option(
-    "--prompt-file",
-    type=INPUT_FILE,
-    help="Read the prompt from a file; easier for long, multi-line prompts",
-)
-QUALITY = click.option(
-    "--quality",
-    type=click.Choice(QUALITIES),
-    default="standard",
-    show_default=True,
-    help="draft: ~480p, 4 steps, a quick preview; standard: 768p, 8 steps; "
-    "high: standard, then upscaled to 1080p",
-)
-PHOTOS = click.option(
-    "--photo",
-    "photos",
-    multiple=True,
-    type=INPUT_FILE,
-    help="Reference image of a person, object, place or style; repeat for up to 9. "
-    "The prompt calls them <Picture 1>, <Picture 2>, … in this order",
-)
-AUDIOS = click.option(
-    "--audio",
-    "audios",
-    multiple=True,
-    type=INPUT_FILE,
-    help="Reference audio, such as a voice or music to reuse; repeat for up to 3. "
-    "The prompt calls them <Audio N> after any source video's sound",
-)
-SEED = click.option(
-    "--seed", type=int, help="Seed; the same seed and inputs repeat a clip"
-)
-OUT = click.option(
-    "--out",
-    type=click.Path(dir_okay=False, path_type=Path),
-    help="Also save the result here; every result stays in the video library",
-)
-
-
-def _prompt_text(prompt: str | None, prompt_file: Path | None) -> str:
-    if bool(prompt) == bool(prompt_file):
-        raise click.UsageError(
-            "Give the prompt as text or with --prompt-file, not both."
-        )
-    text = prompt_file.read_text() if prompt_file else str(prompt)
-    if not text.strip():
-        raise click.UsageError("The prompt is empty.")
-    return text.strip()
-
-
-def _check_references(
-    photos: tuple[Path, ...], audios: tuple[Path, ...], videos: int
-) -> None:
-    # MiniMax H3's own limits for Ref2VA.
-    if (
-        len(photos) > 9
-        or len(audios) + videos > 3
-        or len(photos) + len(audios) + videos > 12
-    ):
-        raise click.UsageError(
-            "H3 takes up to 9 photos, 3 audio clips and 12 files in all."
-        )
-
-
-def _labels(
-    photos: tuple[Path, ...], source: Path | None, audios: tuple[Path, ...]
-) -> str:
-    """How the prompt refers to each input: photos, then the source video with its
-    sound labelled just before it, then the other audio."""
-    labels = [f"<Picture {i}> {p.name}" for i, p in enumerate(photos, 1)]
-    sounds = 0
-    if source:
-        if has_audio(source):
-            sounds += 1
-            labels.append(f"<Audio {sounds}> sound of {source.name}")
-        labels.append(f"<Video 1> {source.name}")
-    labels += [f"<Audio {sounds + i}> {a.name}" for i, a in enumerate(audios, 1)]
-    return ", ".join(labels)
-
-
-def video_server() -> str:
-    """The video profile's address; starts it first when it is not running."""
-    if VIDEO_PROFILE not in load_profiles():
-        raise click.ClickException(
-            f"No '{VIDEO_PROFILE}' profile. Run 'lct setup --backend comfyui' first."
-        )
-    active = servers.running()
-    if VIDEO_PROFILE in active:
-        pid = active[VIDEO_PROFILE]
-    else:
-        gpu = servers.system()
-        free = gpu.get("vram_total", 0) - gpu.get("vram_used", 0)
-        if "vram_total" in gpu and free < VIDEO_VRAM:
-            users = ", ".join(active) or "other programs"
-            raise click.ClickException(
-                f"The GPU has {free / 1024**3:.1f} GiB free; video needs about "
-                f"{VIDEO_VRAM / 1024**3:.0f} GiB. In use by: {users}. "
-                "Stop servers with 'lct down NAME'."
-            )
-        click.echo(f"Starting ComfyUI ('lct down {VIDEO_PROFILE}' stops it)…")
-        pid = servers.start(VIDEO_PROFILE)
-    while not (address := servers.url(VIDEO_PROFILE)):
-        if not servers.alive(pid):
-            raise click.ClickException(
-                f"ComfyUI exited; see {servers.log_path(VIDEO_PROFILE)}"
-            )
-        time.sleep(1)
-    return address
-
-
-def _render(graph: dict, what: str) -> Path:
-    """Run a workflow on the video server and return the clip it saved."""
-    if missing := missing_for(graph):
-        raise click.ClickException(
-            f"Missing model files ({', '.join(missing)}). "
-            "Run 'lct setup --backend comfyui' to download them."
-        )
-    started = time.monotonic()
-    url = video_server()
-    prompt_id = submit(url, graph)
-    click.echo(f"{what}…")
-    try:
-        clip = wait(
-            url,
-            prompt_id,
-            servers.log_path(VIDEO_PROFILE),
-            lambda message: click.echo(f"  {message}"),
-        )
-    except KeyboardInterrupt:
-        cancel(url, prompt_id)
-        raise click.ClickException("Stopped; ComfyUI dropped the job.") from None
-    except OSError as error:  # the server stopped answering
-        if VIDEO_PROFILE not in servers.running():
-            raise click.ClickException(
-                f"ComfyUI crashed during the job; see {servers.log_path(VIDEO_PROFILE)}"
-            ) from error
-        raise
-    minutes, seconds = divmod(round(time.monotonic() - started), 60)
-    click.echo(f"  done in {minutes}m {seconds:02d}s: {clip}")
-    return clip
-
-
-def _finish(clip: Path, quality: str, out: Path | None, seed: int) -> None:
-    """Upscale a 'high' clip, copy the result to --out and print where it is."""
-    if quality == "high":
-        clip = _render(
-            upscale_graph(stage(clip), UPSCALE_SHORT_SIDE, seed, "upscale"),
-            "Upscaling to 1080p",
-        )
-    if out:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(clip, out)
-        clip = out
-    width, height, seconds = probe(clip)
-    click.echo(f"Saved: {clip} ({width}x{height}, {seconds:.1f} s)")
-
-
-def _video_errors(command: Callable[..., None]) -> Callable[..., None]:
-    """Turn library errors into actionable messages, like every other command."""
-
-    @functools.wraps(command)
-    def wrapper(*args: object, **kwargs: object) -> None:
-        try:
-            command(*args, **kwargs)
-        except (
-            OSError,
-            RuntimeError,
-            ValueError,
-            subprocess.CalledProcessError,
-        ) as error:
-            raise click.ClickException(str(error)) from error
-
-    return wrapper
-
-
-@main.group()
-def video() -> None:
-    """Make and edit video clips with sound (MiniMax H3 on ComfyUI).
-
-    Clips are 4-15 s at 24 fps; join or extend them for longer videos.
-    The first command starts ComfyUI as the 'video' profile; 'lct down video'
-    frees the GPU afterwards.
-    """
-
-
-@video.command()
-@click.argument("prompt", required=False)
-@PROMPT_FILE
-@click.option(
-    "--seconds",
-    type=click.FloatRange(MIN_SECONDS, MAX_SECONDS),
-    default=5.0,
-    show_default=True,
-)
-@QUALITY
-@click.option(
-    "--aspect", type=click.Choice(list(ASPECTS)), default="16:9", show_default=True
-)
-@PHOTOS
-@AUDIOS
-@click.option("--first-frame", type=INPUT_FILE, help="Image the clip starts from")
-@click.option("--last-frame", type=INPUT_FILE, help="Image the clip ends on")
-@SEED
-@OUT
-@_video_errors
-def make(
-    prompt: str | None,
-    prompt_file: Path | None,
-    seconds: float,
-    quality: str,
-    aspect: str,
-    photos: tuple[Path, ...],
-    audios: tuple[Path, ...],
-    first_frame: Path | None,
-    last_frame: Path | None,
-    seed: int | None,
-    out: Path | None,
-) -> None:
-    """Make a clip with sound from a description (PROMPT).
-
-    With --photo or --audio, H3 copies who or what is in them (Ref2VA);
-    otherwise it works from the text and any first or last frame.
-    """
-    text = _prompt_text(prompt, prompt_file)
-    _check_references(photos, audios, 0)
-    seed = random.randrange(2**32) if seed is None else seed
-    if photos or audios:
-        click.echo(f"References: {_labels(photos, None, audios)}")
-    graph = h3_graph(
-        text,
-        canvas(ASPECTS[aspect], quality),
-        frame_count(seconds),
-        STEPS[quality],
-        seed,
-        "make",
-        photos=tuple(stage(p) for p in photos),
-        audios=tuple(stage(a) for a in audios),
-        first_frame=stage(first_frame) if first_frame else None,
-        last_frame=stage(last_frame) if last_frame else None,
-    )
-    _finish(
-        _render(graph, f"Making a {seconds:g} s {quality} clip, seed {seed}"),
-        quality,
-        out,
-        seed,
-    )
-
-
-@video.command()
-@click.argument("source", type=INPUT_FILE)
-@click.argument("prompt", required=False)
-@PROMPT_FILE
-@QUALITY
-@PHOTOS
-@AUDIOS
-@SEED
-@OUT
-@_video_errors
-def edit(
-    source: Path,
-    prompt: str | None,
-    prompt_file: Path | None,
-    quality: str,
-    photos: tuple[Path, ...],
-    audios: tuple[Path, ...],
-    seed: int | None,
-    out: Path | None,
-) -> None:
-    """Remake SOURCE as PROMPT says: new dialogue, a swapped person or object,
-    another style or setting. The prompt calls SOURCE <Video 1>.
-
-    Labels: photos are <Picture 1>…; SOURCE's own sound is <Audio 1> and
-    --audio files follow it. The command prints them. Only the first 15 s of
-    SOURCE are used.
-    """
-    text = _prompt_text(prompt, prompt_file)
-    _check_references(photos, audios, 1)
-    width, height, duration = probe(source)
-    seed = random.randrange(2**32) if seed is None else seed
-    click.echo(f"References: {_labels(photos, source, audios)}")
-    graph = h3_graph(
-        text,
-        canvas(width / height, quality),
-        frame_count(min(duration, MAX_SECONDS)),
-        STEPS[quality],
-        seed,
-        "edit",
-        photos=tuple(stage(p) for p in photos),
-        videos=(stage_video(source),),
-        audios=tuple(stage(a) for a in audios),
-    )
-    _finish(_render(graph, f"Editing {source.name}, seed {seed}"), quality, out, seed)
-
-
-@video.command()
-@click.argument("source", type=INPUT_FILE)
-@click.argument("prompt", required=False)
-@PROMPT_FILE
-@click.option(
-    "--seconds",
-    type=click.FloatRange(MIN_SECONDS, MAX_SECONDS - 1),
-    default=5.0,
-    show_default=True,
-    help="Length of the new part",
-)
-@QUALITY
-@PHOTOS
-@AUDIOS
-@SEED
-@OUT
-@_video_errors
-def extend(
-    source: Path,
-    prompt: str | None,
-    prompt_file: Path | None,
-    seconds: float,
-    quality: str,
-    photos: tuple[Path, ...],
-    audios: tuple[Path, ...],
-    seed: int | None,
-    out: Path | None,
-) -> None:
-    """Continue SOURCE: a new part starts from its last second, so motion and
-    sound carry on, and is joined to it. PROMPT describes only what happens next.
-
-    Pass the same --photo files as before to keep people looking the same.
-    """
-    text = _prompt_text(prompt, prompt_file)
-    _check_references(photos, audios, 0)
-    width, height, _ = probe(source)
-    seed = random.randrange(2**32) if seed is None else seed
-    if photos or audios:
-        click.echo(f"References: {_labels(photos, None, audios)}")
-    graph = h3_graph(
-        text,
-        canvas(width / height, quality),
-        frame_count(seconds + GUIDE_FRAMES / 24),
-        STEPS[quality],
-        seed,
-        "extend-part",
-        photos=tuple(stage(p) for p in photos),
-        audios=tuple(stage(a) for a in audios),
-        guide=stage_tail(source),
-    )
-    part = _render(
-        graph, f"Making the next {seconds:g} s of {source.name}, seed {seed}"
-    )
-    joined = join(
-        [source, part],
-        output_dir() / f"extend-{time.strftime('%Y%m%d-%H%M%S')}.mp4",
-        skip=GUIDE_FRAMES,
-    )
-    _finish(joined, quality, out, seed)
-
-
-@video.command()
-@click.argument("source", type=INPUT_FILE)
-@click.option(
-    "--short-side",
-    type=click.IntRange(256, 2160),
-    default=UPSCALE_SHORT_SIDE,
-    show_default=True,
-    help="Pixels on the short side: 1080 for 1080p, 2160 for 4K",
-)
-@SEED
-@OUT
-@_video_errors
-def upscale(source: Path, short_side: int, seed: int | None, out: Path | None) -> None:
-    """Enlarge SOURCE and restore its detail with SeedVR2; the sound is kept."""
-    seed = random.randrange(2**32) if seed is None else seed
-    graph = upscale_graph(stage(source), short_side, seed, "upscale")
-    _finish(
-        _render(graph, f"Upscaling {source.name} to {short_side}p"),
-        "standard",
-        out,
-        seed,
-    )
-
-
-@video.command(name="join")
-@click.argument("clips", nargs=-1, required=True, type=INPUT_FILE)
-@click.option("--out", required=True, type=click.Path(dir_okay=False, path_type=Path))
-@_video_errors
-def join_clips(clips: tuple[Path, ...], out: Path) -> None:
-    """Join CLIPS end to end with hard cuts, at the first clip's size."""
-    join(list(clips), out)
-    width, height, seconds = probe(out)
-    click.echo(f"Saved: {out} ({width}x{height}, {seconds:.1f} s)")
-
-
-@video.command()
-@click.option("--ref", is_flag=True, help="The guide for --photo, --audio and edit")
-def guide(ref: bool) -> None:
-    """Print MiniMax's official H3 prompt-writing guide."""
-    path = model_path("guide_ref" if ref else "guide")
-    if not path.is_file():
-        raise click.ClickException("Run 'lct setup --backend comfyui' to download it.")
-    click.echo(path.read_text())
-
-
-@video.command(name="status")
-def video_status() -> None:
-    """Show whether ComfyUI, its model files and the video server are ready."""
-    installed = (data_dir().parent / "venv" / "bin" / "python").is_file()
-    click.echo(f"ComfyUI    {'installed' if installed else 'not installed'}")
-    profile = VIDEO_PROFILE in load_profiles()
-    click.echo(f"Profile    {VIDEO_PROFILE if profile else 'missing'}")
-    missing = missing_files()
-    click.echo(
-        f"Models     {len(FILES) - len(missing)}/{len(FILES)} files"
-        + (f", missing: {', '.join(missing)}" if missing else "")
-    )
-    pid = servers.running().get(VIDEO_PROFILE)
-    address = servers.url(VIDEO_PROFILE) if pid else ""
-    click.echo(f"Server     {address or ('loading' if pid else 'stopped')}")
-    gpu = servers.system()
-    if "vram_total" in gpu:
-        free = (gpu["vram_total"] - gpu["vram_used"]) / 1024**3
-        click.echo(f"GPU        {free:.1f} GiB VRAM free")
-    click.echo(f"Library    {output_dir()}")
-    if not (installed and profile and not missing):
-        click.echo("Run 'lct setup --backend comfyui' to finish setting up.")
+main.add_command(video)
 
 
 @main.command()

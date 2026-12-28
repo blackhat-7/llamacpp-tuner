@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+import psutil
 import pytest
 from click.testing import CliRunner
 
@@ -279,6 +280,10 @@ def test_up_starts_a_stack_waits_and_down_stops_it(monkeypatch, tmp_path):
 
 @pytest.mark.skipif(not shutil.which("systemd-run"), reason="needs systemd")
 def test_a_server_leaves_the_callers_cgroup(monkeypatch):
+    if subprocess.run(
+        ["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL
+    ).returncode:
+        pytest.skip("needs a running user systemd manager")
     # In it, an agent host's restart or OOM stop (Paseo) would take the server down too.
     monkeypatch.setattr(
         "llamacpp_tuner.servers.LCT", [sys.executable, "-c", FAKE_SERVER]
@@ -312,11 +317,11 @@ def test_a_server_another_process_has_not_reaped_is_dead():
     try:
         assert parent.stdout
         pid = int(parent.stdout.readline())
-        stat = Path(f"/proc/{pid}/stat")
+        child = psutil.Process(pid)
         deadline = time.monotonic() + 10
-        while ") Z " not in stat.read_text() and time.monotonic() < deadline:
+        while child.status() != psutil.STATUS_ZOMBIE and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert ") Z " in stat.read_text()
+        assert child.status() == psutil.STATUS_ZOMBIE
         assert not servers.alive(pid)
     finally:
         parent.kill()
@@ -680,3 +685,46 @@ def test_strata_gets_the_file_a_symlinked_config_points_at(tmp_path):
 
     command = run_process.call_args.args[0]
     assert command[command.index("--config") + 1] == str(real)
+
+
+def test_json_reports_empty_home_and_file_sizes(tmp_path):
+    runner = CliRunner()
+    for command in ("ps", "models"):
+        assert json.loads(runner.invoke(main, [command, "--json"]).output) == []
+    path = tmp_path / "models/mmproj.gguf"
+    path.write_bytes(b"123")
+    assert json.loads(runner.invoke(main, ["models", "--json"]).output) == [
+        {"path": str(path), "size_bytes": 3, "projector": True}
+    ]
+
+
+def test_wait_timeout_keeps_loading_server_visible_and_stoppable(tmp_path):
+    write_profiles({"chat": "model.gguf"})
+    runner = CliRunner()
+    with (
+        patch.object(servers, "running", return_value={"chat": 123}),
+        patch.object(servers, "alive", return_value=True),
+        patch.object(servers, "usage", return_value=servers.Usage(0, 0, 3000, 4000)),
+        patch.object(servers, "interrupt") as stop,
+        patch("time.monotonic", side_effect=[0, 2]),
+    ):
+        result = runner.invoke(main, ["up", "chat", "--timeout", "1"])
+        assert result.exit_code != 0 and "Timed out" in result.output
+        stop.assert_not_called()
+        assert json.loads(runner.invoke(main, ["ps", "--json"]).output) == [
+            {
+                "name": "chat",
+                "pid": 123,
+                "url": None,
+                "ram_bytes": 3000,
+                "vram_bytes": 4000,
+            }
+        ]
+    (tmp_path / "aliases.toml").unlink()
+    with (
+        patch.object(servers, "running", return_value={"chat": 123}),
+        patch.object(servers, "alive", return_value=False),
+        patch.object(servers, "interrupt") as stop,
+    ):
+        assert runner.invoke(main, ["down", "chat"]).exit_code == 0
+        stop.assert_called_once_with(123)

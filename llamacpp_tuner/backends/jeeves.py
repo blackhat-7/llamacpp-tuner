@@ -80,12 +80,16 @@ def run_jeeves(args: list[str], env: dict[str, str] | None = None) -> None:
     )
 
 
-def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
-    """Run Jeeves on a model directory or a downloaded repository; --ctx is --max-len."""
+def validate(options: ServeOptions) -> None:
     if options.quant or options.filename or options.mmproj or options.no_mmproj_offload:
         raise UnsupportedOptionError(
             "Jeeves takes a whole model directory, not a file or projector."
         )
+
+
+def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
+    """Run Jeeves on a model directory or a downloaded repository; --ctx is --max-len."""
+    validate(options)
     weights = resolve_repository(model)
     args = ["--model", str(weights)]
     args += ["--drafter", str(weights / "drafter_k4.safetensors")]
@@ -105,5 +109,10 @@ def setup(force: bool, cmake_args: tuple[str, ...], torch_index: str | None) -> 
 
 def address(line: str) -> str:
     if line.startswith('{"serving": '):
-        return json.loads(line)["serving"]
+        try:
+            url = json.loads(line)["serving"]
+        except ValueError:
+            return ""
+        if isinstance(url, str):
+            return url
     return ""

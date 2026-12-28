@@ -1,7 +1,7 @@
 # Experiments
 
 Research tools and studies. Any method is fine: kernel generators, A/B drivers, sweeps, evals, one-off probes.
-Adopted results do not live here; they go to `engines/` and `profiles.toml` (`docs/architecture.md`).
+Adopted results do not live here; they go to `engines/` and `examples/` (`docs/architecture.md`).
 
 - One folder per study or tool set, with a short `README.md`: the question, how to run each tool, the env vars
   it needs, and the research doc that holds the numbers.

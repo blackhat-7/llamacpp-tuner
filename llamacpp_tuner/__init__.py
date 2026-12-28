@@ -1,3 +1,3 @@
-"""lct: download local models and serve them with llama.cpp, Strata, Loom, Jeeves or ComfyUI."""
+"""lct: download local models and manage model servers."""
 
 __version__ = "0.1.0"

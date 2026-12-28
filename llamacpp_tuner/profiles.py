@@ -4,10 +4,16 @@ Paths under the cache dir are stored as ${LCT_HOME}/..., so the file works on an
 machine and in any checkout.
 """
 
+import fcntl
 import json
+import os
 import re
 import shlex
+import tempfile
 import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 
 from llamacpp_tuner.cache import get_cache_dir, get_profiles_path
 
@@ -44,63 +50,122 @@ def _collapse(text: str) -> str:
     return re.sub(pattern, VARIABLE, text)
 
 
-def _read() -> dict:
+def validate_name(name: str) -> None:
+    """Names double as filenames, CLI arguments and TUI selection IDs."""
+    if (
+        not name.strip()
+        or not name.isprintable()
+        or name in {".", "..", "stacks"}
+        or name.startswith(("-", "stack:"))
+        or "/" in name
+        or "\\" in name
+    ):
+        raise ProfileError(f"Invalid profile or stack name: {name!r}")
+
+
+def _validate(profiles: dict, stacks: dict) -> None:
+    if not isinstance(stacks, dict):
+        raise ProfileError("Use a [stacks] table for groups of profiles.")
+    for name, value in profiles.items():
+        validate_name(name)
+        if not isinstance(value, str) or not value.strip():
+            raise ProfileError(f"Profile '{name}' needs a string of serve arguments.")
+    for name, members in stacks.items():
+        validate_name(name)
+        if name in profiles:
+            raise ProfileError(f"'{name}' names both a stack and a profile.")
+        if not isinstance(members, list) or not members:
+            raise ProfileError(
+                f"Stack '{name}' needs a nonempty list of profile names."
+            )
+        for member in members:
+            if not isinstance(member, str) or member not in profiles:
+                raise ProfileError(f"Unknown profile or stack: {member} (in '{name}')")
+
+
+def _read() -> tuple[dict[str, str], dict[str, list[str]]]:
     path = get_profiles_path()
-    if not path.is_file():
-        return {}
     try:
-        return tomllib.loads(path.read_text())
-    except tomllib.TOMLDecodeError as error:
+        with path.open("rb") as file:
+            profiles = tomllib.load(file)
+        stacks = profiles.pop("stacks", {})
+        _validate(profiles, stacks)
+        return profiles, stacks
+    except FileNotFoundError:
+        return {}, {}
+    except (OSError, ValueError, ProfileError) as error:
         raise ProfileError(f"Invalid {path}: {error}") from error
 
 
+def load_config() -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Load both sections from the same version of the file."""
+    profiles, stacks = _read()
+    return {name: _expand(value) for name, value in profiles.items()}, stacks
+
+
 def load_profiles() -> dict[str, str]:
-    """Read the profiles, each mapping a name to 'serve' arguments."""
-    profiles = _read()
-    profiles.pop("stacks", None)
-    for name, value in profiles.items():
-        if not isinstance(value, str):
-            raise ProfileError(
-                f"Alias '{name}' in {get_profiles_path()} must be a string of serve arguments."
-            )
-    return {name: _expand(value) for name, value in profiles.items()}
+    return load_config()[0]
 
 
 def load_stacks() -> dict[str, list[str]]:
-    """Read the [stacks] table: a name for a set of profiles started together."""
-    stacks = _read().get("stacks", {})
-    for name, members in stacks.items():
-        if not (isinstance(members, list) and all(isinstance(m, str) for m in members)):
-            raise ProfileError(
-                f"Stack '{name}' in {get_profiles_path()} must be a list of profile names."
-            )
-    return stacks
+    return _read()[1]
+
+
+@contextmanager
+def edit_profiles() -> Iterator[dict[str, str]]:
+    """Serialize read-modify-write across concurrent CLI and TUI sessions."""
+    try:
+        directory = get_profiles_path().resolve().parent
+        directory.mkdir(parents=True, exist_ok=True)
+        # The file itself is replaced on save. Its directory stays in place.
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            original = load_profiles()
+            profiles = original.copy()
+            yield profiles
+            if profiles != original:
+                write_profiles(profiles)
+        finally:
+            os.close(fd)
+    except OSError as error:
+        raise ProfileError(f"Cannot edit {get_profiles_path()}: {error}") from error
 
 
 def write_profiles(profiles: dict[str, str]) -> None:
-    """Replace every profile, keeping stacks. Rewriting the file drops its comments."""
+    """Replace every profile, keeping stacks. Rewriting drops comments."""
     stacks = load_stacks()
+    _validate(profiles, stacks)
     lines = [
-        f"{json.dumps(key)} = {json.dumps(_collapse(value))}\n"
+        f"{json.dumps(key, ensure_ascii=False)} = {json.dumps(_collapse(value), ensure_ascii=False)}\n"
         for key, value in profiles.items()
     ]
     if stacks:
         lines.append("\n[stacks]\n")
         lines += [
-            f"{json.dumps(key)} = {json.dumps(members)}\n"
+            f"{json.dumps(key, ensure_ascii=False)} = {json.dumps(members, ensure_ascii=False)}\n"
             for key, members in stacks.items()
         ]
-    get_profiles_path().write_text("".join(lines))
+    try:
+        path = get_profiles_path().resolve()
+        path.parent.mkdir(exist_ok=True, parents=True)
+        # Readers, including detached servers, must never see a partial file.
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            staged = Path(tmp) / "profiles.toml"
+            staged.touch(mode=0o600)
+            staged.write_text("".join(lines), encoding="utf-8")
+            staged.replace(path)
+    except OSError as error:
+        raise ProfileError(f"Cannot save {get_profiles_path()}: {error}") from error
 
 
-def expand_names(names: tuple[str, ...]) -> list[str]:
-    """Turn stack and profile names into profile names, in order, without repeats."""
-    profiles, stacks = load_profiles(), load_stacks()
-    found: list[str] = []
+def expand_names(names: tuple[str, ...]) -> dict[str, str]:
+    """Select profiles by name or stack, in order, without repeats."""
+    profiles, stacks = load_config()
+    found = {}
     for name in names:
         for profile in stacks.get(name, [name]):
             if profile not in profiles:
                 raise ProfileError(f"Unknown profile or stack: {profile}")
-            if profile not in found:
-                found.append(profile)
+            found[profile] = profiles[profile]
     return found

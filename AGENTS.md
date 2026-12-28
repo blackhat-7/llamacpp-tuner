@@ -3,33 +3,35 @@
 **Every session, read these four files first, in order. They are short on purpose.**
 `AGENTS.md` (this file) · `PROGRESS.md` (where things stand) · `PLAN.md` (what to do next) · `DECISIONS.md` (why things are the way they are).
 
+For setup and serving requests, use `skills/run-local-model/SKILL.md`. The development routine below applies to repo changes.
+
 ## What this is
 
 `lct` runs big open models fast on local hardware, mainly for coding agents. The repo holds the engine work behind it
 (patches, our kernels, model packs, drafters, run configs) and the research behind each change. The Python CLI does
 six things:
 
-1. set up engines: llama.cpp, Strata, Loom, Jeeves, ComfyUI (`llamacpp_tuner/backends/`, one module each)
+1. run llama.cpp, Strata, Loom, Jeeves, Pyroclast, ComfyUI or a custom command (`llamacpp_tuner/backends/`, one module each)
 2. download an exact GGUF quantization and optional projector, or import a fine-tuned LoRA (`lct import`)
 3. start a server with explicit pass-through arguments, directly or from a saved profile; `lct up/down/ps` run several detached at once (stacks)
-4. list downloaded GGUF files
+4. list profiles, servers and downloaded GGUF files with optional JSON
 5. make and edit video clips with MiniMax H3 on ComfyUI (`lct video`; ComfyUI runs as the `video` profile)
 6. manage profiles and stacks and monitor live requests in a terminal UI (`lct tui`)
 
 The repo also rebuilds every engine change we serve. Layout and the optimization workflow: `docs/architecture.md`.
 
-- `profiles.toml`: the profiles and stacks this machine serves, paths as `${LCT_HOME}/...`.
+- `profiles.toml`: ignored private config. `lct profiles --json` shows the active file. Track portable recipes in `examples/`.
 - `engines/<engine>/`: pin, patches or kernels, `build.sh`, README. `experiments/`: research tools, any method.
 - `tmp/` (`$LCT_HOME`): downloads, builds, logs, scratch. Never the only copy of something a profile needs.
 
-Model recommendations and tuning methodology belong in `skills/`, not Python heuristics.
+Keep model recommendations and tuning methodology in `skills/`.
 
 ## Commands
 
 ```bash
 uv run pytest          # tests
 uv run ruff check .    # lint
-uv run ruff format .   # format
+uv run ruff format --check .  # format check
 uv run pyright         # types
 uv run lct tui         # the terminal UI
 ```
@@ -58,7 +60,7 @@ uv run lct tui         # the terminal UI
 - Do not add dependencies unless the standard library or an existing dependency cannot do the job.
 - **Never run long GPU benchmarks unprompted.** The host has crashed under sustained load. Short model loads are fine.
 - Never weaken a test, type or check to get green.
-- **Adopt = reproducible.** A change is adopted only when `engines/` rebuilds it and `profiles.toml` points at it, with a `DECISIONS.md` line. Experiment any way you like first.
+- **Adopt = reproducible.** A change is adopted only when `engines/` rebuilds it and a profile in `examples/` points at it, with a `DECISIONS.md` line. Experiment any way you like first.
 - **Never trade quality for speed.** A speedup must give the same tokens or differ only by rounding (summation order, GPU vs CPU math). No skipped or deferred experts, lower-precision weights, activations or KV, thinking caps or relaxed drafting. Quote speed at temperature 1, what clients get; greedy runs are only for exactness checks. A lossy setting needs the user's OK and a `DECISIONS.md` line.
 
 ## Writing rules

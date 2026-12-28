@@ -1,5 +1,7 @@
 """Tests for profiles: ${LCT_HOME} in the file, the cache dir in memory."""
 
+import json
+import shlex
 from pathlib import Path
 from unittest.mock import patch
 
@@ -103,3 +105,111 @@ def test_a_cache_dir_that_needs_quoting_is_refused_for_lct_home(tmp_path, monkey
     # Such a path is never written back as ${LCT_HOME}, so it stays readable.
     write_profiles({"b": f"'{home}/m.gguf'"})
     assert "${LCT_HOME}" not in (home / "aliases.toml").read_text()
+
+
+def test_save_uses_private_file_and_preserves_stack_and_quoted_args(
+    monkeypatch, tmp_path
+):
+    path = tmp_path / "my settings" / "profiles.toml"
+    monkeypatch.setenv("LCT_PROFILES", str(path))
+    model = tmp_path / "models" / "two words.gguf"
+    runner = CliRunner()
+    args = [str(model), "--env", "TOKEN=private value", "-e", '--alias "two words"']
+    result = runner.invoke(main, ["save", "chat", *args])
+    assert result.exit_code == 0, result.output
+    assert path.stat().st_mode & 0o077 == 0
+    assert shlex.split(load_profiles()["chat"]) == args
+    path.write_text(path.read_text() + '[stacks]\nlocal = ["chat"]\n')
+    result = runner.invoke(main, ["profiles", "--json"])
+    assert json.loads(result.output) == {
+        "path": str(path),
+        "profiles": ["chat"],
+        "stacks": {"local": ["chat"]},
+    }
+    assert "private value" not in runner.invoke(main, ["profiles"]).output
+    assert runner.invoke(main, ["save", "chat", "other"]).exit_code != 0
+    assert shlex.split(load_profiles()["chat"]) == args
+    result = runner.invoke(main, ["save", "--force", "chat", "other.gguf"])
+    assert result.exit_code == 0, result.output
+    assert load_stacks() == {"local": ["chat"]}
+    assert load_profiles() == {"chat": "other.gguf"}
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["../other", "model"],
+        ["stacks", "model"],
+        ["chat", "model", "--ctx", "0"],
+        ["chat", "model", "--env", "=broken"],
+        ["chat", "program", "--backend", "command"],
+        ["chat", "model", "--file", "x.gguf", "-q", "Q6"],
+        ["chat", "model", "-e", "'oops"],
+        ["chat", "model", "--help"],
+    ],
+)
+def test_invalid_save_keeps_existing_file(tmp_path, args):
+    write_profiles({"chat": "old.gguf"})
+    path = tmp_path / "aliases.toml"
+    before = path.read_bytes()
+    result = CliRunner().invoke(main, ["save", "--force", *args])
+    assert result.exit_code != 0 and "Error:" in result.output
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "stacks = 1",
+        'bad = "a --unknown"',
+        'bad = "a \'oops"',
+        '"../bad" = "b"',
+        '[stacks]\na = ["a"]',
+        "[stacks]\ns = []",
+        '[stacks]\ns = ["missing"]',
+    ],
+)
+def test_malformed_stack_fails_before_start(tmp_path, bad):
+    path = tmp_path / "aliases.toml"
+    path.write_text('a = "one.gguf"\n' + bad + "\n")
+    with patch("llamacpp_tuner.servers.start") as start:
+        names = ["a", "bad"] if bad.startswith("bad") else ["a"]
+        result = CliRunner().invoke(main, ["up", *names])
+        assert result.exit_code != 0 and "Error:" in result.output
+        start.assert_not_called()
+
+
+def test_reference_profiles_are_valid_and_local(monkeypatch):
+    from llamacpp_tuner.cli import parse_profile
+
+    path = Path(__file__).parents[1] / "examples" / "7900-xtx.toml"
+    monkeypatch.setenv("LCT_PROFILES", str(path))
+    profiles = load_profiles()
+    assert profiles and load_stacks()
+    for name, args in profiles.items():
+        assert parse_profile(args, name)["host"] in (None, "127.0.0.1")
+
+
+def test_failed_save_does_not_truncate_file():
+    write_profiles({"original": "model.gguf"})
+    with (
+        patch("pathlib.Path.replace", side_effect=PermissionError("read only")),
+        pytest.raises(ProfileError, match="read only"),
+    ):
+        write_profiles({"new": "other.gguf"})
+    assert load_profiles() == {"original": "model.gguf"}
+
+
+def test_concurrent_edits_keep_every_profile():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from llamacpp_tuner.profiles import edit_profiles
+
+    def add(name):
+        with edit_profiles() as profiles:
+            profiles[name] = "model.gguf"
+
+    names = [f"agent-{i}" for i in range(16)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(add, names))
+    assert set(load_profiles()) == set(names)

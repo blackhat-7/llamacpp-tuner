@@ -13,7 +13,7 @@ def get_checkout_dir() -> Path | None:
 
 def get_cache_dir() -> Path:
     if home := os.environ.get("LCT_HOME"):
-        return Path(home).expanduser()
+        return Path(home).expanduser().absolute()
     if checkout := get_checkout_dir():
         return checkout / "tmp"
     base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
@@ -21,9 +21,9 @@ def get_cache_dir() -> Path:
 
 
 def get_profiles_path() -> Path:
-    """A checkout's profiles.toml, kept in git; aliases.toml in the cache dir for
-    an installed lct. LCT_HOME moves only the cache dir, so a worktree can share
-    the main checkout's downloads and still serve its own branch's profiles."""
+    """Each checkout owns its profiles even when it shares a model cache."""
+    if path := os.environ.get("LCT_PROFILES"):
+        return Path(path).expanduser().absolute()
     if checkout := get_checkout_dir():
         return checkout / "profiles.toml"
     return get_cache_dir() / "aliases.toml"

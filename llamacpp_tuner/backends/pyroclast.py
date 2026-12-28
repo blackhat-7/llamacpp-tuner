@@ -16,7 +16,7 @@ from llamacpp_tuner.cache import get_cache_dir
 from llamacpp_tuner.downloader import resolve_model
 
 
-def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
+def validate(options: ServeOptions) -> str:
     if options.no_mmproj_offload:
         raise UnsupportedOptionError(
             "Pyroclast does not support CPU projector offload."
@@ -31,6 +31,11 @@ def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
         raise UnsupportedOptionError(
             "Pyroclast needs a specific IPv4 address for --host."
         ) from error
+    return host
+
+
+def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
+    host = validate(options)
     cache = get_cache_dir()
     binary = cache / "pyroclast" / "pyroclast"
     if not binary.is_file():

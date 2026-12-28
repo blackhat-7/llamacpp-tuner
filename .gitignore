@@ -24,6 +24,7 @@ wheels/
 .venv/
 
 # Project
+/profiles.toml
 tmp/
 *.log
 

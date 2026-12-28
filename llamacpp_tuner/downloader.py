@@ -35,11 +35,15 @@ def _repo_files(repo_id: str) -> list[str]:
     return list_repo_files(repo_id)
 
 
+def _ggufs(root: Path) -> list[Path]:
+    return sorted(path for path in root.rglob("*.[gG][gG][uU][fF]") if path.is_file())
+
+
 def _local_repo_files(repo_id: str) -> list[str]:
     repo_dir = _repository_dir(repo_id)
     if not repo_dir.exists():
         return []
-    return [path.relative_to(repo_dir).as_posix() for path in repo_dir.rglob("*.gguf")]
+    return [path.relative_to(repo_dir).as_posix() for path in _ggufs(repo_dir)]
 
 
 def _shard_info(filename: str) -> tuple[str, str, int, int] | None:
@@ -54,7 +58,7 @@ def _shard_info(filename: str) -> tuple[str, str, int, int] | None:
 def _without_shard(filename: str) -> str:
     name = PurePosixPath(filename).name
     match = _SHARD_RE.match(name)
-    return match.group(1) if match else name.removesuffix(".gguf")
+    return match.group(1) if match else PurePosixPath(name).stem
 
 
 def _matches_quant(filename: str, quant: str) -> bool:
@@ -244,7 +248,7 @@ def resolve_model(
         if path := get_model_path(model, quant=quant, filename=filename):
             return path
     elif model.lower().endswith(".gguf") and supplied.parent == Path("."):
-        matches = list(get_models_dir().rglob(supplied.name))
+        matches = [path for path in list_downloaded_models() if path.name == model]
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
@@ -283,4 +287,4 @@ def resolve_repository(model: str) -> Path:
 
 def list_downloaded_models() -> list[Path]:
     # is_file() follows links, so a link to a deleted shard is left out, not listed.
-    return sorted(path for path in get_models_dir().rglob("*.gguf") if path.is_file())
+    return _ggufs(get_models_dir())

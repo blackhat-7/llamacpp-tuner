@@ -812,3 +812,41 @@ def test_wide_overview_can_collapse_without_changing_the_target(workspace):
             assert app.selected_profile() == "other"
 
     asyncio.run(run())
+
+
+def test_duplicate_names_and_backend_survive_model_change(tmp_path):
+    for owner in ("one", "two"):
+        folder = tmp_path / "models" / owner
+        folder.mkdir(parents=True)
+        (folder / "m.gguf").touch()
+    write_profiles({"chat": "one --file m.gguf --backend pyroclast --port 8081"})
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test():
+            assert list(app.models) == ["one/m.gguf", "two/m.gguf"]
+            assert app.profiles["chat"]["model"] == "one/m.gguf"
+            assert app.save_setting("model", "two/m.gguf")
+            assert app.profiles["chat"]["model"] == "two/m.gguf"
+            assert (
+                load_profiles()["chat"]
+                == f"{tmp_path}/models/two/m.gguf --backend pyroclast --port 8081"
+            )
+
+    asyncio.run(run())
+
+
+def test_broken_profile_does_not_hide_valid_neighbor(workspace):
+    write_profiles({"bad": "broken --unknown", "good": str(workspace)})
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test():
+            assert app.selected_profile() == "good"
+            assert not app.save_setting("port", "65536")
+            assert load_profiles() == {
+                "bad": "broken --unknown",
+                "good": str(workspace),
+            }
+
+    asyncio.run(run())

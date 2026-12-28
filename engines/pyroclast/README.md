@@ -2,17 +2,20 @@
 
 Builds [Pyroclast 0.6.1](https://github.com/AlienTekOrigin/Pyroclast/tree/ffb1d4a937e7e0537803e3d708c643973bdd7668) with ROCm 10.2 and Rust 1.99.1 for `gfx1100`. Its license permits noncommercial use. The source patch retains the upstream license.
 
+From the repo root, check `uv run lct ps` and make sure port 6868 and the GPU are free. Review the [reference profiles](../../examples/7900-xtx.toml) before use. The model and draft are separate downloads.
+
 ```bash
-lct setup --backend pyroclast
-lct down muse-glimmer15
-lct up mistral-nano-pyroclast
+uv run lct setup --backend pyroclast
+uv run lct pull loom-fun/NemoChonk-Nano-95B-A7B-Preview-GGUF --file NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf --no-mmproj
+uv run lct pull unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF --file mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --no-mmproj
+LCT_PROFILES=examples/7900-xtx.toml uv run lct up mistral-nano-pyroclast
 ```
 
-The profile serves the same Nano alias on `127.0.0.1:6868` and the PC's Tailscale IP `100.64.0.1:6868`. The patch keeps the browser origin check and accepts requests with the configured host. Requests can set `reasoning_effort` to `max`, including in llama.cpp-style `chat_template_kwargs`. Default Nano sampling follows Mistral's temperature 1, top-p 1 and min-p .005. Default reasoning effort is high.
+The reference profile listens on `127.0.0.1:6868`. To enable an additional listener, set `--host` to a specific local IPv4 address in your own profile. The patch keeps the browser origin check and accepts requests with the configured host. Requests can set `reasoning_effort` to `max`, including in llama.cpp-style `chat_template_kwargs`. Default Nano sampling follows Mistral's temperature 1, top-p 1 and min-p .005. Default reasoning effort is high.
 
 The target is the existing `loom-fun/NemoChonk-Nano-95B-A7B-Preview-GGUF` MXFP4_MOE file with native MXFP4 experts and Q8_0 dense weights. The draft is Unsloth's `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`, stored alongside other downloads under `$LCT_HOME/models/unsloth%2FNemoChonk-Nano-95B-A7B-Preview-GGUF`. The profile uses F16 KV, 262K context, one active slot, a 20 GiB parked-chat cache and text-only input. The two Nano profiles and Glimmer share a GPU and port.
 
-To return to Glimmer, run `lct down mistral-nano-pyroclast` and `lct up muse-glimmer15`. `mistral-nano` retains the Valinor engine. The 262,144-token limit applies to each chat. Concurrent requests wait in the server queue while one chat uses the GPU.
+Stop the server with `uv run lct down mistral-nano-pyroclast` before starting Glimmer. `mistral-nano` retains the Valinor engine. The 262,144-token limit applies to each chat. Concurrent requests wait in the server queue while one chat uses the GPU.
 Check `curl -s http://127.0.0.1:6868/stats` for `active`, `decoding` and `queued`.
 
 The first load on the XTX took 30 s. Chat, streaming, tool follow-up, context metadata and max effort passed. `same --at 128 --n 32` gave 32/32 identical tokens with and without drafts at temperatures 0, 0.7 and 1. Logs for the first Pyroclast smoke test are in `$LCT_HOME/pyroclast/` and the profile log in `$LCT_HOME/servers/`.

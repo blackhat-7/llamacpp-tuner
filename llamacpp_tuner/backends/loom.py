@@ -156,12 +156,16 @@ def run_loom(
     run_process(command, env=env, cwd=package.parent)
 
 
-def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
-    """Run Loom for a model package; MODEL is the package directory."""
+def validate(options: ServeOptions) -> None:
     if options.picks_gguf:
         raise UnsupportedOptionError(
             "Loom's model, context and drafter are set in its package preset."
         )
+
+
+def serve(model: str, options: ServeOptions, env: dict[str, str]) -> None:
+    """Run Loom for a model package; MODEL is the package directory."""
+    validate(options)
     run_loom(
         Path(model).expanduser(),
         shlex.split(options.extra_args),

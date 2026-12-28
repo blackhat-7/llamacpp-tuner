@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Make lct portable for users and agents.** Separate machine recipes from private profiles, validate config, expose CLI discovery, support external engines and portable process tracking, refresh skills and docs. Verify a fresh wheel, local stack lifecycle, failure paths and all checks.
+
 - [x] **Give LCT a visual generation overview.** Verified throughput history, prompt reuse and Space in the terminal and tests.
 
 - [x] **Refine TUI contrast.** Compared three palettes and verified terminal background handling in 256-color mode.
