@@ -8,6 +8,7 @@ from llamacpp_tuner.live import Live
 from llamacpp_tuner.tui_live import (
     Pulse,
     lanes_view,
+    prompt_reuse,
     recent_view,
     request_summary,
     serve_activity,
@@ -129,3 +130,66 @@ def test_stats_outage_clears_live_values_and_resets_sample_baseline() -> None:
     live.pyroclast("nano", {"decoding": True, "tokens_total": 400})
     assert live.active[0].rate == 0
     assert not live.monitors["nano"].stats_unavailable
+
+
+def test_prompt_reuse_uses_last_completed_pyroclast_counts_and_read_time() -> None:
+    live = Live()
+    live.feed(
+        "nano",
+        "18:16:06Z read 120 of 1000 tokens in 0.50 s (conversation restored) | "
+        "wrote 20 at 10 tok/s, 1.00 per pass, 85% of experts in VRAM | stop",
+    )
+    live.pyroclast(
+        "nano",
+        {
+            "agents": [
+                {
+                    "slot": 0,
+                    "state": "reading",
+                    "prompt": 5500,
+                    "read": 900,
+                    "written": 0,
+                }
+            ]
+        },
+    )
+    view = prompt_reuse(live, 108)
+    assert view
+    title, bar = view.plain.splitlines()
+    assert "1,000 tokens" in title and "nano" in title and "240 t/s" in title
+    assert "Reused  880  88.0%" in bar and "Fresh  120  12.0%" in bar
+    assert len(bar) == 108
+    assert bar.count("⣿") == round((bar.count("⣿") + bar.count("⣶")) * 0.88)
+
+
+def test_prompt_reuse_skips_unavailable_metrics_and_queued_read_time() -> None:
+    live = Live()
+    live.feed("chat", "[strata] done: 10 tokens in 1 s (10 tok/s) (stop, cancel=False)")
+    assert prompt_reuse(live, 120) is None
+    for read, total in [(0, 0), (10, 5), (1, 100000)]:
+        live.feed(
+            "nano",
+            f"18:16:06Z [0] read {read} of {total} tokens in 0.50 s | "
+            "wrote 20 at 10 tok/s, 1.00 per pass, 85% of experts in VRAM | stop",
+        )
+        view = prompt_reuse(live, 120)
+        if total <= 5:
+            assert view is None
+        else:
+            assert view and "t/s" not in view.plain
+            assert ">99.9%" in view.plain and "<0.1%" in view.plain
+
+
+def test_overview_distinguishes_near_complete_reuse_from_full_reuse() -> None:
+    live = Live()
+    for i in range(4):
+        live.feed(
+            "nano",
+            f"18:16:06Z read 10 of 29700 tokens in 0.09 s | wrote 20 at {120 + i} tok/s, 1.00 per pass, 93% of experts in VRAM | stop",
+        )
+    view = serve_activity(
+        live, {"nano": "http://localhost:9"}, {"nano": 11}, 110, True, {}, chart=True
+    )
+    assert ">99%" in view.plain and "100%" not in view.plain
+    assert "93%" in view.plain and "Last 4 replies" in view.plain
+    assert max(map(len, view.plain.splitlines())) <= 110

@@ -5,6 +5,8 @@ Each line carries its own done-check. A task too big for one session gets split 
 
 ## Now
 
+- [x] **Give LCT a visual generation overview.** Verified throughput history, prompt reuse and Space in the terminal and tests.
+
 - [x] **Refine TUI contrast.** Compared three palettes and verified terminal background handling in 256-color mode.
 
 - [x] **Prioritize running sessions and expose queue, prompt and completion metrics.** Verified host and simulated layouts, plus stats outages and recovery.

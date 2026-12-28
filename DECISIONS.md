@@ -397,3 +397,7 @@ Pyroclast's multi-slot read timer includes queue time. Only show read speed for 
 
 ## 2026-12-28 — Reserve color for readings and state
 The user disliked the Sumi rendering. Noir keeps the terminal background, uses neutral titles, and gives telemetry and server state different colors. The replacement palette is a design choice pending feedback.
+
+## 2026-12-28 — Let the chart follow the server named above it
+Serve plots completed replies from the busiest server, so history stays useful when idle. Space gives that room back to the library. Live tracks seconds across servers.
+Only completed Pyroclast logs report fresh tokens as `read`. The in-flight counter includes cached tokens. A restored conversation uses the same final counters.

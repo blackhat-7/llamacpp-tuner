@@ -1,5 +1,6 @@
 """Live request dashboard for the terminal UI."""
 
+import math
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -15,9 +16,9 @@ from llamacpp_tuner.live import Live, Request
 
 # Keep text neutral and distinguish telemetry from status on the terminal background.
 INFO = "#a4c3ed"
-ACCENT, GOOD = "#e4e8ef", "#80cfad"
+ACCENT, GOOD = "#cefc72", "#7de6c3"
 MUTED, SOFT, EDGE = "#9c9fa5", "#f1f1f3", "#48484b"
-NUMBER, MEDIA, WARN, BAD = "#d9a385", "#bbc3d2", "#efba74", "#e68a7d"
+NUMBER, MEDIA, WARN, BAD = "#d9a385", "#b19bff", "#efba74", "#e68a7d"
 
 LIVE_CSS = """
 #tiles, #live-bottom { height: auto; }
@@ -27,7 +28,7 @@ LIVE_CSS = """
     border-top: blank $edge; border-title-color: $foreground; border-title-style: bold;
 }
 #recent { width: 3fr; }
-#latency { height: auto; padding: 0 1; margin-top: 1; }
+#reuse, #latency { height: auto; padding: 0 1; margin-top: 1; }
 #live-page.-compact #latency { margin-top: 0; }
 #tools { width: 1fr; margin-left: 1; }
 .-wide #tiles { border: round $edge; padding: 0 1; }
@@ -58,6 +59,7 @@ def live_page() -> VerticalScroll:
             ),
             id="tiles",
         ),
+        Static(id="reuse"),
         section("lanes", "Server slots"),
         section("pulse", "Generation · 1 second per column"),
         section("pool", "Context & saved chats"),
@@ -81,6 +83,15 @@ def draw_live(page: VerticalScroll, live: Live) -> None:
     page.set_class(waiting, "-waiting")
     page.set_class(compact_layout, "-compact")
     page.set_class(page.size.width < 100, "-narrow")
+    reuse = page.query_one("#reuse", Static)
+    breakdown = (
+        prompt_reuse(live, page.scrollable_content_region.width - 2)
+        if page.screen.has_class("-wide")
+        else None
+    )
+    reuse.display = breakdown is not None
+    if breakdown:
+        reuse.update(breakdown)
     pool = page.query_one("#pool", Static)
     pool.display = bool(live.pools)
     if live.pools:
@@ -247,9 +258,9 @@ def lanes_view(live: Live, now: float, width: int) -> RenderableType:
 # Distinct strokes keep the slot timeline readable without relying on colour.
 PHASE_MARKS = {
     "waiting": ("╌", WARN),
-    "prompt": ("┄", ACCENT),
+    "prompt": ("┄", INFO),
     "thinking": ("─", SOFT),
-    "tool": ("═", ACCENT),
+    "tool": ("═", MEDIA),
     "answering": ("━", GOOD),
     "busy": ("┈", MUTED),
 }
@@ -314,12 +325,20 @@ class Pulse:
                     if row == self.height - 1
                     else ""
                 )
-                yield Text.assemble(
+                line = Text.assemble(
                     (axis.rjust(label - 2), MUTED),
                     (" ┤" if axis else " │", EDGE),
-                    (dots.rjust(width), INFO),
+                    " " * (width - len(dots)),
                     no_wrap=True,
                 )
+                for ch, rate in zip(dots, speed, strict=True):
+                    if ch != " ":
+                        line.append(ch, style=ACCENT)
+                    elif rate / top > 1 - row / self.height:
+                        line.append("⡱", style="#555f38" if row < 3 else "#3d422c")
+                    else:
+                        line.append(" ")
+                yield line
         seen = set()
         for monitor in self.live.serving:
             for lane in range(monitor.lanes):
@@ -379,6 +398,54 @@ def elapsed_seconds(live: Live, request: Request) -> float:
     ):
         return 0
     return request.seconds
+
+
+def prompt_reuse(live: Live, width: int) -> Text | None:
+    """Only Pyroclast summaries distinguish newly read tokens from the full prompt."""
+    last = max(
+        (m.done[-1] for m in live.serving if m.backend == "pyroclast" and m.done),
+        key=lambda request: request.order,
+        default=None,
+    )
+    if not last or not last.prompt or last.read > last.prompt:
+        return None
+
+    def percent(count: int) -> str:
+        share = count / last.prompt
+        if 0 < share < 0.001:
+            return "<0.1%"
+        if 0.999 < share < 1:
+            return ">99.9%"
+        return f"{share:.1%}"
+
+    # Only completed logs use "read" to mean fresh tokens. Live slot progress
+    # also counts the prefix that was already cached.
+    cached = last.prompt - last.read
+    reused = Text(f"Reused  {cached:,}  {percent(cached)}   ", style=NUMBER)
+    fresh = Text(f"   Fresh  {last.read:,}  {percent(last.read)}", style=INFO)
+    cells = width - reused.cell_len - fresh.cell_len
+    if cells < 1:
+        return None
+    split = round(cells * cached / last.prompt)
+    heading = Text.assemble(
+        ("Last prompt   ", f"bold {SOFT}"),
+        (f"{last.prompt:,} tokens   ", SOFT),
+        (last.server, MUTED),
+    )
+    timing = ""
+    if last.read and last.read_seconds:
+        timing = f"   Read in {last.read_seconds:.2f}s   {last.read / last.read_seconds:,.0f} t/s"
+    heading.truncate(width - len(timing), overflow="ellipsis", pad=True)
+    heading.append(timing, style=INFO)
+    return Text.assemble(
+        heading,
+        "\n",
+        reused,
+        ("⣿" * split, NUMBER),
+        ("⣶" * (cells - split), INFO),
+        fresh,
+        no_wrap=True,
+    )
 
 
 def request_summary(live: Live) -> Text:
@@ -645,6 +712,106 @@ def tiles(live: Live, now: float) -> dict[str, Tile]:
     }
 
 
+# A 16 by 7 cell ring uses the terminal's 2 by 4 Braille dots. Precompute the
+# shape so a live update only recolours the arc and changes its centre label.
+def _dial_shape() -> list[list[tuple[str, float]]]:
+    shape = []
+    for row in range(7):
+        cells = []
+        for col in range(16):
+            bits = 0
+            for dx, masks in enumerate(((1, 2, 4, 64), (8, 16, 32, 128))):
+                for dy, mask in enumerate(masks):
+                    radius = math.hypot(
+                        (2 * col + dx - 15.5) * 0.875, 4 * row + dy - 13.5
+                    )
+                    if 10.5 <= radius <= 14:
+                        bits |= mask
+            angle = math.atan2((col - 7.5) * 1.75, 3 - row) % math.tau
+            cells.append((chr(0x2800 + bits) if bits else " ", angle / math.tau))
+        shape.append(cells)
+    return shape
+
+
+_DIAL = _dial_shape()
+
+
+def _gauge(share: float, caption: str, color: str) -> list[Text]:
+    rows = []
+    value = f"{share:.0%}"
+    if 0 < share < 0.01:
+        value = "<1%"
+    elif 0.99 < share < 1:
+        value = ">99%"
+    for y, cells in enumerate(_DIAL):
+        row = Text()
+        for x, (dot, angle) in enumerate(cells):
+            if y == 3 and 4 <= x < 12:
+                if x == 4:
+                    row.append(value.center(8), style=f"bold {SOFT}")
+                continue
+            row.append(dot, style=color if angle < share else EDGE)
+        rows.append(row)
+    rows.append(Text(caption.center(16), style=MUTED))
+    return rows
+
+
+def _reply_chart(live: Live, name: str, width: int) -> list[Text]:
+    """Each bar is a completed reply from the server named above the chart."""
+    monitor = live.monitors[name]
+    last = monitor.done[-1]
+    gauges = []
+    pool = live.pools.get(name)
+    if pool and pool.context and pool.sessions:
+        used = max(used for _, _, used in pool.sessions)
+        gauges.append(_gauge(used / pool.context, "Max context", MEDIA))
+    elif monitor.backend == "pyroclast" and last.prompt and last.read <= last.prompt:
+        gauges.append(_gauge(1 - last.read / last.prompt, "Last reuse", MEDIA))
+    if last.hit is not None:
+        gauges.append(_gauge(last.hit / 100, HIT_LABELS[monitor.backend][0], ACCENT))
+
+    span = width - 21 * len(gauges)
+    replies = list(monitor.done)[-(span // 3) :]
+    peak = max((r.rate for r in replies), default=0)
+    if not peak:
+        return []
+    rows = [Text() for _ in range(7)]
+    for request in replies:
+        tool = request.end == "tool_calls" or any(
+            step == "tool" for step, _ in request.steps
+        )
+        colors = (
+            ("#574a83", "#655699", "#7361af", "#816dc6", "#907bdc", "#a18cec", MEDIA)
+            if tool
+            else (
+                "#4d6031",
+                "#627c3c",
+                "#789748",
+                "#8eb452",
+                "#a5d15c",
+                "#bbe96a",
+                ACCENT,
+            )
+        )
+        height = 7 * request.rate / peak
+        for y, row in enumerate(reversed(rows)):
+            part = min(8, max(0, round((height - y) * 8)))
+            glyph = " ▁▂▃▄▅▆▇█"[part]
+            row.append(
+                glyph * 2, style=colors[min(6, round(6 * (y + 1) / max(1, height)))]
+            ).append(" ")
+    legend = Text(f"Last {len(replies)} replies   ", style=MUTED)
+    legend.append("● ", style=ACCENT).append("Text   ", style=MUTED)
+    legend.append("● ", style=MEDIA).append("Tool   ", style=MUTED)
+    legend.append(f"Peak {peak:.0f} t/s", style=SOFT)
+    rows.append(legend)
+    for y, row in enumerate(rows):
+        row.truncate(span, pad=True, overflow="ellipsis")
+        for gauge in gauges:
+            row.append("     ").append_text(gauge[y])
+    return rows
+
+
 def serve_activity(
     live: Live,
     urls: dict[str, str],
@@ -787,6 +954,9 @@ def serve_activity(
             read.append(f"{last.read:,} tokens in {last.read_seconds:.2f}s", style=SOFT)
             read.append(f"   {last.read / last.read_seconds:,.0f} t/s", style=ACCENT)
             rows.append(read)
+        if chart and width >= 96 and len(monitor.done) >= 4:
+            rows.append(Text())
+            rows.extend(_reply_chart(live, name, width))
         pool = live.pools.get(name)
         if pool and pool.sessions and pool.context:
             used = max(used for _, _, used in pool.sessions)
@@ -799,24 +969,6 @@ def serve_activity(
 
     if len(names) > len(shown):
         rows.append(Text(f"   +{len(names) - len(shown)} more servers", style=ACCENT))
-    if expanded and chart and width > 12:
-        rates = [r.rate for r in reversed(live.recent(width - 12))]
-        peak = max(rates, default=0)
-        if peak and len(rates) >= 4:
-            rows.append(Text())
-            for i, dots in enumerate(trace(rates, peak, 3)):
-                axis = f"{peak:.0f} t/s" if i == 0 else "0" if i == 2 else ""
-                rows.append(
-                    Text.assemble(
-                        (axis.rjust(9) + " │ ", MUTED), (dots.rjust(width - 12), INFO)
-                    )
-                )
-            rows.append(
-                Text(
-                    f"Last {len(rates)} replies   ·   all servers".rjust(width),
-                    style=MUTED,
-                )
-            )
     for row in rows:
         row.truncate(max(width, 1), overflow="ellipsis")
     return Text("\n", no_wrap=True).join(rows)

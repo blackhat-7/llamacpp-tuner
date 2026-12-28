@@ -781,3 +781,34 @@ def test_profile_keeps_a_server_and_projector_that_are_missing_here():
 
     assert details["model_tokens"][-2:] == ["--server", "/not/built/llama-server"]
     assert details["mmproj_tokens"][:2] == ["--mmproj", "/not/here/mm.gguf"]
+
+
+def test_wide_overview_can_collapse_without_changing_the_target(workspace):
+    write_profiles({"nano": str(workspace), "other": str(workspace)})
+
+    async def run() -> None:
+        app = LctApp()
+        async with app.run_test(size=(132, 44)) as pilot:
+            app.servers["nano"] = os.getpid()
+            app.urls["nano"] = "http://127.0.0.1:9"
+            for i in range(8):
+                app.live.feed(
+                    "nano",
+                    f"18:16:06Z read 120 of 1000 tokens in 0.50 s | wrote 20 at {100 + i} tok/s, 1.00 per pass, 85% of experts in VRAM | stop",
+                )
+            app.draw_live()
+            await pilot.pause()
+            full = rendered(app, "#activity")
+            assert "Last 8 replies" in full and "Peak 107 t/s" in full
+            assert "88%" in full and "85%" in full
+            profiles = app.query_one("#profiles")
+            height = profiles.size.height
+            await pilot.press("down", "space")
+            assert app.selected_profile() == "other"
+            assert profiles.size.height > height
+            assert "Last 8 replies" not in rendered(app, "#activity")
+            await pilot.press("space")
+            assert "Last 8 replies" in rendered(app, "#activity")
+            assert app.selected_profile() == "other"
+
+    asyncio.run(run())

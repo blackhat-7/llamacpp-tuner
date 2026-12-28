@@ -84,7 +84,7 @@ THEME = Theme(
         "number": NUMBER,
         "media": MEDIA,
         "raised": CAP,
-        "selected": "#33383f",
+        "selected": "#333a2d",
     },
     success=GOOD,
     warning=WARN,
@@ -107,7 +107,7 @@ Tabs Tab.-active { background: $accent; color: #181616; text-style: bold; }
 #meters { height: auto; padding: 0 1; margin-top: 1; text-wrap: nowrap; }
 .-wide { padding: 0 3; }
 .-wide #meters { padding: 1 1 0 1; border-top: solid $edge; }
-.-wide #hints { margin-bottom: 1; }
+.-wide #hints { margin: 1 0; }
 ContentSwitcher { height: 1fr; }
 #side { height: auto; }
 #activity, #preview { height: auto; padding: 0 1; text-wrap: nowrap; text-overflow: ellipsis; }
@@ -116,23 +116,27 @@ ContentSwitcher { height: 1fr; }
 #activity:hover, #preview:hover { color: $accent; }
 #history { display: none; height: auto; }
 .-wide #serve-page { layout: horizontal; }
-.-wide #catalog { width: 43; border: round $edge; border-title-color: $muted; }
-.-wide #catalog:focus-within { border: round $edge; border-title-color: $foreground; border-title-style: bold; }
+.-wide #catalog { width: 43; border-top: blank $edge; border-title-color: $muted; }
+.-wide #catalog:focus-within { border-title-color: $foreground; border-title-style: bold; }
 .-wide.-details #catalog { display: block; }
 .-wide #inspector { width: 1fr; margin-left: 2; }
 .-wide #side { width: 1fr; height: 100%; margin-left: 2; }
-.-wide #activity { margin: 0; padding: 1 2; border: round $edge; border-title-color: $foreground; border-title-style: bold; }
-.-wide #activity:hover { border: round $success; }
-.-wide #preview, .-wide #history { margin-top: 1; border-top: blank $edge; border-title-color: $foreground; border-title-style: bold; padding: 0 1; }
-.-wide #preview { max-height: 14; }
-.-wide #history.-available { display: block; }
-#library { height: 1; padding-left: 1; margin-bottom: 1; }
+.-wide #activity { dock: top; margin: 0 0 1 0; padding: 1 1; border-top: solid $edge; border-bottom: solid $edge; }
+.-details #activity { display: none; }
+.-wide.-dense #activity { padding: 0 1; margin: 0; }
+.-wide.-dense #library { margin: 0; }
+.-wide #activity:hover { border-top: solid $success; }
+.-wide.-compact-activity #activity { padding: 0 1; border: none; }
 .-wide #library { margin: 1 0; }
+.-wide #preview, .-wide #history { margin-top: 0; border-top: blank $edge; border-title-color: $foreground; border-title-style: bold; padding: 0 1; }
+.-wide #preview { max-height: 14; }
+.-wide #history.-available { display: block; margin-top: 1; }
+#library { height: 1; padding-left: 1; margin-bottom: 1; }
 .-wide .scope { margin: 0; }
 .-wide #available, .-wide #scope-help, .-wide #columns { display: none; }
 .-wide #filter { margin-bottom: 1; }
 .-wide #profiles { padding: 0 1; }
-.-wide #browse { display: block; height: 1; padding: 0 1; margin: 1 0; color: $muted; }
+.-wide #browse { display: block; height: 1; padding: 0 1; margin: 0; color: $muted; }
 #browse { display: none; }
 .scope { width: auto; padding: 0 1; color: $muted; margin-right: 1; }
 .scope:hover { color: $accent; }
@@ -384,6 +388,7 @@ class LctApp(App[None]):
         Binding("j", "move(1)"),
         Binding("k", "move(-1)"),
         Binding("o", "output"),
+        Binding("space", "overview"),
         Binding("s", "scope"),
         Binding("r", "running"),
         Binding("c", "copy_url"),
@@ -418,6 +423,7 @@ class LctApp(App[None]):
         self.gpus: list[servers.GPU] = []
         self.stopping: set[str] = set()
         self.scope = "all"
+        self.compact_activity = False
         self.available_only = False
         self.models: dict[str, Path] = {}
         self.projectors: dict[str, Path] = {}
@@ -430,11 +436,14 @@ class LctApp(App[None]):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top"):
-            yield Static(Text("◈  lct", style=f"bold {ACCENT}"), id="title")
+            yield Static(
+                Text.assemble(("◢◤ ", ACCENT), ("lct", f"bold {SOFT}")), id="title"
+            )
             yield Tabs(Tab("1 Serve", id="serve"), Tab("2 Live", id="live"))
             yield Static(id="state")
         with ContentSwitcher(initial="serve-page"):
             with Vertical(id="serve-page"):
+                yield Static(id="activity")
                 with Vertical(id="catalog") as catalog:
                     catalog.border_title = " Library "
                     with Horizontal(id="library"):
@@ -451,9 +460,6 @@ class LctApp(App[None]):
                         yield Static(id="local", classes="scope")
                         yield Static("/ search", id="search", classes="scope")
                 with VerticalScroll(id="side", can_focus=False):
-                    activity = Static(id="activity")
-                    activity.border_title = " Servers "
-                    yield activity
                     preview = Static(id="preview")
                     preview.border_title = "Selection"
                     yield preview
@@ -480,6 +486,7 @@ class LctApp(App[None]):
         )
         self.screen.set_class(event.size.width < 74, "-narrow")
         self.screen.set_class(event.size.height < 31, "-short")
+        self.screen.set_class(event.size.height < 43, "-dense")
         self.call_after_refresh(self.resize_layout)
 
     def resize_layout(self) -> None:
@@ -592,8 +599,13 @@ class LctApp(App[None]):
             and self.screen.has_class("-wide")
             and self.focused is self.query_one("#profiles")
         ):
+            toggle = ""
+            if self.screen.has_class("-hidden-log"):
+                toggle = (
+                    "  space expand" if self.compact_activity else "  space collapse"
+                )
             keys = keys.replace("  / search", "").replace(
-                "  o log", "  r running  o log"
+                "  o log", toggle + "  r running  o log"
             )
         hints = Text(self.pending[0], style=WARN) if self.pending else hint_line(keys)
         self.query_one("#hints", Static).update(hints)
@@ -628,7 +640,6 @@ class LctApp(App[None]):
         self.query_one(ContentSwitcher).current = f"{page}-page"
         # The live page fills the screen, for watching it from across the room.
         self.screen.set_class(page == "live", "-live")
-        self.query_one("#activity").display = page == "serve"
 
         self.screen.remove_class("-details")
         self.query_one("#live-page" if page == "live" else "#profiles").focus()
@@ -656,6 +667,16 @@ class LctApp(App[None]):
         if self.page == "serve" and (url := self.urls.get(self.selected_profile())):
             self.copy_to_clipboard(url)
             self.notify(f"Copied {url}", timeout=2)
+
+    def action_overview(self) -> None:
+        if (
+            self.focused is self.query_one("#profiles")
+            and self.screen.has_class("-wide")
+            and self.screen.has_class("-hidden-log")
+        ):
+            self.compact_activity = not self.compact_activity
+            self.draw_live()
+            self.update_hints()
 
     def action_output(self) -> None:
         if self.page == "serve":
@@ -979,7 +1000,7 @@ class LctApp(App[None]):
             label.append(
                 f"{tokens(int(ctx))} ctx" if ctx else "Default ctx", style=MUTED
             )
-        if details["slots"] != "1":
+        if details["slots"] != "1" and not self.screen.has_class("-narrow"):
             label.append(f"  {details['slots']} slots", style=MUTED)
         return label
 
@@ -1041,9 +1062,10 @@ class LctApp(App[None]):
                             ("   " + self.profiles[member]["backend"], MUTED),
                         )
                     )
-        rows.append(
-            Text.assemble((self.selection_command(), INFO), ("    w copy", MUTED))
-        )
+        command = Text(self.selection_command(), style=INFO)
+        if command.cell_len + 10 <= preview.size.width:
+            command.append("    w copy", style=MUTED)
+        rows.append(command)
         if not self.screen.has_class("-wide"):
             rows.append(
                 Text(details["model"] if details else " + ".join(members), style=MUTED)
@@ -1420,7 +1442,7 @@ class LctApp(App[None]):
             history.update(
                 recent_view(
                     self.live,
-                    min(9, self.size.height - 32),
+                    max(3, min(9, self.size.height - 39)),
                     slim=history.size.width < 64,
                 )
             )
@@ -1432,15 +1454,16 @@ class LctApp(App[None]):
             draw_live(self.query_one("#live-page", VerticalScroll), self.live)
         else:
             activity = self.query_one("#activity", Static)
-            activity.update(
-                serve_activity(
-                    self.live,
-                    self.urls,
-                    self.servers,
-                    activity.size.width,
-                    self.screen.has_class("-wide"),
-                    self.uptimes,
-                    chart=self.size.height >= 38
-                    and self.screen.has_class("-hidden-log"),
-                )
+            compact = self.compact_activity or not self.screen.has_class("-hidden-log")
+            self.screen.set_class(compact, "-compact-activity")
+            content = serve_activity(
+                self.live,
+                self.urls,
+                self.servers,
+                activity.size.width,
+                self.screen.has_class("-wide") and not compact,
+                self.uptimes,
+                chart=self.size.height >= 38,
             )
+            if activity.content != content:
+                activity.update(content)
