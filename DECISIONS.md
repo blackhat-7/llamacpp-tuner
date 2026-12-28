@@ -401,3 +401,6 @@ The user disliked the Sumi rendering. Noir keeps the terminal background, uses n
 ## 2026-12-28 — Let the chart follow the server named above it
 Serve plots completed replies from the busiest server, so history stays useful when idle. Space gives that room back to the library. Live tracks seconds across servers.
 Only completed Pyroclast logs report fresh tokens as `read`. The in-flight counter includes cached tokens. A restored conversation uses the same final counters.
+
+## 2026-12-28 — One Muse Glimmer profile: `muse-glimmer15` (`build.sh next`)
+`muse-glimmer15-prefill` removed. `next` is the prefill build plus fast verify, compact prefill, chat cache and prompt lookup: 200K read 1,646 vs 1,509 t/s, reasoning 92/72, code 87/edit 295 (12-20), later 64K 2,085–2,133 and 200K 1,835 t/s with shared-chat gains. Keep the `prefill` build mode in `build.sh` only as `next`'s base; no profile points at it. Supersedes 2026-12-20 "Keep two Muse profiles".
