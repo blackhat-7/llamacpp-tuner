@@ -3,7 +3,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 LCT_HOME=${LCT_HOME:-$(cd "$here/../.." && pwd)/tmp}
-revision=ffb1d4a937e7e0537803e3d708c643973bdd7668
+revision=dc4991cfbc6f645064bba275b630e04661b15362
 src="$LCT_HOME/pyroclast/src-$revision"
 out="$LCT_HOME/pyroclast"
 if [[ ! -d "$src/.git" ]]; then
@@ -26,8 +26,8 @@ apply_patch_once() {
         exit 1
     fi
 }
-apply_patch_once server ':!kernels' ':!src/nemochonk'
-apply_patch_once nano kernels src/nemochonk
+apply_patch_once server src/main.rs src/prompt.rs src/server.rs
+apply_patch_once nano kernels src/engine.rs src/nemochonk
 sdk_root="$LCT_HOME/rocm-10.2"
 if [[ ! -d "$sdk_root/lib/python3.12/site-packages/_rocm_sdk_devel" ]]; then
     uv venv --python 3.12 "$sdk_root"

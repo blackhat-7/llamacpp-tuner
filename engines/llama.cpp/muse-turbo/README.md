@@ -58,16 +58,25 @@ The output is `$LCT_HOME/llama.cpp-glimmer-turbo-next`. This adds `next.patch` t
 
 The additional gates are `narrow-gate`, `wide-fused-gate`, `compact-attention-gate`, `compact-attention-cuda-gate` and `ffn-split-gate`. The last takes the directory containing both backend libraries. `attention-balance` takes the same directory and measures the attention rates at 65K and 196K. The CPU sampler can test the refined branches with `./test-tree-sampling 20000 32 1 0 1`.
 
-The `next` build applies `cold-prefill.patch` and `short-prefix.patch` before the chat patch.
+The `next` build applies `cold-prefill.patch`, `cached-prefill.patch` and `unpack.patch` before the chat patch.
 For eligible text prompts of at least 16,384 tokens, replay up to one cached
 microbatch (2,048 tokens in the profile) so both GPUs can read the prompt.
-Longer matches keep the normal checkpoint and cache reuse path.
+For longer matches, the normal checkpoint selection runs first. With DFlash2
+and at least 16,384 new tokens, the second GPU imports its layers' occupied
+KV rows and both cache maps. The pair reads the new text. On a failed write,
+the server discards the affected state before replaying the prompt. Short
+follow-ups stay on the XTX.
 The XTX transposes F16 values once per attention call in temporary memory.
 The 4070 handles two query heads together. The handoff copies through the last
 occupied cell on each single-stream cache with row-major values.
 With DFlash2 the XTX reads the last 4,100 tokens to keep a full draft window
 at the checkpoint 2,052 tokens before the end. Other drafts keep the 8,192-token tail.
 See `experiments/glimmer/README.md` for the cold read and follow-up test.
+
+On gfx1100 the FP16 verifier permutes bytes before unpacking the signed
+INT4 codes. This puts each pair in separate half lanes for a single mask.
+The 8- and 16-column kernels use the same number of waves per reduction
+as before. Run `narrow-gate` to check the selected prefetch depths.
 
 The `next` build also applies [Glimmer Turbo's shared chat patch](https://github.com/NevermindNilas/glimmer-turbo/pull/5).
 `GLIMMER_CHAT_CACHE=1` keeps separate conversations that share a long opening file

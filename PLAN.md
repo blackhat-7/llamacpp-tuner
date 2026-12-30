@@ -4,6 +4,7 @@ One line per task, ordered. Top unchecked line is next. `[ ]` open · `[~]` in p
 Each line carries its own done-check. A task too big for one session gets split before it is started.
 
 ## Now
+- [x] **Measure Glimmer and Nano on the XTX and 4070.** Glimmer appended 32K in 19.0 vs 29.6 s, deep prose 48→52 t/s. Nano six changed questions 17.82→6.53 s, 9/9 answers matched. [Results](docs/dual-gpu-dec31-research.md).
 - [x] **Refresh model quality and coverage.** Checked 188 Hub files across 42 pins, 23 model studies and 36 quant references. Verified 2,268 configurations and 324 API comparisons plus mobile, terminal, static and installed clients.
 
 - [x] **Separate fit, trial priority and recommendation.** Reserved reply space and required matched performance evidence. Verified 1,620 configurations across nine hardware setups, four tasks, three agent counts, five depths and three rates. Checked API, terminal, CLI, web and static export.

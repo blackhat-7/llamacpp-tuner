@@ -385,7 +385,7 @@ was run. Logs under `tmp/pp25/` include `base-curve.log`, `base.log`, `pair.log`
 ## Short chat prefixes (2026-12-26)
 
 A shared 145-token chat header kept the 4070 idle. The dual-GPU reader
-requires an empty slot. `short-prefix.patch` now replays a matching prefix
+required an empty slot. The original `short-prefix.patch` replayed a matching prefix
 of at most one microbatch when the prompt qualifies for that reader.
 Longer matches still use the existing checkpoints.
 
@@ -401,3 +401,7 @@ up to 128. Only time to first token is compared.
 
 Both runs recovered all three strings at 200K and passed a tool call and
 follow-up. Local logs are in `tmp/trial26/{turbo,fixed}-results.jsonl`.
+
+## Cached extensions and verifier timing (2026-12-31)
+
+[Dual GPU trials](dual-gpu-dec31-research.md) cover the replacement `cached-prefill.patch`, the INT4 unpacker, the fixed-child experiment, cancellation and retrieval after a long extension.

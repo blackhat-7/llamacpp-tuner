@@ -1,0 +1,177 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4165,7 +4165,7 @@
+         });
+     }
+
+-    bool init_parallel_prefill(int32_t prefix) {
++    bool init_parallel_prefill(int32_t cached, int32_t prefix) {
+         if (prefill_init_tried) {
+             return ctx_prefill != nullptr;
+         }
+@@ -4196,7 +4196,7 @@
+             // average occupied depth, within the available CUDA memory.
+             constexpr double dense = 2.0*(3.0*6656*19968 + 6656.0*(4096+512+4096+4096));
+             constexpr double packed_layer = dense*0.5*(133.0/256);
+-            const double avg_pos = prefix*0.5;
++            const double avg_pos = (cached + prefix)*0.5;
+             const double global = 4.0*32*128*avg_pos;
+             const double local = 4.0*32*128*std::min(avg_pos, 2048.0);
+             const double amd_attn = std::clamp(39.0 - avg_pos*(9.1/65536), 25.3, 39.0);
+@@ -4269,35 +4269,49 @@
+         return true;
+     }
+
+-    // A cold, single-slot text completion can compute its early prefix on
+-    // both GPUs. The normal serving context reads the final draft window.
+-    void parallel_prefill(server_slot & slot, const server_tokens & input_tokens) {
+-        if (!getenv("MUSE_GPU_PIPELINE") || slots.size() != 1 || slot.prompt.n_tokens() != 0 ||
++    // Both GPUs can read a long text suffix. The serving context reads the final draft window.
++    bool can_parallel_prefill(server_slot & slot, const server_tokens & input_tokens) {
++        if (!getenv("MUSE_GPU_PIPELINE") || slots.size() != 1 ||
+             slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->n_tokens() < 16384 ||
+             slot.need_embd() || !slot.lora.empty() || !params_base.control_vectors.empty() || input_tokens.has_mtmd || mctx ||
+             slot.task->is_parent() || slot.task->is_child()) {
+-            return;
++            return false;
+         }
+         char arch[64] = {};
+         llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+-        if (strcmp(arch, "muse-glimmer") != 0) return;
++        return strcmp(arch, "muse-glimmer") == 0;
++    }
++
++    void parallel_prefill(server_slot & slot, const server_tokens & input_tokens) {
++        const int32_t cached = slot.prompt.n_tokens();
++        if (slot.task->n_tokens() - cached < 16384 || !can_parallel_prefill(slot, input_tokens)) return;
+         // Keep a complete draft window at the earlier of the two terminal
+         // checkpoints. The serving context also reads the final logits.
+         const int32_t window = dflash_prefill_window();
++        if (cached && (window <= 0 || slot.shares_cells || slot.task->params.n_cache_reuse != 0 ||
++                       slot.stats.n_prompt_cached != uint64_t(cached) ||
++                       slot.prompt.tokens.has_mtmd || slot.prompt.tokens.pos_next() != cached)) return;
+         const int32_t tail = window > 0 ? window + int32_t(llama_n_ubatch(ctx_tgt)) + 4 : 8192;
+-        if (int64_t(slot.task->n_tokens()) <= tail) return;
++        if (slot.task->n_tokens() - cached <= tail) return;
+         const int32_t prefix = slot.task->n_tokens() - tail;
+-        int32_t done = 0;
++        int32_t done = cached;
+         bool ok = false;
++        bool submitted = false;
+         const int64_t start = ggml_time_us();
+         bool initialized = false;
+         const int task_id = slot.task->id;
+-        queue_tasks.yield_to_queue([&]() { initialized = init_parallel_prefill(prefix); });
++        queue_tasks.yield_to_queue([&]() { initialized = init_parallel_prefill(cached, prefix); });
+         if (initialized) {
+-            llama_memory_clear(llama_get_memory(ctx_prefill.get()), false);
++            // Copy the CUDA layers' occupied rows and both caches' cell maps, including the SWA ring head.
++            bool seeded = true;
++            if (cached) {
++                queue_tasks.yield_to_queue([&]() { seeded = llama_adopt_prefill(ctx_prefill.get(), ctx_tgt); });
++            } else {
++                llama_memory_clear(llama_get_memory(ctx_prefill.get()), false);
++            }
+             const int32_t n_batch = llama_n_batch(ctx_prefill.get());
+             llama_batch pb = llama_batch_init(n_batch, 0, 1);
+-            while (done < prefix && slot.task && slot.task->id == task_id) {
++            while (seeded && done < prefix && slot.task && slot.task->id == task_id && !queue_tasks.cancel_pending(task_id)) {
+                 const int32_t count = std::min(n_batch, prefix - done);
+                 pb.n_tokens = count;
+                 for (int32_t j = 0; j < count; ++j) {
+@@ -4308,11 +4322,12 @@
+                     pb.logits[j] = 0;
+                 }
+                 int rc = 0;
++                submitted = true;
+                 queue_tasks.yield_to_queue([&]() { rc = llama_decode(ctx_prefill.get(), pb); });
+                 if (rc != 0) break;
+                 done += count;
+                 if (!slot.task || slot.task->id != task_id) break;
+-                SLT_INF(slot, "dual GPU prefill: %d/%d tokens submitted\n", done, prefix);
++                SLT_INF(slot, "dual GPU prefill: %d/%d tokens submitted\n", done - cached, prefix - cached);
+             }
+             llama_batch_free(pb);
+             queue_tasks.yield_to_queue([&]() {
+@@ -4326,23 +4341,31 @@
+             });
+         }
+         if (!slot.task || slot.task->id != task_id) return;
+-        if (!ok) {
+-            // Shared storage may have been partly written, but the cold
+-            // target has no valid cells. Read the prompt normally.
+-            slot.mem.seq_rm(slot.id, 0, -1);
+-            SRV_WRN("%s: parallel prefill unavailable after %d tokens\n", __func__, done);
++        const bool cancelled = queue_tasks.cancel_pending(task_id);
++        if (!ok || cancelled) {
++            // Shared SWA rows may have wrapped even on a failed first batch. Never reuse that prefix.
++            if (submitted) {
++                slot.prompt_clear();
++                slot.stats.n_prompt_cached = 0;
++            }
++            if (cancelled) {
++                slot.release();
++            } else {
++                SRV_WRN("%s: parallel prefill unavailable after %d tokens\n", __func__, done - cached);
++            }
+             return;
+         }
+         if (ctx_dft) {
+             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+         }
+-        for (int32_t j = 0; j < prefix; ++j) slot.prompt.tokens.push_back(input_tokens[j]);
+-        slot.stats.n_prompt_processed += prefix;
++        for (int32_t j = cached; j < prefix; ++j) slot.prompt.tokens.push_back(input_tokens[j]);
++        const int32_t fresh = prefix - cached;
++        slot.stats.n_prompt_processed += fresh;
+         slot.stats.update_prompt_last();
+         const int64_t elapsed = ggml_time_us() - start;
+-        metrics.add_prompt(prefix, elapsed);
++        metrics.add_prompt(fresh, elapsed);
+         SLT_INF(slot, "parallel prefill: %d tokens in %.2f s (%.1f t/s), continuing on target\n",
+-                prefix, elapsed/1e6, prefix*1e6/elapsed);
++                fresh, elapsed/1e6, fresh*1e6/elapsed);
+         if (slot.task->params.stream && slot.task->params.return_progress) {
+             send_partial_response(slot, {}, true);
+         }
+@@ -4839,6 +4862,11 @@
+                                 n_past = 0;
+                             }
+
++                            // Replaying one microbatch costs less than reading a long prompt on a single GPU.
++                            if (n_past > 0 && n_past <= int(llama_n_ubatch(ctx_tgt)) && can_parallel_prefill(slot, input_tokens)) {
++                                n_past = 0;
++                            }
++
+                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
+
+                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
+@@ -5006,6 +5034,8 @@
+
+                     if (p0 == 0) {
+                         slot.shares_cells = false;
++                    }
++                    if (slot.stats.n_prompt_processed == 0) {
+                         const int task_id = slot.task->id;
+                         parallel_prefill(slot, input_tokens);
+                         if (!slot.task || slot.task->id != task_id) return;
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -109,6 +109,17 @@
+     // tasks declined by callback_new_task are put back in the queue once this returns
+     void yield_to_queue(std::function<void()> && work);
+
++    // After a yield the worker has put any declined cancellations back in the queue.
++    bool cancel_pending(int id_task) {
++        std::unique_lock<std::mutex> lock(mutex_tasks);
++        for (const auto & task : queue_tasks) {
++            if (task.type == SERVER_TASK_TYPE_CANCEL && task.id_target == id_task) {
++                return true;
++            }
++        }
++        return !running;
++    }
++
+     // for metrics
+     size_t queue_tasks_deferred_size() {
+         std::unique_lock<std::mutex> lock(mutex_tasks);

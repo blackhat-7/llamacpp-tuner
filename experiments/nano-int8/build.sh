@@ -5,7 +5,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "$here/../.." && pwd)
 home=${LCT_HOME:-"$root/tmp"}
 out="$home/experiments/nano-int8"
-base="$home/pyroclast/src-ffb1d4a937e7e0537803e3d708c643973bdd7668"
+base="$home/pyroclast/src-dc4991cfbc6f645064bba275b630e04661b15362"
 mkdir -p "$out"
 src=$(mktemp -d "$out/build.XXXXXXXX")
 git clone -q --no-hardlinks "$base" "$src"

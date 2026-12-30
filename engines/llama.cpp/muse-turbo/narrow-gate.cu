@@ -160,11 +160,13 @@ template<int CG, bool SW> bool sweep(run_case & c) {
     #define TEST(NW,NV,PF) ok &= c.check<CG,NW,NV,PF,SW>()
     TEST(8,1,1); TEST(4,1,1); TEST(2,1,1); TEST(1,1,1); TEST(4,2,1); TEST(2,4,1); TEST(1,4,1);
     TEST(8,1,4); TEST(4,1,4); TEST(2,1,4); TEST(4,2,4); TEST(4,1,8);
+    if constexpr (CG <= 2) TEST(8,1,16);
     #undef TEST
     return ok;
 }
 int main(){std::mt19937 rng(547);bool ok=true;
     {run_case c(4096,6656,6,false,rng);ok &= sweep<1,false>(c);}
+    {run_case c(19968,6656,8,true,rng);ok &= sweep<1,true>(c);}
     {run_case c(6656,19968,12,false,rng);ok &= sweep<2,false>(c);}
     {run_case c(6656,19968,24,false,rng);ok &= sweep<4,false>(c);}
     {run_case c(19968,6656,12,true,rng);ok &= sweep<2,true>(c);}

@@ -35,3 +35,12 @@ See `docs/gpqa-diamond-2026-11-26.md` for published comparisons.
   public results, e.g. `smallmath_outputs`); `cat_sim.py CSV [LO HI]` (how many questions recover a
   model's score); `ab_power.py CSV` (questions an A/B needs). The last two need `--with numpy`.
 - Outputs: `$LCT_HOME/experiments/benchmarks/`.
+
+## Nano document branches
+
+Run `python experiments/benchmarks/branch.py --url http://127.0.0.1:6868`
+on a fresh one-slot Nano server. Add `--long` to include the 208K input.
+For each document, compare the first read with two different endings.
+Check `pass`, `cached`, `read`, `ttft_s` and `wall_s`. This measures reuse
+when the question changes inside the same message. The agent test above
+covers a follow-up that appends a new message.

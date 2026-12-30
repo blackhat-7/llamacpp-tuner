@@ -437,3 +437,9 @@ Keep `AGENTS.md` as a short index. Each skill works when copied with its referen
 - Use within-study peer comparisons to select trials. Keep conflicts mixed, absent scores unknown and each peer counted once. Show a newer direct challenger or an untested recent option when available.
 - Keep quant-label references distinct from exact local measurements. Report intervals, effort and provisional status. Discovery checks for changes without replacing reviewed weight pins.
 - Keep portable builds separate from hardware-specific recipes. Show verified host-mapped lookup shards separately from dedicated GPU memory and include them in download size.
+
+## 2026-12-31 — Reuse the existing prompt work on both engines
+
+- Glimmer reuses both GPUs for at least 16K fresh tokens after a cached prefix. Keep the target verifier on the XTX. Changing byte unpacking improved visible prose without changing the tree.
+- Use Pyroclast `dc4991cf` to protect long follow-ups. Keep one extra state near the end of a single-slot Nano document to avoid rereading the last chunk for a different question.
+- Keep Nano on the XTX and CPU. The 0.7.1 test with PR 167 gained only 1% cold and 4.9% on fixed-mix generation. [Trials](docs/dual-gpu-dec31-research.md).

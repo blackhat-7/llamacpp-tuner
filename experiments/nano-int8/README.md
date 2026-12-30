@@ -4,7 +4,7 @@ Can INT8 make prompt processing or sampled generation faster with the installed 
 
 ## Build
 
-Run from the repo root after setting up Pyroclast 0.6.1 and the model files for `mistral-nano-pyroclast`. The build uses the local upstream checkout, the same two production patches, ROCm 10.2 and Rust 1.99.1. It writes a separate binary under `$LCT_HOME/experiments/nano-int8` (default `tmp/experiments/nano-int8`).
+Run from the repo root after setting up Pyroclast with the long-chat fix and the model files for `mistral-nano-pyroclast`. The build uses the local upstream checkout, the same two production patches, ROCm 10.2 and Rust 1.99.1. It writes a separate binary under `$LCT_HOME/experiments/nano-int8` (default `tmp/experiments/nano-int8`).
 
 ```bash
 bash experiments/nano-int8/build.sh

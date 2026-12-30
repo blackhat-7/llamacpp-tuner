@@ -1,6 +1,6 @@
 # Pyroclast on RDNA3
 
-Builds [Pyroclast 0.6.1](https://github.com/AlienTekOrigin/Pyroclast/tree/ffb1d4a937e7e0537803e3d708c643973bdd7668) with ROCm 10.2 and Rust 1.99.1 for `gfx1100`. Its license permits noncommercial use. The source patch retains the upstream license.
+Builds [Pyroclast 0.6.1 with the long-chat fix](https://github.com/AlienTekOrigin/Pyroclast/commit/dc4991cfbc6f645064bba275b630e04661b15362) with ROCm 10.2 and Rust 1.99.1 for `gfx1100`. Its license permits noncommercial use. The source patch retains the upstream license.
 
 From the repo root, check `uv run lct ps` and make sure port 6868 and the GPU are free. Review the [reference profiles](../../examples/7900-xtx.toml) before use. The model and draft are separate downloads.
 
@@ -19,6 +19,18 @@ Stop the server with `uv run lct down mistral-nano-pyroclast` before starting Gl
 Check `curl -s http://127.0.0.1:6868/stats` for `active`, `decoding` and `queued`.
 
 The first load on the XTX took 30 s. Chat, streaming, tool follow-up, context metadata and max effort passed. `same --at 128 --n 32` gave 32/32 identical tokens with and without drafts at temperatures 0, 0.7 and 1. Logs for the first Pyroclast smoke test are in `$LCT_HOME/pyroclast/` and the profile log in `$LCT_HOME/servers/`.
+
+## Reusing a document with a new question
+
+The pin includes the [upstream fix for short reads after 163K](https://github.com/AlienTekOrigin/Pyroclast/issues/86).
+Older builds could overrun the position search buffer. Rebuild before testing a long chat.
+
+On a single slot with KV in VRAM, `nano.patch` also saves the most recent
+complete 2,048-token mixer state at least 64 tokens before the last chunk
+ends. It uses the existing checkpoint pool. When the question changes in
+the same user message, the engine can resume inside that chunk. Keeping
+the normal end checkpoint still lets a new message reuse the whole prompt.
+See the [paired branch test](../../experiments/benchmarks/README.md#nano-document-branches).
 
 ## Long research sessions
 

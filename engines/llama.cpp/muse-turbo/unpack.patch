@@ -1,0 +1,49 @@
+--- a/ggml/src/ggml-cuda/u4-kernels.cuh
++++ b/ggml/src/ggml-cuda/u4-kernels.cuh
+@@ -267,16 +267,17 @@
+ // Convert two signed nibbles to exact half values by placing the unsigned
+ // code in the FP16 mantissa of 1024 and subtracting 1032.
+ static __device__ __forceinline__ uint32_t u4_half_pair(uint32_t p) {
+-    const uint32_t bits = 0x64006400u | (p & 0xfu) | ((p << 8) & 0x000f0000u);
++    const uint32_t bits = 0x64006400u | (p & 0xf000fu);
+     return __builtin_bit_cast(uint32_t,
+         __hsub2(__builtin_bit_cast(half2, bits), __builtin_bit_cast(half2, 0x64086408u)));
+ }
+ static __device__ __forceinline__ u4_f16_frag u4_weight_frag_f16(uint32_t a, uint32_t b) {
+-    a ^= 0x88888888u;
+-    b ^= 0x88888888u;
++    // Put adjacent bytes in separate half lanes so each pair needs only one mask.
++    a = __builtin_amdgcn_perm(a, a, 0x03010200) ^ 0x88888888u;
++    b = __builtin_amdgcn_perm(b, b, 0x03010200) ^ 0x88888888u;
+     return __builtin_bit_cast(u4_f16_frag, u4_u32x8{
+-        u4_half_pair(a), u4_half_pair(a >> 16), u4_half_pair(a >> 4), u4_half_pair(a >> 20),
+-        u4_half_pair(b), u4_half_pair(b >> 16), u4_half_pair(b >> 4), u4_half_pair(b >> 20)
++        u4_half_pair(a), u4_half_pair(a >> 8), u4_half_pair(a >> 4), u4_half_pair(a >> 12),
++        u4_half_pair(b), u4_half_pair(b >> 8), u4_half_pair(b >> 4), u4_half_pair(b >> 12)
+     });
+ }
+ static __device__ __forceinline__ u4_f16_frag u4_act_frag_f16(const int4 a, const int4 b) {
+--- a/ggml/src/ggml-cuda/u4.cu
++++ b/ggml/src/ggml-cuda/u4.cu
+@@ -249,15 +249,16 @@
+         if (fast && ncol <= 32 && !lora) {
+             // Prefetch multiple packed strips before consuming them. A
+             // longer lookahead amortizes the gate/up kernel's weight reads.
+-            if (swiglu && ncol > 8) {
+-                if (ncol <= 16) return u4_get_kernel<P, 2, 2, 4, 1, false, true, false, false, 8>();
++            if (swiglu) {
++                if (ncol <= 8) return u4_get_kernel<P, 1, 2, 8, 1, false, true, false, false, 16>();
++                if (ncol <= 16) return u4_get_kernel<P, 2, 2, 4, 2, false, true, false, false, 4>();
+                 return u4_get_kernel<P, 4, 2, 4, 1, false, true, false, false, 8>();
+             }
+             if (!swiglu) {
+-                if (ncol <= 8) return u4_get_kernel<P, 1, 1, 8, 1, false, false, false, false, 4>();
++                if (ncol <= 8) return u4_get_kernel<P, 1, 1, 8, 1, false, false, false, false, 16>();
+                 if (ncol <= 16) {
+-                    if (nu > 32) return u4_get_kernel<P, 2, 1, 4, 2, false, false, false, false, 4>();
+-                    return u4_get_kernel<P, 2, 1, 8, 1, false, false, false, false, 4>();
++                    if (nu > 32) return u4_get_kernel<P, 2, 1, 4, 1, false, false, false, false, 8>();
++                    return u4_get_kernel<P, 2, 1, 8, 1, false, false, false, false, 16>();
+                 }
+                 return u4_get_kernel<P, 4, 1, 8, 1, false, false, false, false, 4>();
+             }

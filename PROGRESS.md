@@ -1,5 +1,7 @@
 # Handoff
 
+- [December 31 GPU trials](docs/dual-gpu-dec31-research.md). Rebuild Glimmer with `engines/llama.cpp/muse-turbo/build.sh next` and Nano with `uv run lct setup --backend pyroclast`. The old Nano pin can overrun its search buffer after 163K. Check long extensions with `experiments/glimmer/prefill.py --append` and changed questions with `experiments/benchmarks/branch.py --long`.
+
 - The leaderboard release passed 623 tests, lint, format and types on Linux with Python 3.11. The previous 308-test baseline also passed on 3.13. The cgroup test requires user systemd. macOS coverage is simulated. Native Windows lacks POSIX process controls.
 - Run `lct board --mine`, press 3 in `lct tui` or run `uv run --extra boards lct board web`. [Board guide](docs/boards.md). Rules v3 covers 161 builds and 34 models with 51 observations, 23 studies and 36 OpenEvals label matches. No independently reproduced winner. Reserve 4,096 reply tokens by default. Download fresh snapshots for the new ranking rules.
 - Run `lct board refresh` to check for changed files and refresh quant references. `lct board releases` lists discoveries for review. A new repository cannot install itself or confer a verified grade.

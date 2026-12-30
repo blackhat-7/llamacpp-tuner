@@ -38,6 +38,15 @@ setup, handoff and the final single-GPU read. `wall_s` also includes the HTTP
 request and first generated token. The follow-up should process only the new
 token or replay up to four tokens from the last checkpoint.
 
+To test a long extension, use `--append` with increasing lengths. This keeps
+the one-token follow-up between reads. The second large request should reuse
+32,769 tokens and read 32,767. Check the server log for a second dual GPU
+prefill and check that both one-token follow-ups stay on the serving card.
+
+```bash
+python experiments/glimmer/prefill.py tmp/scratch/muse-glimmer15/rendered-200k-visible.txt 32768 65536 --append
+```
+
 To check short prefix reuse, send a short user question followed by a fresh
 64K user message with the same chat template and caching enabled. The shared
 header should fit in one microbatch. Check for `dual GPU prefill` in the log
