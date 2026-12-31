@@ -47,6 +47,8 @@ if [[ ! -d "$sdk_root/lib/python3.12/site-packages/_rocm_sdk_devel" ]]; then
   uv venv --python 3.12 "$sdk_root"
   uv pip install --python "$sdk_root/bin/python" --index-url https://stable.repo.amd.com/rocm/whl-next/ 'rocm[libraries,devel,device-gfx1100]==10.2.0'
 fi
+# Trial directories link to the same SDK. A different compiler path resets CMake's cache.
+sdk_root=$(realpath "$sdk_root")
 sdk="$sdk_root/lib/python3.12/site-packages"
 devel="$sdk/_rocm_sdk_devel"
 export ROCM_PATH="$devel"

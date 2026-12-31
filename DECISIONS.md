@@ -443,3 +443,9 @@ Keep `AGENTS.md` as a short index. Each skill works when copied with its referen
 - Glimmer reuses both GPUs for at least 16K fresh tokens after a cached prefix. Keep the target verifier on the XTX. Changing byte unpacking improved visible prose without changing the tree.
 - Use Pyroclast `dc4991cf` to protect long follow-ups. Keep one extra state near the end of a single-slot Nano document to avoid rereading the last chunk for a different question.
 - Keep Nano on the XTX and CPU. The 0.7.1 test with PR 167 gained only 1% cold and 4.9% on fixed-mix generation. [Trials](docs/dual-gpu-dec31-research.md).
+
+## 2026-12-31 — Check the experiment before expanding it
+
+- Resolve the Glimmer SDK directory before CMake. Two links to one compiler otherwise invalidate the build cache. Keep the exact source comparison.
+- Check Nano allocation before submitting work and checkpoint reuse only on builds that promise it. Preserve failed agent results and compare wall time only at matching depths and cache counts.
+- Grade uncapped staggered replies at depth. Overlapping requests can queue on one slot. Report stream overlap separately.

@@ -1,5 +1,7 @@
 # Handoff
 
+- [Tuning checks](experiments/benchmarks/README.md). Use `--nano-experts 4922` for the reference one-slot build, `branch.py --require-checkpoint` for patched Nano and `python -m bench.board_load --long --model ID` for approved 200K load tests. Verified 637 tests, lint, format, types, saved runs and CMake configuration. No new GPU timings. The first Glimmer rebuild from an old compiler path may still reset CMake once.
+
 - [December 31 GPU trials](docs/dual-gpu-dec31-research.md). Rebuild Glimmer with `engines/llama.cpp/muse-turbo/build.sh next` and Nano with `uv run lct setup --backend pyroclast`. The old Nano pin can overrun its search buffer after 163K. Check long extensions with `experiments/glimmer/prefill.py --append` and changed questions with `experiments/benchmarks/branch.py --long`.
 
 - The leaderboard release passed 623 tests, lint, format and types on Linux with Python 3.11. The previous 308-test baseline also passed on 3.13. The cgroup test requires user systemd. macOS coverage is simulated. Native Windows lacks POSIX process controls.

@@ -1,4 +1,7 @@
 import json
+import runpy
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -91,6 +94,7 @@ def test_stream_rejects_missing_usage_and_engine_errors():
 
 def test_summary_excludes_reused_prompts_from_cold_prefill_and_wall_comparisons():
     row = {
+        "prompt": 13125,
         "pass": True,
         "generated": 21,
         "wall_s": 4.0,
@@ -113,6 +117,95 @@ def test_summary_excludes_reused_prompts_from_cold_prefill_and_wall_comparisons(
     assert summary["cold_prefill_tps"] is None
     assert "wall_change_pct" not in summary
     assert summary["decode_change_pct"] == 0
+
+    before["trace"] = row
+    base = {"cases": before, "summary": agent.summarize(before, None)}
+    assert agent.summarize(before, base)["wall_change_pct"] == 0
+    for change in ({"prompt": 13126}, {"cached": 1}, {"cached": None}):
+        changed = {**before, "trace": {**row, **change}}
+        assert "wall_change_pct" not in agent.summarize(changed, base)
+
+
+def test_failed_screen_writes_all_cases_and_exits_nonzero(monkeypatch, tmp_path):
+    path = tmp_path / "trial.json"
+    monkeypatch.setattr(
+        sys, "argv", ["agent.py", "--model", "test", "--output", str(path)]
+    )
+    monkeypatch.setattr(
+        agent,
+        "run",
+        lambda *_: agent.stream(
+            [
+                b'data: {"choices":[{"delta":{"content":"[]"},"finish_reason":"length"}],"usage":{"completion_tokens":1,"prompt_tokens":100}}'
+            ],
+            0,
+        ),
+    )
+    with pytest.raises(SystemExit, match="Agent checks failed"):
+        agent.main()
+    result = json.loads(path.read_text())
+    assert len(result["cases"]) == 7
+    assert result["summary"]["passed"] == 0
+
+
+def test_nano_preflight_checks_final_allocation_and_busy_server(monkeypatch):
+    health = {
+        "status": "ok",
+        "engine": "pyroclast",
+        "arch": "nemochonk",
+        "max_ctx": 262144,
+        "vram_experts": 4922,
+    }
+    stats = {"slots": 1, "active": 0, "queued": 0, "decoding": 0}
+    model = {"id": "mistral-nano", "meta": {"n_ctx": 262144}}
+    endpoints = {"/health": health, "/v1/models": {"data": [model]}, "/stats": stats}
+    monkeypatch.setattr(agent, "get_json", endpoints.__getitem__)
+    agent.check_nano("", 4922)
+    for obj, key, value in (
+        (health, "status", "loading"),
+        (health, "vram_experts", 73),
+        (health, "max_ctx", 122880),
+        (model, "id", "other"),
+        (stats, "slots", 2),
+        (stats, "active", 1),
+        (stats, "queued", 1),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(obj, key, value)
+            with pytest.raises(SystemExit, match="Expected"):
+                agent.check_nano("", 4922)
+
+
+@pytest.mark.parametrize("cached", [None, 0, 11012, 11013, 12288, 13125, 13126])
+def test_checkpoint_reuse_checked_before_larger_documents(monkeypatch, cached):
+    script = Path(agent.__file__).with_name("branch.py")
+    monkeypatch.setitem(sys.modules, "agent", agent)
+    monkeypatch.setattr(sys, "argv", [str(script), "--long", "--require-checkpoint"])
+    monkeypatch.setattr(agent, "grade", lambda *_: True)
+    calls = 0
+
+    def reply(*_):
+        nonlocal calls
+        calls += 1
+        prompt = (13125, 56555, 208566)[(calls - 1) // 3]
+        n = cached if calls == 2 else (0 if calls % 3 == 1 else prompt - 837)
+        return {
+            "finish": "stop",
+            "text": "",
+            "calls": {},
+            "prompt": prompt,
+            "cached": n,
+            "read": None if n is None else prompt - n,
+        }
+
+    monkeypatch.setattr(agent, "run", reply)
+    if cached in (11013, 12288):
+        runpy.run_path(str(script), run_name="__main__")
+        assert calls == 9
+    else:
+        with pytest.raises(SystemExit, match="near-end checkpoint"):
+            runpy.run_path(str(script), run_name="__main__")
+        assert calls == 2
 
 
 def test_longer_fast_reply_cannot_mask_a_slowdown_in_the_fixed_mix():

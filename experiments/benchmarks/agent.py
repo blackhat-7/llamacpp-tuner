@@ -232,7 +232,9 @@ def grade(name: str, text: str, calls: dict[int, Json], expected: Any) -> bool:
         return False
 
 
-def stream(lines: Iterable[bytes], start: float) -> Json:
+def stream(
+    lines: Iterable[bytes], start: float, ready: threading.Event | None = None
+) -> Json:
     first = visible = previous = None
     longest_gap = 0.0
     timing, usage, calls = {}, {}, {}
@@ -257,7 +259,10 @@ def stream(lines: Iterable[bytes], start: float) -> Json:
             if not (answer or reasoning or edits):
                 continue
             now = time.monotonic()
-            first = first or now
+            if first is None:
+                first = now
+                if ready is not None:
+                    ready.set()
             if previous is not None:
                 longest_gap = max(longest_gap, now - previous)
             previous = now
@@ -342,6 +347,43 @@ def run(url: str, body: Json) -> Json:
         return stream(response, start)
 
 
+def get_json(url: str) -> Json:
+    with urllib.request.urlopen(url, timeout=10) as response:
+        return json.load(response)
+
+
+def check_nano(url: str, experts: int) -> None:
+    """Verify the one-slot Nano profile before submitting any work."""
+    try:
+        health = get_json(url + "/health")
+        models = get_json(url + "/v1/models")["data"]
+        stats = get_json(url + "/stats")
+    except (OSError, KeyError, ValueError) as exc:
+        raise SystemExit(f"Cannot verify Nano readiness: {exc}") from exc
+    if (
+        health.get("status") != "ok"
+        or health.get("engine") != "pyroclast"
+        or health.get("arch") != "nemochonk"
+        or health.get("max_ctx") != 262144
+        or experts <= 0
+        or health.get("vram_experts") != experts
+    ):
+        raise SystemExit(
+            f"Expected ready Pyroclast Nano with 262144 context and {experts} resident experts. "
+            f"Got {health}"
+        )
+    if (
+        len(models) != 1
+        or models[0].get("id") != "mistral-nano"
+        or models[0].get("meta", {}).get("n_ctx") != 262144
+    ):
+        raise SystemExit("Expected mistral-nano with 262144 context in /v1/models")
+    if stats.get("slots") != 1 or any(
+        stats.get(key) != 0 for key in ("active", "decoding", "queued")
+    ):
+        raise SystemExit("Expected one idle Nano slot and an empty queue")
+
+
 def summarize(rows: dict[str, Json], baseline: Json | None) -> Json:
     timed = [row for row in rows.values() if row["decode_tps"]]
     decode = sum(row["wall_s"] - row["ttft_s"] for row in timed)
@@ -387,12 +429,15 @@ def summarize(rows: dict[str, Json], baseline: Json | None) -> Json:
                 seconds(old) / seconds(rows) - 1
             )
         same_cache = all(
-            abs((rows[key]["cached"] or 0) - (old[key]["cached"] or 0)) < 1024
-            for key in ("recall", "follow")
+            row.get("cached") is not None
+            and row["cached"] == old[key].get("cached")
+            and row.get("prompt") is not None
+            and row["prompt"] == old[key].get("prompt")
+            for key, row in rows.items()
         )
         if not same_cache:
             summary["warning"] = (
-                "Mismatched context reuse. Rerun on fresh servers to compare wall time."
+                "Cache counts or prompt lengths differ or are missing. No wall time comparison."
             )
         for key, label in (
             ("wall_s", "wall"),
@@ -424,6 +469,11 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument(
+        "--nano-experts",
+        type=int,
+        help="Check idle one-slot Nano and this resident expert count",
+    )
+    parser.add_argument(
         "--amd-device", type=Path, help="Local GPU, e.g. /sys/class/drm/card2/device"
     )
     args = parser.parse_args()
@@ -431,9 +481,13 @@ def main() -> None:
         parser.error("Choose a separate output file to preserve the baseline")
     url = args.url.rstrip("/")
     model = args.model
-    if not model:
-        with urllib.request.urlopen(url + "/v1/models", timeout=10) as response:
-            models = json.load(response)["data"]
+    if args.nano_experts is not None:
+        if model is not None and model != "mistral-nano":
+            parser.error("--nano-experts requires mistral-nano")
+        check_nano(url, args.nano_experts)
+        model = "mistral-nano"
+    elif not model:
+        models = get_json(url + "/v1/models")["data"]
         if len(models) != 1:
             parser.error("Expected one served model. Use --model to select one.")
         model = models[0]["id"]
@@ -474,6 +528,8 @@ def main() -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(data, indent=2) + "\n")
     print(json.dumps(summary))
+    if summary["passed"] != len(rows):
+        raise SystemExit("Agent checks failed. See the saved results.")
 
 
 def measure(

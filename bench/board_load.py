@@ -5,9 +5,7 @@ import json
 import threading
 import time
 import urllib.request
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
 
 from experiments.benchmarks import agent
 
@@ -42,26 +40,9 @@ def trial(
         {"Content-Type": "application/json"},
     )
 
-    def events(response: Any) -> Iterator[bytes]:
-        for line in response:
-            if (
-                index == 0
-                and not ready.is_set()
-                and line.startswith(b"data: ")
-                and line.strip() != b"data: [DONE]"
-            ):
-                for choice in json.loads(line[6:]).get("choices", []):
-                    delta = choice.get("delta", {})
-                    if any(
-                        delta.get(k)
-                        for k in ("content", "reasoning", "reasoning_content")
-                    ):
-                        ready.set()
-            yield line
-
     started = time.monotonic()
     with urllib.request.urlopen(req, timeout=900) as response:
-        row = agent.stream(events(response), started)
+        row = agent.stream(response, started, ready if index == 0 else None)
     passed = row["finish"] == "stop" and agent.grade(
         name, row["text"], row["calls"], expected
     )
@@ -69,12 +50,14 @@ def trial(
         "case": name,
         "passed": passed,
         "start": started,
-        "end": time.monotonic(),
+        "end": started + row["wall_s"],
         **{
             k: row[k]
             for k in (
                 "prompt",
                 "cached",
+                "read",
+                "finish",
                 "wall_s",
                 "ttft_s",
                 "visible_s",
@@ -100,28 +83,50 @@ def measure(url: str, model: str, seed: int, size: int) -> dict:
     for r in rows:
         r["start"] -= start
         r["end"] -= start
+    elapsed = max(r["end"] for r in rows)
+    passed = sum(r["passed"] for r in rows)
+    rates = [r["decode_tps"] for r in rows]
     return {
         "overlapped_requests": rows[1]["start"] < rows[0]["end"],
         "overlapped_streams": rows[1]["start"] + rows[1]["ttft_s"] < rows[0]["end"],
-        "elapsed_s": max(r["end"] for r in rows),
+        "elapsed_s": elapsed,
+        "passed": passed,
+        "correct_per_hour": passed * 3600 / elapsed,
+        "slowest_tps": min(rates) if None not in rates else None,
         "rows": rows,
     }
 
 
-if __name__ == "__main__":
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:6868")
     parser.add_argument("--model", required=True)
     parser.add_argument("--seed", type=int, default=71)
     parser.add_argument(
-        "--chars",
-        type=int,
-        default=146000,
-        help="Use 922000 for roughly 200K tokens on Muse.",
+        "--chars", type=int, help="Override source length for another tokenizer"
+    )
+    parser.add_argument(
+        "--long",
+        action="store_true",
+        help="Require two 200K+ inputs, a fresh second read and 60 tokens/s per reply",
     )
     args = parser.parse_args()
-    print(
-        json.dumps(
-            measure(args.url.rstrip("/"), args.model, args.seed, args.chars), indent=2
-        )
-    )
+    size = args.chars if args.chars is not None else (922000 if args.long else 146000)
+    result = measure(args.url.rstrip("/"), args.model, args.seed, size)
+    print(json.dumps(result, indent=2))
+    if result["passed"] != 2:
+        raise SystemExit("One or both answers failed grading")
+    if args.long:
+        first, second = result["rows"]
+        if not result["overlapped_requests"]:
+            raise SystemExit("The second request missed the first reply")
+        if min(first["prompt"], second["prompt"], second["read"] or 0) < 200000:
+            raise SystemExit(
+                "Expected 200K+ context and a second read of 200K+ fresh tokens"
+            )
+        if result["slowest_tps"] is None or result["slowest_tps"] < 60:
+            raise SystemExit("Both replies must measure at least 60 tokens/s")
+
+
+if __name__ == "__main__":
+    main()

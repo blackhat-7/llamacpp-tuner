@@ -21,6 +21,24 @@ Match Python version, seed, effort and prompts. Nano used about 13K tokens by de
 
 Compare wall time with `fixed_mix_decode_change_pct`, which holds output lengths fixed. Track first generated and first visible tokens separately. Measure each stream from first to last token and record the longest gap.
 
+## Isolated Nano trials on the reference PC
+
+Check host `lct ps --json`, port 6879 and both GPUs. Wait for the previous process to release memory. Leave active services alone. Run one foreground server in an approved idle window. In Bash from the checkout, use the same lock for any competing build.
+
+```bash
+(
+  set -eu
+  flock -n 9
+  test ! -e /tmp/xtx-gpu.hold
+  export LCT_PROFILES=examples/7900-xtx.toml
+  exec uv run lct serve mistral-nano-pyroclast --host 127.0.0.1 --port 6879
+) 9>/tmp/xtx-gpu.lock
+```
+
+The lock coordinates cooperating jobs only. Wait for this process to report its listener. In another terminal use `--url http://127.0.0.1:6879 --nano-experts 4922` with `agent.py` or `branch.py` for the pinned build. Confirm 16,384-token chunks in the launch log. For a checkpoint change start with `branch.py --require-checkpoint` on the candidate. See the [benchmark guide](../../../experiments/benchmarks/README.md) for controls and the staggered 200K test.
+
+For final Forseti comparisons use `--fresh` and save the engine revision, model hashes and options with each run ID. The same model alias can refer to different builds. Keep failures and verify the paired task schedule.
+
 ## Diagnose the symptom
 
 - **Slow first reply.** Compare cold prefill at depth. Vary batch and microbatch separately. For llama.cpp keep `-ub` ≤ `-b`. Watch memory and watchdog limits. Compare CPU and GPU placement by stage.
